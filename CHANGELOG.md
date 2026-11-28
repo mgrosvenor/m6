@@ -13,10 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
-- [1.18.0-rc.4, 2026-11-28](#1180-rc4-2026-11-28)
-- [1.18.0-rc.3, 2026-11-28](#1180-rc3-2026-11-28)
-- [1.18.0-rc.2, 2026-11-27](#1180-rc2-2026-11-27)
-- [1.18.0-rc.1, 2026-11-26](#1180-rc1-2026-11-26)
+- [1.18.0, 2026-11-29](#1180-2026-11-29)
 - [1.17.0, 2026-11-24](#1170-2026-11-24)
 - [1.15.0, 2026-10-29](#1150-2026-10-29)
 - [1.14.0, 2026-10-27](#1140-2026-10-27)
@@ -41,7 +38,12 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
-## 1.18.0-rc.4, 2026-11-28
+## 1.18.0, 2026-11-29
+
+**The 1.18 line replaces the site generation ID with the standard `PURGE` method, a cache registration over one open connection and a change counter, records redirects, consent and the backbone `Via` in the access line, and carries the original host on the HTTP/2 forward.**
+`1.18.0` is the same code as `1.18.0-rc.4`. The candidate sections are kept in full, newest first, and every change they record is published with `1.18.0`.
+
+### 1.18.0-rc.4, 2026-11-28
 
 **The HTTP/2 forward carries the original host when a request arrived without a Host header.**
 This is a release candidate, a develop build on staging and not a release.
@@ -49,18 +51,18 @@ A request that arrived over HTTP/3 names its host only in `:authority`, and ingr
 The HTTP/2 forward then emitted `:authority` as the backbone address and no host, so the origin derived the host from the backbone address and a host-matched backend answered 404.
 The forward now adds Host from `original_host`, the same rule the HTTP/1.1 leg already applies.
 
-### Fixed
+#### Fixed
 
 - **A cache node dropping the host of an HTTP/3 request on its forward to the origin.**
   The h2 leg synthesises Host from `original_host` exactly when the request has no Host header, so a host-matched backend such as m6-redirect receives the visitor's host and not the backbone address.
 
-### Notes
+#### Notes
 
 - Verified by `cargo test -p m6-http`, which includes the h2-client test that decodes the forwarded HEADERS frame and asserts the original host is carried.
 
 ---
 
-## 1.18.0-rc.3, 2026-11-28
+### 1.18.0-rc.3, 2026-11-28
 
 **The access line records the `Via` a backbone peer sent, so the origin can tell a relayed request from a visitor's own.**
 This is a release candidate, a develop build on staging and not a release.
@@ -68,7 +70,7 @@ A cache node forwards a visitor's request to the origin over the trusted backbon
 The origin's line now carries `via`, the peer's `Via` entry, only when the request arrived on the backbone listener.
 A public listener never logs it, so a client's own `Via` header cannot name a node.
 
-### Added
+#### Added
 
 - **A `via` field on the access line.**
   Present only on a request the backbone listener received, and only with the `Via` value the peer sent, so the origin can tell the forwarded leg apart from a visitor's own request.
@@ -77,19 +79,19 @@ A public listener never logs it, so a client's own `Via` header cannot name a no
 - **`docs/PERFORMANCE.md` records the redirect latency of a cached m6-redirect 302 at the edge against a hosted bulk-redirect service.**
   The m6 302 reaches a curl client's first byte in one network round trip, and the README links the new section.
 
-### Notes
+#### Notes
 
 - Verified by `cargo test -p m6-http`, which includes the `received_via` unit tests in `m6-http/src/analytics.rs` and the golden access-line test.
 
 ---
 
-## 1.18.0-rc.2, 2026-11-27
+### 1.18.0-rc.2, 2026-11-27
 
 **The access line records a redirect as it arrived and with where it went, m6-redirect logs its own answers, and m6-http honours a site's consent cookie.**
 This is a release candidate, a develop build on staging and not a release.
 The consent behaviour is generic and driven by new `[analytics]` config, unset by default, so a node that names neither key behaves as before.
 
-### Added
+#### Added
 
 - **The request's query and the redirect's target on the access line.**
   A `request` access line now carries `query` (the raw query string, absent when there was none) and, on a redirect, `location` (the `Location` sent).
@@ -107,21 +109,21 @@ The consent behaviour is generic and driven by new `[analytics]` config, unset b
 - **The access line omits the session fields when there is no session.**
   With a consent cookie configured and the request not current consent, `session_id` and `session_new` are left off the line rather than written as an empty id and `false`, the way `consent` is left off when absent.
 
-### Notes
+#### Notes
 
 - With `consent_cookie` unset this is the previous behaviour: every request may get `_m6sid` and no consent cookie is set.
 - Verified by `cargo test -p m6-http`, which includes the consent unit tests in `m6-http/src/analytics.rs` for each cookie value and the golden access-line test.
 
 ---
 
-## 1.18.0-rc.1, 2026-11-26
+### 1.18.0-rc.1, 2026-11-26
 
 **The site generation ID is gone, replaced by the standard `PURGE` method, cache registration over one open connection, and a change counter.**
 m6 also gains `m6-redirect`, a generic static redirect engine.
 The cache evicts expired entries first and then the least recently read, reports its fill, entries and evictions on the metrics line, and stores a response that declares its own freshness, so a short-link `302` carrying `s-maxage` is cached.
 This is a release candidate, a develop build on staging and not a release.
 
-### Migration
+#### Migration
 
 Every node whose system config carries `[genid]` must move to `[registration]`, and every publisher that sent `POST /genid` must send `PURGE` instead.
 Table 1 maps each use.
@@ -139,7 +141,7 @@ Table 1 maps each use.
 **Table 1: every generation-ID use and what replaces it.**
 A publisher now sends each backend its own reload signal, then `PURGE` for the changed paths or `PURGE /*` for a full deploy, in that order.
 
-### Added
+#### Added
 
 - **`m6-redirect`**, a generic static redirect engine in the Cloudflare Bulk Redirects shape.
   It exact-matches host and path against one JSON list, answers the rule's status and target, and answers 404 otherwise.
@@ -157,7 +159,7 @@ A publisher now sends each backend its own reload signal, then `PURGE` for the c
   The perf document gains a top-level `cache` object (`bytes`, `limit`, `entries`, `disk_bytes`, `evictions`, `disk_full`, `expired`), a `registration` object and a `disk_cache` object.
   m6-monitor reports each node's fill, entries and evictions, and marks any eviction a fault.
 
-### Changed
+#### Changed
 
 - **Cache eviction** now drops expired entries first, then the least recently read, when an insert passes the `[limits.cache_bytes]` bound, and only on insert, never on a read.
   An expired entry is served no longer and frees memory instead of waiting for a later eviction.
@@ -165,7 +167,7 @@ A publisher now sends each backend its own reload signal, then `PURGE` for the c
 - **Storability** follows RFC 9111 explicit freshness: a status off the default list, such as a `302` carrying `s-maxage`, is storable, and a `206` stays excluded.
 - **The disk cache** is one flat folder with a `change-counter` file, with no generation subdirectory.
 
-### Removed
+#### Removed
 
 - The site generation ID: the `[genid]` table, the `/genid` endpoints, the state file, the heartbeat, the `M6-Genid` header and its store rule, and the generation-keyed disk layout.
   Each use is replaced by Table 1.
