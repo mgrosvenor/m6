@@ -487,6 +487,49 @@ fn a_wrong_current_password_is_refused_and_counts_toward_the_lock() {
     );
 }
 
+/// A blocked address answers 429 on the password route before the password is
+/// checked, the same as login. The account lock is raised out of the way so the
+/// per-IP budget is the limit that fires.
+#[test]
+fn a_blocked_address_gets_429_on_the_password_route() {
+    let env = setup_test_env(
+        "mc-throttle",
+        "[rate_limit]\nmax_attempts = 5\naccount_max_attempts = 1000\n",
+    );
+    seed_must_change_user(&env, "ivan", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let change_token = login_for_change_token(&mut guard, &env, "ivan", "correct_pass");
+    let body =
+        "current_password=wrong_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
+    for _ in 0..5 {
+        let resp = form_request(
+            &mut guard,
+            &env.socket_path,
+            "/auth/password",
+            &format!("session={change_token}"),
+            body,
+        );
+        assert_eq!(
+            parse_status(&resp),
+            302,
+            "the first five failures are 302\n{resp}"
+        );
+    }
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={change_token}"),
+        body,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        429,
+        "the sixth failure is throttled\n{resp}"
+    );
+}
+
 /// A mismatched, too-short or same-as-current new password is refused with a
 /// stable error code.
 #[test]

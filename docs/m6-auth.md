@@ -575,6 +575,9 @@ Take from it that every login attempt is recorded with the address and every fai
 |---|---|---|
 | login success | info | `username`, `ip` |
 | login failure | warn | `ip`, `reason` |
+| login requires a password change | info | `username`, `ip` |
+| password changed | info | `username`, `ip` |
+| password change failure | warn | `ip`, `reason` |
 | rate limit exceeded | warn | `ip` |
 | token refresh | info | `user_id` |
 | logout | info | `user_id` on the bearer path, none on the browser path |

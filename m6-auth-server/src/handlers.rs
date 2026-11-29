@@ -161,6 +161,44 @@ fn note_login_success(state: &AppState, peer_ip: &str) {
     state.rate_limiter.borrow_mut().clear(peer_ip);
 }
 
+/// Record a wrong password against both limits: the per-IP budget and the
+/// account lock. The login route and the password route share this, so the two
+/// cannot drift apart on what a failure counts.
+fn record_password_failure(
+    state: &AppState,
+    db: &Db,
+    username: &str,
+    peer_ip: &str,
+) -> Result<(), m6_auth::AuthError> {
+    note_login_failure(state, peer_ip);
+    db.account_lock_record_failure(
+        username,
+        state.account_lock_max_attempts,
+        state.account_lock_secs as i64,
+    )?;
+    Ok(())
+}
+
+/// Clear a correct password against both limits: the per-IP budget and the
+/// account lock. The three success paths share this, so the clear cannot drift
+/// apart from the record either.
+fn note_password_success(
+    state: &AppState,
+    db: &Db,
+    username: &str,
+    peer_ip: &str,
+) -> Result<(), LoginFailure> {
+    note_login_success(state, peer_ip);
+    if let Err(e) = db.account_lock_clear(username) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to clear the account lock");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+    Ok(())
+}
+
 /// The 429 a blocked address answers, shaped by the request's content type.
 fn rate_limited_response(is_json: bool, retry_after: &str) -> RawResponse {
     if is_json {
@@ -240,13 +278,8 @@ fn verified_login(
                 Ok(Some(u)) => &*verified_here.insert(u),
                 Ok(None) => {
                     warn!(ip = %peer_ip, reason = "invalid_credentials", "login failure");
-                    note_login_failure(state, peer_ip);
-                    match db.account_lock_record_failure(
-                        username,
-                        state.account_lock_max_attempts,
-                        state.account_lock_secs as i64,
-                    ) {
-                        Ok(_) => {}
+                    match record_password_failure(state, db, username, peer_ip) {
+                        Ok(()) => {}
                         Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
                         Err(e) => {
                             warn!(error = %e, "db error recording the login failure");
@@ -736,6 +769,19 @@ fn handle_password(
     db: &Db,
     peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
+    // The per-IP budget applies here exactly as it does to login: a blocked
+    // address answers 429 before the password is checked.
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on password change");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(RawResponse::new(429)
+                .header("Retry-After", retry_after)
+                .body("Too Many Requests"));
+        }
+    }
+
     let fields = parse_form_body(&req.body);
     let current_password = form_field(&fields, "current_password").unwrap_or("");
     let new_password = form_field(&fields, "new_password").unwrap_or("");
@@ -784,13 +830,8 @@ fn handle_password(
         Ok(Some(user)) => user,
         Ok(None) => {
             warn!(ip = %peer_ip, reason = "invalid_current", "password change failure");
-            note_login_failure(state, peer_ip);
-            match db.account_lock_record_failure(
-                &loaded.username,
-                state.account_lock_max_attempts,
-                state.account_lock_secs as i64,
-            ) {
-                Ok(_) => {}
+            match record_password_failure(state, db, &loaded.username, peer_ip) {
+                Ok(()) => {}
                 Err(e) if e.is_busy() => return Err(Busy { verified: None }),
                 Err(e) => {
                     warn!(error = %e, "db error recording the password-change failure");
@@ -876,16 +917,7 @@ fn finish_login(
     user: &m6_auth::User,
     peer_ip: &str,
 ) -> Result<(String, String), LoginFailure> {
-    note_login_success(state, peer_ip);
-    // A correct password clears the account's failure count, so the next
-    // failure starts a fresh consecutive series.
-    if let Err(e) = db.account_lock_clear(&user.username) {
-        if e.is_busy() {
-            return Err(LoginFailure::Busy);
-        }
-        warn!(error = %e, "failed to clear the account lock");
-        return Err(LoginFailure::Response(internal_error()));
-    }
+    note_password_success(state, db, &user.username, peer_ip)?;
 
     let (access_jwt, refresh_jwt) =
         issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles).map_err(|e| {
@@ -926,14 +958,7 @@ fn finish_password_change(
     new_password: &str,
     peer_ip: &str,
 ) -> Result<(String, String), LoginFailure> {
-    note_login_success(state, peer_ip);
-    if let Err(e) = db.account_lock_clear(&user.username) {
-        if e.is_busy() {
-            return Err(LoginFailure::Busy);
-        }
-        warn!(error = %e, "failed to clear the account lock");
-        return Err(LoginFailure::Response(internal_error()));
-    }
+    note_password_success(state, db, &user.username, peer_ip)?;
 
     let (access_jwt, refresh_jwt) =
         issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles).map_err(|e| {
@@ -1019,14 +1044,7 @@ fn finish_must_change_login(
     user: &m6_auth::User,
     peer_ip: &str,
 ) -> Result<String, LoginFailure> {
-    note_login_success(state, peer_ip);
-    if let Err(e) = db.account_lock_clear(&user.username) {
-        if e.is_busy() {
-            return Err(LoginFailure::Busy);
-        }
-        warn!(error = %e, "failed to clear the account lock");
-        return Err(LoginFailure::Response(internal_error()));
-    }
+    note_password_success(state, db, &user.username, peer_ip)?;
 
     let change_token = issue_change_password_token(state, user).map_err(|e| {
         warn!(error = %e, "failed to issue the change-password token");
