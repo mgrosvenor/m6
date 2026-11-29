@@ -44,6 +44,22 @@ pub struct ApiToken {
     pub expires_at: i64,
 }
 
+/// One account's lock state: how many consecutive failures it has, and the
+/// Unix time the lock ends (0 when not locked). Stored in `account_locks`, so
+/// a restart forgets nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountLock {
+    pub failures: u32,
+    pub locked_until: i64,
+}
+
+impl AccountLock {
+    /// Whether the account is locked right now.
+    pub fn is_locked(&self, now: i64) -> bool {
+        self.locked_until > now
+    }
+}
+
 // ── Error type ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, thiserror::Error)]
@@ -130,6 +146,12 @@ CREATE TABLE IF NOT EXISTS api_tokens (
     token_hash TEXT NOT NULL UNIQUE,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_locks (
+    user_id      TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    failures     INTEGER NOT NULL DEFAULT 0,
+    locked_until INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -753,6 +775,104 @@ impl Db {
         if n == 0 {
             return Err(AuthError::ApiTokenNotFound(token_id.to_string()));
         }
+        Ok(())
+    }
+
+    /// Returns the user_id when `token_hash` names a live API token: a row
+    /// whose expiry is still in the future. A revoked token has no row, so
+    /// revoking an API token ends it at the next check, the same shape
+    /// [`refresh_token_verify`](Self::refresh_token_verify) gives a refresh
+    /// token.
+    pub fn api_token_verify(&self, token_hash: &str) -> Result<Option<String>> {
+        let now = crate::jwt::now_secs();
+
+        let result = self.0.query_row(
+            "SELECT user_id FROM api_tokens WHERE token_hash = ?1 AND expires_at > ?2",
+            params![token_hash, now],
+            |row| row.get::<_, String>(0),
+        );
+
+        match result {
+            Ok(user_id) => Ok(Some(user_id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AuthError::Db(e)),
+        }
+    }
+
+    // ── Account lock ops ────────────────────────────────────────────────────
+
+    /// One account's lock state, keyed by username. A username with no row is
+    /// not locked and carries no failures.
+    pub fn account_lock_status(&self, username: &str) -> Result<AccountLock> {
+        let result = self.0.query_row(
+            "SELECT a.failures, a.locked_until FROM account_locks a
+             JOIN users u ON u.id = a.user_id WHERE u.username = ?1",
+            params![username],
+            |row| {
+                Ok(AccountLock {
+                    failures: row.get::<_, u32>(0)?,
+                    locked_until: row.get::<_, i64>(1)?,
+                })
+            },
+        );
+        match result {
+            Ok(lock) => Ok(lock),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(AccountLock {
+                failures: 0,
+                locked_until: 0,
+            }),
+            Err(e) => Err(AuthError::Db(e)),
+        }
+    }
+
+    /// Record one failed login and return the account's new lock state. When
+    /// the failures reach `max_attempts`, the account locks until
+    /// `now + lock_secs`. A username with no user row is not recorded, so a
+    /// missing username never gains a lock row.
+    pub fn account_lock_record_failure(
+        &self,
+        username: &str,
+        max_attempts: u32,
+        lock_secs: i64,
+    ) -> Result<AccountLock> {
+        let now = crate::jwt::now_secs();
+        let lock_until = now + lock_secs;
+        self.0.execute(
+            "INSERT INTO account_locks (user_id, failures, locked_until)
+             SELECT id, 1, CASE WHEN ?2 <= 1 THEN ?3 ELSE 0 END
+             FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET
+                 failures = failures + 1,
+                 locked_until = CASE WHEN failures + 1 >= ?2 THEN ?3 ELSE locked_until END",
+            params![username, max_attempts as i64, lock_until],
+        )?;
+        self.account_lock_status(username)
+    }
+
+    /// Clear the account's failure count and lock after a correct password.
+    pub fn account_lock_clear(&self, username: &str) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM account_locks WHERE user_id = (SELECT id FROM users WHERE username = ?1)",
+            params![username],
+        )?;
+        Ok(())
+    }
+
+    /// Unlock an account and reset its failure count, the `user unlock` gesture.
+    pub fn account_lock_unlock(&self, username: &str) -> Result<()> {
+        self.account_lock_clear(username)
+    }
+
+    /// Set an account's lock end directly, so a test can walk a lock's expiry
+    /// without sleeping. Testkit only.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn account_lock_set_locked_until(&self, username: &str, locked_until: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO account_locks (user_id, failures, locked_until)
+             SELECT id, 1, ?2 FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET locked_until = ?2",
+            params![username, locked_until],
+        )?;
         Ok(())
     }
 
@@ -1395,6 +1515,99 @@ mod tests {
         db.api_token_revoke(&tok.id).expect("revoke");
         let list = db.api_token_list("alice").expect("list");
         assert!(list.is_empty());
+    }
+
+    /// `api_token_verify` sees a live row and not a revoked one or an expired
+    /// one, the shape the check route relies on to make `token revoke` real.
+    #[test]
+    fn test_api_token_verify() {
+        let (db, _f) = tmp_db();
+        let u = db.user_create_test("alice", "pass", &[]).expect("user");
+        let tok = db
+            .api_token_create(&u.id, "alice", "live", "hash-live", i64::MAX)
+            .expect("create");
+        let expired = db
+            .api_token_create(&u.id, "alice", "expired", "hash-expired", 1)
+            .expect("create");
+
+        assert_eq!(
+            db.api_token_verify("hash-live").expect("verify"),
+            Some(u.id.clone())
+        );
+        assert!(
+            db.api_token_verify("hash-expired")
+                .expect("verify")
+                .is_none(),
+            "an expired API token must not verify"
+        );
+        db.api_token_revoke(&tok.id).expect("revoke");
+        assert!(
+            db.api_token_verify("hash-live").expect("verify").is_none(),
+            "a revoked API token must not verify"
+        );
+        let _ = expired;
+    }
+
+    // ── Account lock ops ────────────────────────────────────────────────────
+
+    /// A fresh account has no failures and no lock.
+    #[test]
+    fn test_account_lock_status_defaults_to_unlocked() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        let lock = db.account_lock_status("alice").expect("status");
+        assert!(!lock.is_locked(crate::jwt::now_secs()));
+        assert_eq!(lock.failures, 0);
+    }
+
+    /// Five failures lock the account for `lock_secs`, and a correct password
+    /// clears the count.
+    #[test]
+    fn test_account_lock_records_failures_and_clear_resets() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        for i in 1..=5 {
+            let lock = db
+                .account_lock_record_failure("alice", 5, 86400)
+                .expect("record");
+            assert_eq!(lock.failures, i, "failure {i} must be recorded");
+            if i < 5 {
+                assert!(
+                    !lock.is_locked(crate::jwt::now_secs()),
+                    "failure {i} must not lock the account"
+                );
+            }
+        }
+        assert!(
+            db.account_lock_status("alice")
+                .expect("status")
+                .is_locked(crate::jwt::now_secs()),
+            "the fifth failure must lock the account"
+        );
+
+        db.account_lock_clear("alice").expect("clear");
+        let lock = db.account_lock_status("alice").expect("status");
+        assert!(!lock.is_locked(crate::jwt::now_secs()));
+        assert_eq!(lock.failures, 0, "a success clears the count");
+    }
+
+    /// `account_lock_unlock` ends the lock and resets the count.
+    #[test]
+    fn test_account_lock_unlock() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        for _ in 0..5 {
+            db.account_lock_record_failure("alice", 5, 86400)
+                .expect("record");
+        }
+        assert!(db
+            .account_lock_status("alice")
+            .expect("status")
+            .is_locked(crate::jwt::now_secs()));
+        db.account_lock_unlock("alice").expect("unlock");
+        let lock = db.account_lock_status("alice").expect("status");
+        assert!(!lock.is_locked(crate::jwt::now_secs()));
+        assert_eq!(lock.failures, 0);
     }
 
     #[test]
