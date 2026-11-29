@@ -402,11 +402,6 @@ impl SharedCheck {
         self.lock().answer(token, reply);
     }
 
-    /// Stop answering `token`.
-    pub fn forget(&self, token: &str) {
-        self.lock().forget(token);
-    }
-
     /// Set what an unlisted token gets.
     pub fn unknown_answer(&self, reply: Reply) {
         self.lock().unknown_answer(reply);
