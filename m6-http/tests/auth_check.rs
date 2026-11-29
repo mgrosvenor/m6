@@ -1,9 +1,9 @@
 //! Route `require` asks the authority: the step 5 request path, end to end.
 //!
-//! A real `m6-http`, a real `m6-file` content backend, and `testkit::CheckServer`
-//! as the authority. The edge no longer verifies a token locally: it sends the
-//! credential to `POST /check` and applies the route's `require` to the identity
-//! that comes back.
+//! A real `m6-http`, a real `m6-file` content backend, and
+//! `testkit::SharedCheck` as the authority. The edge no longer verifies a token
+//! locally: it sends the credential to `POST /check` and applies the route's
+//! `require` to the identity that comes back.
 
 #![allow(
     clippy::disallowed_methods,
@@ -21,7 +21,7 @@ use std::time::Duration;
 use rustls::StreamOwned;
 
 use m6_core::auth::Identity;
-use m6_core::testkit::{binary, claim_port, wait, CheckServer, PortClaim, Reply, Service};
+use m6_core::testkit::{binary, claim_port, wait, PortClaim, Reply, Service, SharedCheck};
 
 /// Build the one identity these tests answer, optionally with a group.
 fn identity(groups: &[&str]) -> Identity {
@@ -149,7 +149,7 @@ struct TestServer {
     cert_der: Vec<u8>,
     http: RefCell<Service>,
     _file: Service,
-    check: CheckServer,
+    check: SharedCheck,
     /// `check.calls()` after the start probe, so a test counts request checks.
     base_calls: usize,
     /// Fires when the parked backend accepts a connection.
@@ -191,7 +191,7 @@ impl TestServer {
         std::fs::write(site.join("private/secret.txt"), b"TOP SECRET").unwrap();
 
         let check_path = site.join("check.sock");
-        let mut check = CheckServer::bind(&check_path).unwrap();
+        let check = SharedCheck::start(&check_path, Reply::Unauthorised).unwrap();
 
         // A content backend that accepts and never answers. One request parked
         // on it is the other upstream the check's deadline must not wait for.
@@ -309,8 +309,7 @@ backend = "auth-check"
             Command::new(binary("m6-http")).arg(site).arg(&system),
         );
         // The start probe sends no credential, so the fake's default 401 is
-        // its answer, and the node starts.
-        check.serve_one().expect("serve the start probe");
+        // its answer, and the node starts. The warm worker answers it.
         http.wait_for_started(m6_core::testkit::STARTUP_BOUND);
         let base_calls = check.calls();
 
@@ -327,29 +326,8 @@ backend = "auth-check"
         }
     }
 
-    /// One request that is expected to make one check call. The fake serves the
-    /// check from a scoped thread while the blocking client waits.
-    fn request(&mut self, path: &str, extra: &[(&str, &str)]) -> HttpResponse {
-        let TestServer {
-            port,
-            cert_der,
-            http,
-            check,
-            ..
-        } = self;
-        let tls = tls_client_config(cert_der);
-        std::thread::scope(|scope| {
-            let served = scope.spawn(|| check.serve_one());
-            let response = https_get(*port, http, path, extra, tls);
-            // A timeout test's checker wakes after the edge has closed the
-            // slot, so its write may fail. That is the scenario, not a failure
-            // of the test.
-            let _ = served.join();
-            response
-        })
-    }
-
-    fn request_without_check(&self, path: &str, extra: &[(&str, &str)]) -> HttpResponse {
+    /// One request, whose check the warm worker answers.
+    fn request(&self, path: &str, extra: &[(&str, &str)]) -> HttpResponse {
         https_get(
             self.port,
             &self.http,
@@ -363,7 +341,7 @@ backend = "auth-check"
         self.check.calls() - self.base_calls
     }
 
-    fn answer(&mut self, token: &str, reply: Reply) {
+    fn answer(&self, token: &str, reply: Reply) {
         self.check.answer(token, reply);
     }
 }
@@ -374,7 +352,7 @@ backend = "auth-check"
 /// locally checkable claim, is accepted because the authority said who it is.
 #[test]
 fn a_credential_that_is_not_a_jwt_is_checked_by_the_authority() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.answer("opaque-token", Reply::Identity(identity(&["admins"])));
     let response = srv.request(
         "/private/secret.txt",
@@ -391,7 +369,7 @@ fn a_credential_that_is_not_a_jwt_is_checked_by_the_authority() {
 #[test]
 fn no_credential_makes_no_call() {
     let srv = TestServer::start();
-    let response = srv.request_without_check("/private/secret.txt", &[]);
+    let response = srv.request("/private/secret.txt", &[]);
     assert_eq!(response.status, 401, "{}", response.headers);
     assert_eq!(
         srv.checks_since_start(),
@@ -402,7 +380,7 @@ fn no_credential_makes_no_call() {
 
 #[test]
 fn one_protected_request_makes_one_call() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.answer("opaque-token", Reply::Identity(identity(&["admins"])));
     let response = srv.request(
         "/private/secret.txt",
@@ -416,7 +394,7 @@ fn one_protected_request_makes_one_call() {
 /// two requests changes the second answer, so no decision was reused.
 #[test]
 fn a_removed_role_is_refused_on_the_next_request() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.answer("opaque-token", Reply::Identity(identity(&["admins"])));
     let first = srv.request(
         "/private/secret.txt",
@@ -445,7 +423,7 @@ fn a_removed_role_is_refused_on_the_next_request() {
 /// not a 401 and not a 502.
 #[test]
 fn a_check_that_times_out_is_503_with_retry_after() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.answer(
         "opaque-token",
         Reply::Slow {
@@ -469,7 +447,7 @@ fn a_check_that_times_out_is_503_with_retry_after() {
 /// A 401 from the authority is the edge's 401, with the one token refusal.
 #[test]
 fn a_check_that_is_refused_is_401_with_www_authenticate() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.answer("opaque-token", Reply::Unauthorised);
     let response = srv.request(
         "/private/secret.txt",
@@ -485,7 +463,7 @@ fn a_check_that_is_refused_is_401_with_www_authenticate() {
 }
 
 /// The fixture's check server answers a `POST /check` on its own, without the
-/// test driving [`CheckServer::serve_one`] on a freshly spawned thread.
+/// test driving `serve_one` on a freshly spawned thread.
 ///
 /// Every fast-answer test, the refresh-cookie one included, depends on this:
 /// a cold server served by a fresh thread can miss m6-http's 50 ms check
@@ -519,7 +497,7 @@ fn the_check_server_is_warm_before_the_first_request() {
 /// authority refuses, exactly as the local check did.
 #[test]
 fn a_browser_with_a_refresh_cookie_is_sent_to_refresh_when_the_check_refuses() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.answer("opaque-token", Reply::Unauthorised);
     let response = srv.request(
         "/private/secret.txt",
@@ -546,7 +524,7 @@ fn a_browser_with_a_refresh_cookie_is_sent_to_refresh_when_the_check_refuses() {
 /// the mapping, and this drives the whole route path that acts on it.
 #[test]
 fn a_check_that_is_403_is_503_not_200() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.check.unknown_answer(Reply::Forbidden);
     let response = srv.request(
         "/private/secret.txt",
@@ -570,7 +548,7 @@ fn a_check_that_is_403_is_503_not_200() {
 /// file.
 #[test]
 fn a_check_that_is_503_is_503_not_200() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.check.unknown_answer(Reply::Unavailable);
     let response = srv.request(
         "/private/secret.txt",
@@ -598,7 +576,7 @@ fn a_check_that_is_503_is_503_not_200() {
 /// this test measured about 3 s and failed its one-second bound.
 #[test]
 fn a_parked_backend_does_not_delay_the_check_deadline() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.check.unknown_answer(Reply::Hold);
     let tls = tls_client_config(&srv.cert_der);
     let port = srv.port;
@@ -637,7 +615,7 @@ fn a_parked_backend_does_not_delay_the_check_deadline() {
 /// `Retry-After: 1`, never 200 and never 502.
 #[test]
 fn a_check_that_is_500_is_503_not_200() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.check.unknown_answer(Reply::Status(500));
     let response = srv.request(
         "/private/secret.txt",
@@ -660,7 +638,7 @@ fn a_check_that_is_500_is_503_not_200() {
 /// `Retry-After: 1` rather than serving what the head promised.
 #[test]
 fn a_check_cut_off_mid_answer_is_503_not_200() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
     srv.check.unknown_answer(Reply::CloseMidAnswer);
     let response = srv.request(
         "/private/secret.txt",
@@ -688,8 +666,8 @@ fn a_check_cut_off_mid_answer_is_503_not_200() {
 /// something other than the edge's own path had answered.
 #[test]
 fn the_authoritys_answers_advertise_http3_like_a_local_answer() {
-    let mut srv = TestServer::start();
-    let local = srv.request_without_check("/private/secret.txt", &[]);
+    let srv = TestServer::start();
+    let local = srv.request("/private/secret.txt", &[]);
     assert_eq!(local.status, 401, "{}", local.headers);
     let alt = local
         .header_value("alt-svc")
@@ -745,7 +723,7 @@ fn the_authoritys_answers_advertise_http3_like_a_local_answer() {
 /// renders the same body as a 503 the checker answered.
 #[test]
 fn the_503_names_the_auth_backend_not_the_content_backend() {
-    let mut srv = TestServer::start_verbose();
+    let srv = TestServer::start_verbose();
     srv.answer("busy-token", Reply::Unavailable);
     let busy = srv.request(
         "/private/secret.txt",
@@ -807,7 +785,7 @@ fn check_log_lines(srv: &TestServer, needle: &str) -> usize {
 /// a timer or a probe.
 #[test]
 fn a_checker_that_stops_answering_logs_one_warn_and_one_info() {
-    let mut srv = TestServer::start();
+    let srv = TestServer::start();
 
     // The checker accepts and does not answer, so the 50 ms deadline fires.
     srv.check.unknown_answer(Reply::Hold);

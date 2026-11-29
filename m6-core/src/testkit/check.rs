@@ -6,12 +6,14 @@
 //! path without `m6-auth-server`, a database or a signing key, which is what
 //! lets `jsonwebtoken` leave `m6-http` and its tests.
 //!
-//! **Two ways to serve it.** [`CheckServer::serve_one`] accepts and answers one
-//! connection, for a test that is driving the order itself.
-//! [`ServingCheck`] binds one and answers every connection on a thread until it
-//! is dropped, for a fixture that needs the authority up while a service runs.
-//! Both bind and listen before they return, so the edge's connect is queued
-//! rather than raced.
+//! **Three ways to serve it.** [`CheckServer::serve_one`] accepts and answers
+//! one connection, for a test that is driving the order itself.
+//! [`ServingCheck`] binds one and answers a fixed table on a thread until it is
+//! dropped. [`SharedCheck`] does the same but keeps the table and call count
+//! reachable, so a test can change the next answer between requests without a
+//! freshly spawned thread racing the edge's deadline. Every form binds and
+//! listens before it returns, so the edge's connect is queued rather than
+//! raced.
 //!
 //! The fake can produce every answer a check test needs:
 //!
@@ -32,6 +34,7 @@ use std::net::Shutdown;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -262,42 +265,50 @@ impl Drop for CheckServer {
     }
 }
 
-/// A fake `/check` authority answering on its own thread until it is dropped.
+/// A fake `/check` authority answering on its own thread, with the answer
+/// table and call count still reachable.
 ///
-/// A fixture that starts a service uses this instead of driving
-/// [`CheckServer::serve_one`] by hand. The worker must outlive every check the
-/// service sends, including one that arrives after a long idle period and one
-/// whose client has already gone away: a deadline the fake misses is the
-/// service's designed 503, so it is not a reason to stop answering, and
-/// stopping would delete the socket file and turn every later check into a
-/// connect failure.
+/// [`CheckServer::serve_one`] is caller-driven: a test spawns a thread that
+/// accepts and answers one connection while the client blocks. Under a
+/// parallel workspace run, that freshly spawned thread can miss m6-http's
+/// 50 ms check deadline and turn a fast answer (a 401, a redirect) into the
+/// designed 503. This type starts the worker once, so a check is answered by
+/// a thread that is already waiting when the request arrives, and the test can
+/// still change the next answer and read the call count between requests.
 ///
-/// [`Drop`] ends the worker on an event, not on the accept deadline. The worker
-/// waits on the listener and on one end of a socket pair, and [`Drop`] writes a
-/// byte to the other end. Waking it by connecting to `path` failed whenever a
-/// fixture dropped its temporary directory first and the socket file went with
-/// it, and then the worker sat out the rest of the accept deadline, ten
-/// seconds, in every test that fixture ran.
-pub struct ServingCheck {
+/// The worker must outlive every check the service sends, including one that
+/// arrives after a long idle period and one whose client has already gone
+/// away: a deadline the fake misses is the service's designed 503, so it is
+/// not a reason to stop answering, and stopping would delete the socket file
+/// and turn every later check into a connect failure.
+///
+/// [`Drop`] ends the worker on an event, not on the accept deadline. The
+/// worker waits on the listener and on one end of a socket pair, and [`Drop`]
+/// writes a byte to the other end. Waking it by connecting to `path` failed
+/// whenever a fixture dropped its temporary directory first and the socket
+/// file went with it, and then the worker sat out the rest of the accept
+/// deadline, ten seconds, in every test that fixture ran.
+pub struct SharedCheck {
     path: PathBuf,
+    inner: Arc<Mutex<CheckServer>>,
     /// One byte written here ends the worker's wait. Dropped after [`Drop`]
     /// writes it.
     stop: UnixStream,
     worker: Option<JoinHandle<()>>,
 }
 
-impl ServingCheck {
-    /// Bind `path`, wait for its socket to accept, then answer every connection
-    /// with the table until dropped.
+impl SharedCheck {
+    /// Bind `path`, wait for its socket to accept, then answer every
+    /// connection with the table until dropped. `unknown` is what an unlisted
+    /// token gets, and it is the answer a start probe sees when the probe
+    /// carries no credential.
     ///
     /// The listener exists and accepts before this returns, so a service
     /// spawned next cannot see a missing socket.
-    pub fn start(path: impl Into<PathBuf>, answers: Vec<(String, Reply)>) -> std::io::Result<Self> {
+    pub fn start(path: impl Into<PathBuf>, unknown: Reply) -> std::io::Result<Self> {
         let path = path.into();
         let mut server = CheckServer::bind(&path)?;
-        for (token, reply) in answers {
-            server.answer(&token, reply);
-        }
+        server.unknown_answer(unknown);
         // The rule every start in the tree follows. The probe carries no
         // request, so the worker ignores it and `calls` stays at zero.
         server.wait_ready(SERVE_BOUND)?;
@@ -308,9 +319,11 @@ impl ServingCheck {
             )
         })?;
         let listener_fd = listener.as_raw_fd();
+        let inner = Arc::new(Mutex::new(server));
         let (stop_reader, stop) = UnixStream::pair()?;
+        let worker_inner = Arc::clone(&inner);
         let worker = std::thread::Builder::new()
-            .name("serving-check".to_string())
+            .name("shared-check".to_string())
             .spawn(move || {
                 // Held for the worker's life, so the descriptor registered
                 // below stays open.
@@ -358,6 +371,10 @@ impl ServingCheck {
                     }
                     // Edge-triggered: drain the queue the event reported, or a
                     // connection left behind is not reported again.
+                    let mut server = match worker_inner.lock() {
+                        Ok(server) => server,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
                     loop {
                         match server.accept_ready() {
                             Ok(Some(stream)) => {
@@ -374,18 +391,44 @@ impl ServingCheck {
             })?;
         Ok(Self {
             path,
+            inner,
             stop,
             worker: Some(worker),
         })
     }
 
-    /// The socket a service dials.
+    /// Answer `token` with `reply`.
+    pub fn answer(&self, token: &str, reply: Reply) {
+        self.lock().answer(token, reply);
+    }
+
+    /// Stop answering `token`.
+    pub fn forget(&self, token: &str) {
+        self.lock().forget(token);
+    }
+
+    /// Set what an unlisted token gets.
+    pub fn unknown_answer(&self, reply: Reply) {
+        self.lock().unknown_answer(reply);
+    }
+
+    /// How many `POST /check` requests this server has served.
+    pub fn calls(&self) -> usize {
+        self.lock().calls()
+    }
+
+    /// The socket a client dials.
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Lock the answer table and call count.
+    fn lock(&self) -> std::sync::MutexGuard<'_, CheckServer> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
-impl Drop for ServingCheck {
+impl Drop for SharedCheck {
     fn drop(&mut self) {
         // The event the worker waits on. The byte cannot block: the pair's
         // buffer is empty and one byte fits. A failed write means the worker
@@ -394,6 +437,28 @@ impl Drop for ServingCheck {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+/// A [`SharedCheck`] that only answers a fixed table, for fixtures that do not
+/// change answers between requests.
+pub struct ServingCheck {
+    inner: SharedCheck,
+}
+
+impl ServingCheck {
+    /// Bind `path` and answer every connection with `answers` until dropped.
+    pub fn start(path: impl Into<PathBuf>, answers: Vec<(String, Reply)>) -> std::io::Result<Self> {
+        let inner = SharedCheck::start(path, Reply::Unauthorised)?;
+        for (token, reply) in answers {
+            inner.answer(&token, reply);
+        }
+        Ok(Self { inner })
+    }
+
+    /// The socket a service dials.
+    pub fn path(&self) -> &Path {
+        self.inner.path()
     }
 }
 
