@@ -14,6 +14,10 @@ use crate::jwt::{hash_token, now_secs, AccessClaims, RefreshClaims, TokenKind};
 use crate::keys::KeyMaterial;
 use crate::rate_limit::RateLimiter;
 
+/// How long a change-password token lives: five minutes. Fixed, not a config
+/// key, because the token authorises one step and nothing longer is needed.
+pub const CHANGE_PASSWORD_TTL: u64 = 300;
+
 /// The signing keys, token lifetimes and login throttle the loop owns.
 pub struct AppState {
     pub keys: KeyMaterial,
@@ -23,12 +27,19 @@ pub struct AppState {
     /// The deployment every minted token is for. It travels in each token's
     /// `aud`, and a token for another audience is refused at the check route.
     pub audience: String,
-    /// The `[routes] prefix`: the four login routes answer under it, and the
-    /// refresh cookie is scoped to `{prefix}/refresh`.
+    /// The `[routes] prefix`: the login routes answer under it, and the refresh
+    /// cookie is scoped to `{prefix}/refresh`.
     pub prefix: String,
     /// The `[routes] login_page`: a failed login and a failed browser refresh
     /// redirect here.
     pub login_page: String,
+    /// The `[routes] change_password_page`: a login whose account must change
+    /// its password first redirects here.
+    pub change_password_page: String,
+    /// The `[password] min_password_length`, in characters.
+    pub min_password_length: u32,
+    /// How long a change-password token lives, in seconds.
+    pub change_password_ttl: u64,
     /// Borrowed only for the length of one call. The loop is one thread, and no
     /// borrow is held across a call that returns to it, so a borrow cannot fail
     /// at run time.
@@ -89,6 +100,15 @@ pub fn dispatch_public_key(state: &AppState) -> RawResponse {
 
 pub fn dispatch_check(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
     handle_check(req, state, db)
+}
+
+pub fn dispatch_password(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_password(req, state, db, peer_ip)
 }
 
 // ─── POST /auth/login ─────────────────────────────────────────────────────────
@@ -175,6 +195,9 @@ fn validate_next(next: Option<&str>) -> String {
 enum LoginOutcome {
     /// The password was right and both tokens were issued.
     Tokens(String, String),
+    /// The password was right but the account must change it first. The value
+    /// is the short change-password token.
+    MustChangePassword(String),
     /// No user has that password, or the username does not exist.
     InvalidCredentials,
     /// The database is locked. The user is the one the attempt verified, so the
@@ -241,6 +264,14 @@ fn verified_login(
         }
     };
 
+    if user.must_change_password {
+        return match finish_must_change_login(state, db, user, peer_ip) {
+            Ok(change_token) => LoginOutcome::MustChangePassword(change_token),
+            Err(LoginFailure::Busy) => LoginOutcome::Busy(verified_here),
+            Err(LoginFailure::Response(resp)) => LoginOutcome::Response(resp),
+        };
+    }
+
     match finish_login(state, db, user, peer_ip) {
         Ok((access_jwt, refresh_jwt)) => LoginOutcome::Tokens(access_jwt, refresh_jwt),
         Err(LoginFailure::Busy) => LoginOutcome::Busy(verified_here),
@@ -303,6 +334,24 @@ fn handle_login_form(
                 .header("Set-Cookie", session_cookie)
                 .header("Set-Cookie", refresh_cookie))
         }
+        LoginOutcome::MustChangePassword(change_token) => {
+            // The `session` cookie carries the change token, so `/check` refuses
+            // it and the browser cannot reach a protected page until the change.
+            let session_cookie = format!(
+                "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+                change_token, state.change_password_ttl
+            );
+            Ok(RawResponse::new(302)
+                .header(
+                    "Location",
+                    format!(
+                        "{}?next={}",
+                        state.change_password_page,
+                        url_encode_path(&next)
+                    ),
+                )
+                .header("Set-Cookie", session_cookie))
+        }
         LoginOutcome::InvalidCredentials => {
             let next_enc = url_encode_path(&next);
             Ok(RawResponse::new(302).header(
@@ -345,6 +394,15 @@ fn handle_login_json(
                 "expires_in":    state.access_ttl,
             });
 
+            Ok(RawResponse::new(200)
+                .content_type("application/json")
+                .body(resp_body.to_string()))
+        }
+        LoginOutcome::MustChangePassword(change_token) => {
+            let resp_body = serde_json::json!({
+                "change_password_token": change_token,
+                "expires_in":           state.change_password_ttl,
+            });
             Ok(RawResponse::new(200)
                 .content_type("application/json")
                 .body(resp_body.to_string()))
@@ -663,6 +721,142 @@ fn unavailable() -> RawResponse {
         .body(r#"{"error":"unavailable"}"#)
 }
 
+// ─── POST /auth/password ─────────────────────────────────────────────────────
+
+/// The change-password route: reads the current password, validates the new
+/// one, sets it and issues a normal session and refresh token.
+///
+/// The credential is the `session` cookie or a bearer token, and it must be a
+/// normal session token or a change-password token. A wrong current password is
+/// a login failure in every respect: it counts toward both limits and a locked
+/// account is refused before the verify.
+fn handle_password(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    let fields = parse_form_body(&req.body);
+    let current_password = form_field(&fields, "current_password").unwrap_or("");
+    let new_password = form_field(&fields, "new_password").unwrap_or("");
+    let new_password_confirm = form_field(&fields, "new_password_confirm").unwrap_or("");
+    let next = validate_next(form_field(&fields, "next"));
+
+    // The credential is the `session` cookie or a bearer token.
+    let token = req
+        .header("cookie")
+        .and_then(|h| cookie(h, "session"))
+        .map(|v| v.to_string())
+        .or_else(|| bearer_token(req).map(|v| v.to_string()));
+    let Some(token) = token else {
+        return Ok(redirect_to_login(state));
+    };
+    let claims = match state.keys.jwt.decode_access_or_change_password(&token) {
+        Ok(data) => data.claims,
+        Err(_) => return Ok(redirect_to_login(state)),
+    };
+
+    // The database's identity, not the token's frozen one, as /check does. A
+    // deleted user is refused at the login page.
+    let loaded = match db.user_get_by_id(&claims.sub) {
+        Ok(Some(user)) => user,
+        Ok(None) => return Ok(redirect_to_login(state)),
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error loading the user for a password change");
+            return Ok(internal_error());
+        }
+    };
+
+    // The account lock, checked before the verify exactly as login does, so
+    // the lock state is never revealed.
+    match account_lock_check(db, &loaded.username, current_password) {
+        Ok(true) => return Ok(password_failure(state, "invalid_current", &next)),
+        Ok(false) => {}
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error checking the account lock");
+            return Ok(internal_error());
+        }
+    }
+
+    let user = match db.user_verify_password(&loaded.username, current_password) {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            warn!(ip = %peer_ip, reason = "invalid_current", "password change failure");
+            note_login_failure(state, peer_ip);
+            match db.account_lock_record_failure(
+                &loaded.username,
+                state.account_lock_max_attempts,
+                state.account_lock_secs as i64,
+            ) {
+                Ok(_) => {}
+                Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+                Err(e) => {
+                    warn!(error = %e, "db error recording the password-change failure");
+                    return Ok(internal_error());
+                }
+            }
+            return Ok(password_failure(state, "invalid_current", &next));
+        }
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error verifying the current password");
+            return Ok(internal_error());
+        }
+    };
+
+    // The new password: length first, then the two equality checks. NIST
+    // 800-63B sets no rule beyond the length, so nothing else is checked.
+    if new_password.chars().count() < state.min_password_length as usize {
+        return Ok(password_failure(state, "too_short", &next));
+    }
+    if new_password != new_password_confirm {
+        return Ok(password_failure(state, "mismatch", &next));
+    }
+    if new_password == current_password {
+        return Ok(password_failure(state, "same_as_current", &next));
+    }
+
+    match finish_password_change(state, db, &user, new_password, peer_ip) {
+        Ok((access_jwt, refresh_jwt)) => {
+            let session_cookie = format!(
+                "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+                access_jwt, state.access_ttl
+            );
+            let refresh_cookie = format!(
+                "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age={}",
+                refresh_jwt, state.prefix, state.refresh_ttl
+            );
+            Ok(RawResponse::new(302)
+                .header("Location", url_encode_path(&next))
+                .header("Set-Cookie", session_cookie)
+                .header("Set-Cookie", refresh_cookie))
+        }
+        Err(LoginFailure::Busy) => Err(Busy { verified: None }),
+        Err(LoginFailure::Response(resp)) => Ok(resp),
+    }
+}
+
+/// A 302 to the login page, for a missing or wrong credential.
+fn redirect_to_login(state: &AppState) -> RawResponse {
+    RawResponse::new(302).header("Location", state.login_page.as_str())
+}
+
+/// A 302 back to the change page with a stable error code and the original
+/// `next`.
+fn password_failure(state: &AppState, code: &str, next: &str) -> RawResponse {
+    RawResponse::new(302).header(
+        "Location",
+        format!(
+            "{}?error={}&next={}",
+            state.change_password_page,
+            code,
+            url_encode_path(next)
+        ),
+    )
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Why a login whose password was right has not answered.
@@ -715,6 +909,69 @@ fn finish_login(
     Ok((access_jwt, refresh_jwt))
 }
 
+/// Complete a password change whose current password was right: issue the new
+/// session and refresh tokens, revoke the old refresh tokens, then set the new
+/// password.
+///
+/// The password write is last, after the refresh-token store. A lock on the
+/// store or the revoke is safe to retry: the password is still the old one, so
+/// the retry's current-password check passes and it starts over. A lock on the
+/// password write itself also leaves the old password in place, and the retry's
+/// revoke removes the refresh row the first attempt stored, so nothing is
+/// orphaned.
+fn finish_password_change(
+    state: &AppState,
+    db: &Db,
+    user: &m6_auth::User,
+    new_password: &str,
+    peer_ip: &str,
+) -> Result<(String, String), LoginFailure> {
+    note_login_success(state, peer_ip);
+    if let Err(e) = db.account_lock_clear(&user.username) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to clear the account lock");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+
+    let (access_jwt, refresh_jwt) =
+        issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles).map_err(|e| {
+            warn!(error = %e, "failed to issue tokens");
+            LoginFailure::Response(internal_error())
+        })?;
+
+    if let Err(e) = db.refresh_tokens_revoke_all(&user.id) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to revoke refresh tokens");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+
+    let refresh_hash = hash_token(&refresh_jwt);
+    let now = now_secs();
+    if let Err(e) = db.refresh_token_store(&user.id, &refresh_hash, now + state.refresh_ttl as i64)
+    {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to store refresh token");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+
+    if let Err(e) = db.user_set_password(&user.username, new_password) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to set the new password");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+
+    info!(username = %user.username, ip = %peer_ip, "password changed");
+    Ok((access_jwt, refresh_jwt))
+}
+
 fn issue_tokens(
     state: &AppState,
     user_id: &str,
@@ -752,6 +1009,50 @@ fn issue_tokens(
     Ok((access_jwt, refresh_jwt))
 }
 
+/// Complete a login whose password was right but whose account must change its
+/// password first: clear the failure counts and issue the short change-password
+/// token. No session and no refresh token are issued, so the browser cannot
+/// reach a protected page until the change.
+fn finish_must_change_login(
+    state: &AppState,
+    db: &Db,
+    user: &m6_auth::User,
+    peer_ip: &str,
+) -> Result<String, LoginFailure> {
+    note_login_success(state, peer_ip);
+    if let Err(e) = db.account_lock_clear(&user.username) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to clear the account lock");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+
+    let change_token = issue_change_password_token(state, user).map_err(|e| {
+        warn!(error = %e, "failed to issue the change-password token");
+        LoginFailure::Response(internal_error())
+    })?;
+
+    info!(username = %user.username, ip = %peer_ip, "login requires a password change");
+    Ok(change_token)
+}
+
+fn issue_change_password_token(state: &AppState, user: &m6_auth::User) -> anyhow::Result<String> {
+    let now = now_secs();
+    let claims = AccessClaims {
+        iss: state.issuer.clone(),
+        aud: state.audience.clone(),
+        sub: user.id.clone(),
+        exp: now + state.change_password_ttl as i64,
+        iat: now,
+        jti: m6_auth::new_token_id(),
+        username: user.username.clone(),
+        groups: user.groups.clone(),
+        roles: user.roles.clone(),
+    };
+    state.keys.jwt.encode_change_password(&claims)
+}
+
 pub fn internal_error() -> RawResponse {
     RawResponse::new(500)
         .content_type("application/json")
@@ -782,6 +1083,9 @@ mod tests {
             audience: "test.example.com".to_string(),
             prefix: "/auth".to_string(),
             login_page: "/login".to_string(),
+            change_password_page: "/change-password".to_string(),
+            min_password_length: 12,
+            change_password_ttl: CHANGE_PASSWORD_TTL,
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
             account_lock_max_attempts: 5,
             account_lock_secs: 86400,
