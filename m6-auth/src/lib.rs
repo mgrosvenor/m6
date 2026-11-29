@@ -1,5 +1,6 @@
 pub mod build_info;
 pub mod jwt;
+pub mod webauthn;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,20 @@ pub struct ApiToken {
     pub expires_at: i64,
 }
 
+/// One passkey row: the credential id, the user's label, the serialised
+/// WebAuthn `Passkey` and the creation time.
+///
+/// The serialised `Passkey` holds the public key, the sign counter and the
+/// transports. The credential id is the row key, and the user id is the
+/// WebAuthn user handle, which the account's own UUID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyRecord {
+    pub cred_id: String,
+    pub name: String,
+    pub credential: String,
+    pub created_at: i64,
+}
+
 /// One account's lock state: how many consecutive failures it has, and the
 /// Unix time the lock ends (0 when not locked). Stored in `account_locks`, so
 /// a restart forgets nothing.
@@ -85,6 +100,9 @@ pub enum AuthError {
 
     #[error("api token not found: {0}")]
     ApiTokenNotFound(String),
+
+    #[error("passkey not found: {0}")]
+    PasskeyNotFound(String),
 
     #[error("roles column for user {0} is not valid JSON: {1}")]
     Roles(String, serde_json::Error),
@@ -165,6 +183,24 @@ CREATE TABLE IF NOT EXISTS account_locks (
     user_id      TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     failures     INTEGER NOT NULL DEFAULT 0,
     locked_until INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS passkeys (
+    cred_id     TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    credential  TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS passkeys_user_id ON passkeys(user_id);
+
+CREATE TABLE IF NOT EXISTS enrolment_codes (
+    code_hash  TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at    INTEGER
 );
 ";
 
@@ -968,6 +1004,120 @@ impl Db {
             params![username, locked_until],
         )?;
         Ok(())
+    }
+
+    // ── Passkey ops ───────────────────────────────────────────────────────────
+
+    /// Store one passkey against an account. The `credential` field is the
+    /// serialised WebAuthn `Passkey`, and the caller serialises and deserialises
+    /// it through [`crate::webauthn`], so the storage layer never reads the
+    /// public key or the counter it holds.
+    pub fn passkey_store(
+        &self,
+        cred_id: &str,
+        user_id: &str,
+        name: &str,
+        credential: &str,
+    ) -> Result<()> {
+        let created_at = crate::jwt::now_secs();
+        self.0.execute(
+            "INSERT INTO passkeys (cred_id, user_id, name, credential, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cred_id, user_id, name, credential, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// Whether any account already holds this credential id. The finish route
+    /// refuses a second registration of the same id, as the WebAuthn
+    /// specification requires.
+    pub fn passkey_cred_id_exists(&self, cred_id: &str) -> Result<bool> {
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM passkeys WHERE cred_id = ?1)",
+            params![cred_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// One account's passkeys, newest first.
+    pub fn passkey_list(&self, user_id: &str) -> Result<Vec<PasskeyRecord>> {
+        let mut stmt = self.0.prepare(
+            "SELECT cred_id, name, credential, created_at FROM passkeys
+             WHERE user_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |row| {
+            Ok(PasskeyRecord {
+                cred_id: row.get(0)?,
+                name: row.get(1)?,
+                credential: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let records: std::result::Result<Vec<PasskeyRecord>, rusqlite::Error> = rows.collect();
+        Ok(records?)
+    }
+
+    /// Replace the serialised `Passkey` for one credential id, after an
+    /// authentication advanced the counter or the backup state.
+    pub fn passkey_update_credential(&self, cred_id: &str, credential: &str) -> Result<()> {
+        let n = self.0.execute(
+            "UPDATE passkeys SET credential = ?2 WHERE cred_id = ?1",
+            params![cred_id, credential],
+        )?;
+        if n == 0 {
+            return Err(AuthError::PasskeyNotFound(cred_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Remove one passkey, returning whether a row was removed.
+    pub fn passkey_delete(&self, cred_id: &str) -> Result<bool> {
+        let n = self.0.execute(
+            "DELETE FROM passkeys WHERE cred_id = ?1",
+            params![cred_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    // ── Enrolment code ops ───────────────────────────────────────────────────
+
+    /// Store an enrolment code's hash for one account, expiring at `expires_at`.
+    pub fn enrolment_code_issue(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        let created_at = crate::jwt::now_secs();
+        self.0.execute(
+            "INSERT INTO enrolment_codes (code_hash, user_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![code_hash, user_id, created_at, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Redeem an enrolment code: mark it used and return the account it names.
+    ///
+    /// One `UPDATE ... RETURNING` statement, so the check for an unused and
+    /// unexpired row and the mark are one step, and a second redemption of the
+    /// same code finds no row and returns `None`. An expired or absent code
+    /// returns `None` the same way, so the two are not told apart.
+    pub fn enrolment_code_redeem(&self, code_hash: &str) -> Result<Option<String>> {
+        let now = crate::jwt::now_secs();
+        let result = self.0.query_row(
+            "UPDATE enrolment_codes SET used_at = ?1
+             WHERE code_hash = ?2 AND used_at IS NULL AND expires_at > ?1
+             RETURNING user_id",
+            params![now, code_hash],
+            |row| row.get::<_, String>(0),
+        );
+        match result {
+            Ok(user_id) => Ok(Some(user_id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AuthError::Db(e)),
+        }
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
@@ -1865,5 +2015,134 @@ mod tests {
             !AuthError::UserNotFound("alice".to_string()).is_busy(),
             "an answered row is not a lock"
         );
+    }
+
+    // ── Passkey storage ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_passkey_stores_lists_and_deletes() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.passkey_store("cred-1", &user.id, "phone", "{\"k\":1}")
+            .expect("store");
+
+        assert!(db.passkey_cred_id_exists("cred-1").expect("exists"));
+        assert!(
+            !db.passkey_cred_id_exists("cred-2").expect("absent"),
+            "an unknown credential id is absent"
+        );
+
+        let list = db.passkey_list(&user.id).expect("list");
+        assert_eq!(list.len(), 1, "one row: {list:?}");
+        assert_eq!(list[0].cred_id, "cred-1");
+        assert_eq!(list[0].name, "phone");
+        assert_eq!(list[0].credential, "{\"k\":1}");
+
+        assert!(db.passkey_delete("cred-1").expect("delete"));
+        assert!(!db.passkey_delete("cred-1").expect("delete again"), "gone");
+        assert!(db.passkey_list(&user.id).expect("list").is_empty());
+    }
+
+    #[test]
+    fn a_passkey_update_changes_the_credential_and_names_an_absent_one() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.passkey_store("cred-1", &user.id, "phone", "{\"counter\":0}")
+            .expect("store");
+
+        db.passkey_update_credential("cred-1", "{\"counter\":1}")
+            .expect("update");
+        assert_eq!(
+            db.passkey_list(&user.id).expect("list")[0].credential,
+            "{\"counter\":1}",
+            "the counter advanced"
+        );
+
+        let err = db
+            .passkey_update_credential("absent", "{}")
+            .expect_err("an absent credential id");
+        assert!(matches!(err, AuthError::PasskeyNotFound(_)), "{err:?}");
+    }
+
+    /// Deleting a user removes their passkeys through the foreign key.
+    #[test]
+    fn deleting_a_user_removes_their_passkeys() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.passkey_store("cred-1", &user.id, "phone", "{}")
+            .expect("store");
+        db.user_delete("alice").expect("delete");
+        assert!(
+            !db.passkey_cred_id_exists("cred-1").expect("exists"),
+            "the cascade removed the passkey"
+        );
+    }
+
+    // ── Enrolment codes ───────────────────────────────────────────────────────
+
+    #[test]
+    fn an_enrolment_code_redeems_once() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        let now = crate::jwt::now_secs();
+        db.enrolment_code_issue(&user.id, "hash-1", now + 900)
+            .expect("issue");
+
+        assert_eq!(
+            db.enrolment_code_redeem("hash-1").expect("redeem").as_deref(),
+            Some(user.id.as_str()),
+            "the first redemption names the account"
+        );
+        assert!(
+            db.enrolment_code_redeem("hash-1").expect("redeem").is_none(),
+            "the second redemption is refused"
+        );
+    }
+
+    #[test]
+    fn an_expired_enrolment_code_is_refused() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.enrolment_code_issue(&user.id, "hash-1", 1)
+            .expect("issue");
+        assert!(
+            db.enrolment_code_redeem("hash-1").expect("redeem").is_none(),
+            "an expired code answers none"
+        );
+    }
+
+    #[test]
+    fn an_unknown_enrolment_code_is_refused() {
+        let (db, _f) = tmp_db();
+        assert!(
+            db.enrolment_code_redeem("absent").expect("redeem").is_none(),
+            "an unknown code answers none"
+        );
+    }
+
+    // ── The WebAuthn engine ────────────────────────────────────────────────────
+
+    #[test]
+    fn the_webauthn_engine_refuses_a_wrong_relying_party_id() {
+        let err = crate::webauthn::Webauthn::new(
+            "evil.example.net",
+            "https://example.com",
+            "example.com",
+        )
+        .expect_err("the rp_id is not an effective domain of the origin");
+        assert!(err.to_string().contains("rp_id"), "{err}");
+    }
+
+    #[test]
+    fn the_webauthn_engine_accepts_a_valid_pair() {
+        let wauthn = crate::webauthn::Webauthn::new(
+            "example.com",
+            "https://example.com",
+            "example.com",
+        )
+        .expect("a valid rp id and origin");
+        let origins = wauthn.allowed_origins();
+        assert_eq!(origins.len(), 1, "one allowed origin");
+        assert_eq!(origins[0].as_str(), "https://example.com/");
     }
 }
