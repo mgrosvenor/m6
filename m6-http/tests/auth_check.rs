@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -480,6 +481,37 @@ fn a_check_that_is_refused_is_401_with_www_authenticate() {
         Some("Bearer"),
         "{}",
         response.headers
+    );
+}
+
+/// The fixture's check server answers a `POST /check` on its own, without the
+/// test driving [`CheckServer::serve_one`] on a freshly spawned thread.
+///
+/// Every fast-answer test, the refresh-cookie one included, depends on this:
+/// a cold server served by a fresh thread can miss m6-http's 50 ms check
+/// deadline under a parallel workspace run and turn the expected answer into
+/// a 503. This pins the harness property the fix restores, that the worker is
+/// already waiting when a request arrives.
+#[test]
+fn the_check_server_is_warm_before_the_first_request() {
+    let srv = TestServer::start();
+    let mut stream = UnixStream::connect(srv.check.path()).expect("connect to the check server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .expect("set the read timeout");
+    stream
+        .write_all(
+            b"POST /check HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer opaque-token\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .expect("send the check request");
+    let mut reply = Vec::new();
+    stream
+        .read_to_end(&mut reply)
+        .expect("a warm check server answers without a serve_one driver");
+    let text = String::from_utf8_lossy(&reply);
+    assert!(
+        text.starts_with("HTTP/1.1 401"),
+        "the warm server answers the default 401 for an unlisted token: {text}"
     );
 }
 
