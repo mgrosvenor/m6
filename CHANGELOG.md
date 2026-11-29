@@ -38,6 +38,12 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
+## Unreleased
+
+### Fixed
+
+- **The auth-check test fixture answers on a worker that is already waiting.** The old fixture answered each check from a thread the test spawned for the request, which could miss m6-http's 50 ms `POST /check` deadline under a parallel workspace run and turn an expected 401 or redirect into a 503. The fixture now uses the warm `SharedCheck` test authority, and a new test pins that it answers before the first request.
+
 ## 1.18.0, 2026-11-29
 
 **The 1.18 line replaces the site generation ID with the standard `PURGE` method, a cache registration over one open connection and a change counter, records redirects, consent and the backbone `Via` in the access line, and carries the original host on the HTTP/2 forward.**
