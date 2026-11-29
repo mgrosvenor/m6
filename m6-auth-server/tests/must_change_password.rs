@@ -199,7 +199,7 @@ fn http_request(svc: &mut Service, socket_path: &Path, request: &str) -> String 
 /// POST to `/check` on the check socket with the given bearer token.
 fn check(env: &TestEnv, token: &str) -> String {
     let mut stream = UnixStream::connect(&env.check_socket_path)
-        .unwrap_or_else(|e| panic!("connect {:?}: {}", &env.check_socket_path, e));
+        .unwrap_or_else(|e| panic!("connect {:?}: {}", env.check_socket_path, e));
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
