@@ -479,8 +479,8 @@ impl Db {
         let mut stmt = self
             .0
             .prepare("SELECT id, username, roles, created_at, must_change_password FROM users ORDER BY username")?;
-        let rows: std::result::Result<Vec<UserRow>, rusqlite::Error> =
-            stmt.query_map([], |row| {
+        let rows: std::result::Result<Vec<UserRow>, rusqlite::Error> = stmt
+            .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
@@ -699,8 +699,8 @@ impl Db {
              WHERE m.group_id = ?1
              ORDER BY u.username",
         )?;
-        let rows: std::result::Result<Vec<UserRow>, rusqlite::Error> =
-            stmt.query_map(params![group_id], |row| {
+        let rows: std::result::Result<Vec<UserRow>, rusqlite::Error> = stmt
+            .query_map(params![group_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
