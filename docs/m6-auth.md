@@ -40,7 +40,7 @@ Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the
 
 | method | path | listener | what it does | success |
 |---|---|---|---|---|
-| `POST` | `/auth/login` | primary | checks a password and issues an access token and a refresh token | 302 with cookies for a form client, 200 with JSON for a JSON client |
+| `POST` | `/auth/login` | primary | checks a password and issues a session, or a change-password token when the flag is set | 302 with cookies for a form client, 200 with JSON for a JSON client |
 | `POST` | `/auth/refresh` | primary | issues a new access token from a refresh token | 200 with JSON for a bearer client |
 | `GET` | `/auth/refresh` | primary | the browser refresh: issues a new session cookie and returns to `next` | 302 with a session cookie |
 | `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens | 302 for the browser path, 204 for the bearer path |
