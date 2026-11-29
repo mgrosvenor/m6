@@ -452,6 +452,30 @@ fn test_user_unlock_clears_the_lock() {
     assert_eq!(lock.failures, 0, "unlock must reset the failure count");
 }
 
+/// `user passwd` and `user unlock` each record one audit line on stdout that
+/// names the username and never the password.
+#[test]
+fn user_passwd_and_unlock_record_an_audit_line() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("user password changed"), "stdout: {log}");
+    assert!(log.contains("\"username\":\"alice\""), "stdout: {log}");
+    assert!(
+        !log.contains("newpass"),
+        "the new password must not be logged: {log}"
+    );
+
+    let out = env.run(&["user", "unlock", "alice"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("user unlocked"), "stdout: {log}");
+    assert!(log.contains("\"username\":\"alice\""), "stdout: {log}");
+}
+
 // ── user roles ────────────────────────────────────────────────────────────────
 
 #[test]
