@@ -16,6 +16,10 @@ pub fn new_token_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// The most characters a username contributes to one log field. Shared by the
+/// auth server and the CLI so the two truncate the same way.
+pub const LOG_USERNAME_MAX_CHARS: usize = 64;
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +500,19 @@ impl Db {
             users.push(self.row_to_user(id, uname, roles_json, created_at, must_change)?);
         }
         Ok(users)
+    }
+
+    /// Whether a user with this username exists, without loading their roles
+    /// or groups. The login failure log uses this to say `known_user` without
+    /// changing the answer, which stays the same for a wrong password and a
+    /// missing user.
+    pub fn user_exists(&self, username: &str) -> Result<bool> {
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
+            params![username],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
     }
 
     pub fn user_delete(&self, username: &str) -> Result<()> {
@@ -1324,6 +1341,16 @@ mod tests {
                 .must_change_password,
             "a password change must clear the flag"
         );
+    }
+
+    #[test]
+    fn user_exists_reports_whether_the_row_is_there() {
+        let (db, _f) = tmp_db();
+        assert!(!db.user_exists("alice").expect("absent"), "not created yet");
+        db.user_create_test("alice", "first", &[]).expect("create");
+        assert!(db.user_exists("alice").expect("present"), "created");
+        db.user_delete("alice").expect("delete");
+        assert!(!db.user_exists("alice").expect("deleted"), "gone again");
     }
 
     /// A database created before the column existed gains it on open, so an
