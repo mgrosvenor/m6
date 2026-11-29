@@ -34,8 +34,9 @@ Section 2 begins with what the service owns.
 ## 2. The service
 
 `m6-auth-server` owns five routes on two Unix sockets: login, refresh, logout and the public key on the primary socket, and check on the check socket.
-Table 1 gives them.
-Take from it that every route is a literal path, so the service has no route configuration.
+Table 1 gives them with the default paths.
+The four primary paths begin with the configured `[routes] prefix`, which defaults to `/auth`, and `/check` is fixed.
+Section 4 gives the two `[routes]` keys, and section 5 gives the redirects the configured login page controls.
 
 | method | path | listener | what it does | success |
 |---|---|---|---|---|
@@ -116,7 +117,7 @@ Section 11.3 lists the lines this service adds to core's lifecycle lines.
 
 The service's own configuration is one *TOML* (Tom's Obvious, Minimal Language) file.
 Table 3 gives its keys, including the two *PEM* (Privacy-Enhanced Mail) key paths.
-Take from it that `[storage]` and `[keys]` are the required sections, that the issuer must come from the config or from `[site] domain`, and that the lifetimes, audience and rate limit have defaults.
+Take from it that `[storage]` and `[keys]` are the required sections, that the issuer must come from the config or from `[site] domain`, and that the lifetimes, audience, rate limit and route paths have defaults.
 
 | section | key | type | default | notes |
 |---|---|---|---|---|
@@ -129,11 +130,17 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[keys]` | `public_key` | string | required | path to the PEM public key, absolute |
 | `[rate_limit]` | `max_attempts` | integer | `5` | failed logins allowed per address per window |
 | `[rate_limit]` | `window_secs` | integer | `900` | length of the failure window in seconds |
+| `[routes]` | `prefix` | string | `/auth` | the prefix of the four login routes, which answer at `<prefix>/login`, `<prefix>/refresh`, `<prefix>/logout` and `<prefix>/public-key` |
+| `[routes]` | `login_page` | string | `/login` | the page a failed login and a failed browser refresh redirect to |
 
 **Table 3: the config keys and their defaults.**
 
-Every path in this file is absolute.
-A relative path stops the service at startup with exit 2, and the error names the setting (`secret_path`, `m6-core/src/config.rs:553`).
+The `[storage]` and `[keys]` paths in this file are absolute.
+A relative filesystem path stops the service at startup with exit 2, and the error names the setting (`secret_path`, `m6-core/src/config.rs:553`).
+
+A `[routes]` value is a URL path, not a filesystem path.
+It must start with `/`, not end with `/`, and carry no `?`, `#` or control character.
+A value that breaks these stops the start with exit 2 and names the setting, `[routes] prefix` or `[routes] login_page`.
 
 The `issuer` falls back to `[site] domain` in the `site.toml` that the optional `site_toml` key names.
 When neither the config nor that file names one, the start stops with exit 2 and the error names `[tokens] issuer`.
@@ -165,6 +172,18 @@ public_key  = "/run/credentials/m6-auth-login.service/auth.pub"
 max_attempts = 5                  # failed logins per address
 window_secs  = 900                # 15 minutes
 ```
+
+The `[routes]` table is optional, and a deployment that keeps the default paths omits it.
+A website that wants its login away from paths scanners probe sets both:
+
+```toml
+[routes]
+prefix     = "/members"
+login_page = "/members/sign-in"
+```
+
+The prefix replaces `/auth` in the four login routes, and the login page replaces `/login` in the login and refresh redirects.
+Section 7 gives the matching `[[route]]` entries the site config needs.
 
 `m6-user-guide.md` section 7.2 sets out the `LoadCredential` and `StateDirectory` lines that supply the keys and the database directory.
 The check unit's config at `/etc/m6/check/m6-auth.conf` is this file with `private_key` removed and the login unit name in `public_key` replaced by the check unit name.
@@ -242,14 +261,14 @@ Take from it that both credential outcomes are redirects and a blocked address g
 | condition | status | body or headers |
 |---|---|---|
 | valid credentials | 302 | `Location: <next>`, `Set-Cookie: session=...`, `Set-Cookie: refresh=...` |
-| wrong username or password | 302 | `Location: /login?error=invalid&next=<encoded next>` |
+| wrong username or password | 302 | `Location: <login_page>?error=invalid&next=<encoded next>` |
 | blocked address | 429 | `Retry-After: <seconds left in the window>`, body `Too Many Requests` |
 
 **Table 4: the three form login outcomes.**
 
 Both cookies carry `HttpOnly`, `Secure` and `SameSite=Lax`.
 The session cookie has `Path=/` and `Max-Age=<access_ttl>`.
-The refresh cookie has `Path=/auth/refresh` and `Max-Age=<refresh_ttl>`.
+The refresh cookie has `Path=<prefix>/refresh` and `Max-Age=<refresh_ttl>`, where `<prefix>` is `[routes] prefix`.
 A `next` value passes when it starts with `/` and its second byte is neither `/` nor `\` (`is_same_origin_path`, `m6-core/src/http.rs:249`).
 A passing value is the `Location`, and `/` is the `Location` when `next` is absent or fails.
 
@@ -279,7 +298,7 @@ A browser sends the `refresh` cookie, and a JSON client sends `{"refresh_token":
 A browser refresh answers 302.
 On success the `Location` is the `Referer` when that value passes the same two-byte check as `next`, and `/` otherwise.
 The response sets a new session cookie.
-A missing, invalid or expired refresh token answers 302 to `/login`.
+A missing, invalid or expired refresh token answers 302 to the configured `login_page`.
 
 Table 6 gives the JSON refresh responses.
 Take from it that a failed refresh is a 401 and a malformed body is a 400.
@@ -301,7 +320,7 @@ Section 6 gives both token shapes.
 
 `POST /auth/logout` clears the browser's cookies, and a bearer request revokes refresh tokens.
 The browser path needs no valid session and answers 302 to `/` with both cookies cleared.
-A browser sends no `refresh` cookie to this path because that cookie's `Path` is `/auth/refresh`, so a browser logout revokes no refresh row and the refresh token stays valid until its `exp`.
+A browser sends no `refresh` cookie to this path because that cookie's `Path` is `<prefix>/refresh`, so a browser logout revokes no refresh row and the refresh token stays valid until its `exp`.
 A JSON client sends `Authorization: Bearer <access token>`.
 The service decodes the access token, deletes every refresh token of that user and answers 204.
 An invalid bearer token also gets 204 and revokes nothing.
@@ -397,6 +416,11 @@ backend = "m6-auth"
 
 The login glob matches the primary socket only, because the check socket's name begins with `check-`.
 The same login backend serves one process or two.
+
+The three `[[route]]` paths are the site's half of the auth prefix, and they match this service's `[routes] prefix`.
+A deployment that changes the prefix changes these site paths to match, so m6-http forwards `<prefix>/login`, `<prefix>/logout` and `<prefix>/refresh` to the auth backend.
+The login page the service redirects to is a site route too, normally a template served by m6-html, and its path is the `[routes] login_page` value.
+m6-http's browser 401 redirect names the default `/login` and `/auth/refresh`, so a deployment that moves the paths must also change that redirect in m6-http.
 
 `[auth] backend` names the check backend.
 m6-http probes each member once at start: 401 or 503 passes, 404 stops the start, and a refused connection warns (`m6-http.md` startup step 8).

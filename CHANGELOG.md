@@ -38,6 +38,17 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
+## Unreleased
+
+### Added
+
+- **`m6-auth-server` route paths and login page are configurable.**
+  The four login routes were fixed at `/auth/*`, and the login redirects were fixed at `/login`.
+  The config now takes `[routes] prefix` (default `/auth`) and `[routes] login_page` (default `/login`), and the routes, the login and refresh redirects and the refresh cookie `Path` follow them.
+  A website might want its login away from paths scanners probe, and the defaults keep the old paths.
+  A value that does not start with `/`, ends with `/`, or carries a `?`, `#` or control character stops the start with exit 2 and names the setting.
+  Verified by `m6-auth-server/tests/routes_config.rs`, which runs the service on a custom prefix and login page and asserts the configured paths answer, the old paths 404, the redirects and cookie name the configured values, and the invalid values stop the start.
+
 ## 1.18.0, 2026-11-29
 
 **The 1.18 line replaces the site generation ID with the standard `PURGE` method, a cache registration over one open connection and a change counter, records redirects, consent and the backbone `Via` in the access line, and carries the original host on the HTTP/2 forward.**

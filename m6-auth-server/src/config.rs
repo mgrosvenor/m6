@@ -9,6 +9,7 @@ struct RawConfig {
     tokens: Option<TokensConfig>,
     keys: KeysConfig,
     rate_limit: Option<RateLimitConfig>,
+    routes: Option<RawRoutesConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -31,6 +32,86 @@ struct KeysConfig {
     /// as one, because the key's bytes are never in the config.
     private_key: Option<PathBuf>,
     public_key: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawRoutesConfig {
+    prefix: Option<String>,
+    login_page: Option<String>,
+}
+
+/// `[routes]` — the paths this service serves and the login page it redirects
+/// to. Both have defaults, so an existing config keeps today's paths.
+#[derive(Debug, Clone)]
+pub struct Routes {
+    /// The prefix of the four login routes: `{prefix}/login`,
+    /// `{prefix}/refresh`, `{prefix}/logout` and `{prefix}/public-key`. The
+    /// check route is not under it.
+    pub prefix: String,
+    /// The page a failed login and a failed browser refresh redirect to.
+    pub login_page: String,
+}
+
+impl Routes {
+    pub const DEFAULT_PREFIX: &str = "/auth";
+    pub const DEFAULT_LOGIN_PAGE: &str = "/login";
+
+    /// Read `[routes]` alone, before the full config load. The route table the
+    /// service serves is built from the prefix, and `Site::load_deferring_dump`
+    /// needs that table before the rest of the config is read.
+    pub fn load(config_path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct RoutesFile {
+            routes: Option<RawRoutesConfig>,
+        }
+        let text = std::fs::read_to_string(config_path)
+            .with_context(|| format!("reading config: {}", config_path.display()))?;
+        let file: RoutesFile = toml::from_str(&text)
+            .with_context(|| format!("parsing TOML: {}", config_path.display()))?;
+        Self::from_raw(file.routes)
+    }
+
+    fn from_raw(raw: Option<RawRoutesConfig>) -> Result<Self> {
+        let raw = raw.unwrap_or_default();
+        Ok(Routes {
+            prefix: validate_route_path(
+                "[routes] prefix",
+                raw.prefix
+                    .unwrap_or_else(|| Self::DEFAULT_PREFIX.to_string()),
+            )?,
+            login_page: validate_route_path(
+                "[routes] login_page",
+                raw.login_page
+                    .unwrap_or_else(|| Self::DEFAULT_LOGIN_PAGE.to_string()),
+            )?,
+        })
+    }
+}
+
+/// A path a route or a redirect uses. It must start with `/`, not end with
+/// `/`, and carry no `?`, `#` or control character. A path that breaks these
+/// would not match what a browser sends, or could smuggle a query or a
+/// fragment into a redirect this service writes.
+fn validate_route_path(setting: &str, value: String) -> Result<String> {
+    if !value.starts_with('/') {
+        return Err(anyhow!("{setting}: must start with \"/\": got \"{value}\""));
+    }
+    if value.ends_with('/') {
+        return Err(anyhow!(
+            "{setting}: must not end with \"/\": got \"{value}\""
+        ));
+    }
+    if value.contains('?') || value.contains('#') {
+        return Err(anyhow!(
+            "{setting}: must not contain \"?\" or \"#\": got \"{value}\""
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(anyhow!(
+            "{setting}: must not contain a control character: got \"{value}\""
+        ));
+    }
+    Ok(value)
 }
 
 /// `[rate_limit]` — the login throttle, in the config rather than hard-coded.
@@ -65,6 +146,7 @@ pub struct AuthConfig {
     /// Failed logins allowed per IP per `rate_limit_window_secs`.
     pub rate_limit_max_attempts: u32,
     pub rate_limit_window_secs: u64,
+    pub routes: Routes,
 }
 
 impl AuthConfig {
@@ -133,6 +215,8 @@ impl AuthConfig {
             .window_secs
             .unwrap_or(crate::rate_limit::DEFAULT_WINDOW_SECS);
 
+        let routes = Routes::from_raw(raw.routes)?;
+
         Ok(AuthConfig {
             db_path,
             access_ttl,
@@ -143,6 +227,7 @@ impl AuthConfig {
             public_key_path,
             rate_limit_max_attempts,
             rate_limit_window_secs,
+            routes,
         })
     }
 }

@@ -23,6 +23,12 @@ pub struct AppState {
     /// The deployment every minted token is for. It travels in each token's
     /// `aud`, and a token for another audience is refused at the check route.
     pub audience: String,
+    /// The `[routes] prefix`: the four login routes answer under it, and the
+    /// refresh cookie is scoped to `{prefix}/refresh`.
+    pub prefix: String,
+    /// The `[routes] login_page`: a failed login and a failed browser refresh
+    /// redirect here.
+    pub login_page: String,
     /// Borrowed only for the length of one call. The loop is one thread, and no
     /// borrow is held across a call that returns to it, so a borrow cannot fail
     /// at run time.
@@ -214,8 +220,8 @@ fn handle_login_form(
                 access_jwt, state.access_ttl
             );
             let refresh_cookie = format!(
-                "refresh={}; HttpOnly; Secure; SameSite=Lax; Path=/auth/refresh; Max-Age={}",
-                refresh_jwt, state.refresh_ttl
+                "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}/refresh; Max-Age={}",
+                refresh_jwt, state.prefix, state.refresh_ttl
             );
 
             Ok(RawResponse::new(302)
@@ -227,7 +233,7 @@ fn handle_login_form(
             let next_enc = url_encode_path(&next);
             Ok(RawResponse::new(302).header(
                 "Location",
-                format!("/login?error=invalid&next={}", next_enc),
+                format!("{}?error=invalid&next={}", state.login_page, next_enc),
             ))
         }
         LoginOutcome::Busy(verified) => Err(Busy { verified }),
@@ -301,7 +307,7 @@ fn handle_refresh_browser(
         .map(|v| v.to_string())
     {
         Some(t) => t,
-        None => return Ok(RawResponse::new(302).header("Location", "/login")),
+        None => return Ok(RawResponse::new(302).header("Location", state.login_page.as_str())),
     };
 
     match do_refresh(state, db, &token) {
@@ -322,7 +328,7 @@ fn handle_refresh_browser(
                 .header("Set-Cookie", session_cookie))
         }
         Err(e) if is_busy(&e) => Err(Busy { verified: None }),
-        Err(_) => Ok(RawResponse::new(302).header("Location", "/login")),
+        Err(_) => Ok(RawResponse::new(302).header("Location", state.login_page.as_str())),
     }
 }
 
@@ -412,11 +418,11 @@ fn handle_logout(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawRespo
     if is_api {
         handle_logout_api(req, state, db)
     } else {
-        handle_logout_browser(req, db)
+        handle_logout_browser(req, state, db)
     }
 }
 
-fn handle_logout_browser(req: &RawRequest, db: &Db) -> Result<RawResponse, Busy> {
+fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
     if let Some(token) = req
         .header("cookie")
         .and_then(|h| cookie(h, "refresh"))
@@ -435,7 +441,10 @@ fn handle_logout_browser(req: &RawRequest, db: &Db) -> Result<RawResponse, Busy>
     info!("logout (browser)");
 
     let clear_session = "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
-    let clear_refresh = "refresh=; HttpOnly; Secure; SameSite=Lax; Path=/auth/refresh; Max-Age=0";
+    let clear_refresh = format!(
+        "refresh=; HttpOnly; Secure; SameSite=Lax; Path={}/refresh; Max-Age=0",
+        state.prefix
+    );
 
     Ok(RawResponse::new(302)
         .header("Location", "/")
@@ -662,6 +671,8 @@ mod tests {
             refresh_ttl: 2592000,
             issuer: "test.example.com".to_string(),
             audience: "test.example.com".to_string(),
+            prefix: "/auth".to_string(),
+            login_page: "/login".to_string(),
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
         };
         let req = RawRequest {

@@ -190,8 +190,7 @@ fn http_request(svc: &mut Service, socket_path: &Path, request: &str) -> String 
         .unwrap_or_else(|e| panic!("connect {:?}: {}", socket_path, e));
     stream.write_all(request.as_bytes()).unwrap();
     let method = request.split(' ').next().unwrap_or("");
-    let resp = m6_core::testkit::read_response(svc, stream, method, RESPONSE_BOUND)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let resp = read_response(svc, stream, method, RESPONSE_BOUND).unwrap_or_else(|e| panic!("{e}"));
     String::from_utf8_lossy(&resp).into_owned()
 }
 
