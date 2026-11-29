@@ -60,6 +60,7 @@ The released versions, newest first:
 
 - **The browser refresh flow works end to end.** `GET /auth/refresh` is now a route: the edge redirects a browser whose session expired to `refresh_path?next=<page>`, and the route sets a new session cookie and returns to `next`.
 - **m6-http's browser redirect honours the configured paths.** `[auth] login_page` and `[auth] refresh_path` (defaulting to `/login` and `/auth/refresh`) replace the hard-coded paths in the two 401 redirects.
+- **The auth-check test fixture answers on a worker that is already waiting.** The old fixture answered each check from a thread the test spawned for the request, which could miss m6-http's 50 ms `POST /check` deadline under a parallel workspace run and turn an expected 401 or redirect into a 503. The fixture now uses the warm `SharedCheck` test authority, and a new test pins that it answers before the first request.
 
 ## 1.18.0, 2026-11-29
 
