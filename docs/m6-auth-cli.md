@@ -97,7 +97,7 @@ Take from it that `add` sets the roles at creation and `roles` reads and changes
 | command | what it does |
 |---|---|
 | `user ls [--json]` | lists every user as USERNAME, ROLES and CREATED |
-| `user add <username> [--role <role>]... [--password <pw>]` | creates a user and prompts for the password twice |
+| `user add <username> [--role <role>]... [--password <pw>] [--must-change-password]` | creates a user and prompts for the password twice |
 | `user del <username>` | deletes a user and the rows that belong to them |
 | `user passwd <username> [--password <pw>]` | sets a new password, revokes the user's refresh tokens, and prompts twice |
 | `user unlock <username>` | ends the account's login lock and resets its failure count |
@@ -106,6 +106,9 @@ Take from it that `add` sets the roles at creation and `roles` reads and changes
 **Table 3: the six user commands and what each one does.**
 
 `user add` fails with exit 1 when the username is taken, and its message names that user.
+
+`user add --must-change-password` sets the `must_change_password` flag, so the user's first login issues a short change-password token instead of a session and sends them to the change page, where `POST /auth/password` completes the change.
+[`m6-auth.md`](m6-auth.md) section 5.6 owns the password route.
 
 `user add` and `user passwd` take `--password`, which supplies the password and skips both prompts.
 It puts the password in the process arguments, where the shell history and `ps` show it, so use it in a script whose history and process list are both controlled and use the prompt everywhere else.
