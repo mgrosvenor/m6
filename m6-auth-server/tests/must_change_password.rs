@@ -1,0 +1,609 @@
+//! The forced password change, asserted at the wire.
+//!
+//! When a user's `must_change_password` flag is set, a correct login issues no
+//! normal session and no refresh token. It issues a short change-password token
+//! and sends the browser to the configured change page. The token is refused at
+//! `POST /check`, so the browser cannot reach a protected page until the
+//! password changes through `POST /auth/password`, which accepts the
+//! change-password token or a normal session and then issues the normal
+//! session and refresh tokens.
+
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: threads, sleeps and blocking clients drive the service from outside"
+)]
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use m6_core::testkit::{binary, read_response, wait, Service, RESPONSE_BOUND};
+
+const ISSUER: &str = "test.example.com";
+
+struct TestEnv {
+    _temp: tempfile::TempDir,
+    site_dir: PathBuf,
+    config_path: PathBuf,
+    socket_path: PathBuf,
+    check_socket_path: PathBuf,
+    db_path: PathBuf,
+    _key_dir: tempfile::TempDir,
+}
+
+/// Build a test environment whose config carries the given extra sections
+/// after the required ones. An empty string gives the defaults.
+fn setup_test_env(id: &str, extra: &str) -> TestEnv {
+    let temp = tempfile::Builder::new()
+        .prefix("auth-")
+        .tempdir_in(m6_core::testkit::socket_scratch_root())
+        .unwrap();
+    let key_dir = tempfile::Builder::new()
+        .prefix("auth-")
+        .tempdir_in(m6_core::testkit::socket_scratch_root())
+        .unwrap();
+
+    let site_dir = temp.path().to_path_buf();
+    let config_path = site_dir.join("m6-auth-test.conf");
+
+    let (private_pem, public_pem) = generate_test_rsa_keys();
+    let private_key_path = key_dir.path().join("auth.pem");
+    let public_key_path = key_dir.path().join("auth.pub");
+    std::fs::write(&private_key_path, &private_pem).unwrap();
+    std::fs::write(&public_key_path, &public_pem).unwrap();
+
+    let db_path = site_dir.join("data/auth.db");
+    let config = format!(
+        r#"[storage]
+path = "{db}"
+
+[tokens]
+access_ttl  = 900
+refresh_ttl = 2592000
+issuer      = "{issuer}"
+
+[keys]
+private_key = "{private_key}"
+public_key  = "{public_key}"
+
+{extra}"#,
+        db = db_path.display(),
+        issuer = ISSUER,
+        private_key = private_key_path.display(),
+        public_key = public_key_path.display(),
+        extra = extra,
+    );
+    std::fs::write(&config_path, &config).unwrap();
+
+    std::fs::create_dir_all(site_dir.join("data")).unwrap();
+    std::fs::write(site_dir.join("site.toml"), "").unwrap();
+
+    let socket_path = temp.path().join(format!("{id}.sock"));
+    let check_socket_path = temp.path().join(format!("{id}-check.sock"));
+
+    TestEnv {
+        _temp: temp,
+        site_dir,
+        config_path,
+        socket_path,
+        check_socket_path,
+        db_path,
+        _key_dir: key_dir,
+    }
+}
+
+fn generate_test_rsa_keys() -> (String, String) {
+    let dir = tempfile::Builder::new()
+        .prefix("auth-")
+        .tempdir_in(m6_core::testkit::socket_scratch_root())
+        .unwrap();
+    let key_path = dir.path().join("test.key");
+    let pub_path = dir.path().join("test.pub");
+
+    Command::new("openssl")
+        .args(["genrsa", "-out"])
+        .arg(&key_path)
+        .arg("2048")
+        .output()
+        .expect("openssl genrsa");
+
+    Command::new("openssl")
+        .args(["rsa", "-in"])
+        .arg(&key_path)
+        .arg("-pubout")
+        .arg("-out")
+        .arg(&pub_path)
+        .output()
+        .expect("openssl rsa -pubout");
+
+    let private = std::fs::read_to_string(&key_path).unwrap();
+    let public = std::fs::read_to_string(&pub_path).unwrap();
+    (private, public)
+}
+
+/// Spawn the server on both sockets and wait until the primary accepts.
+fn spawn_server(env: &TestEnv) -> Service {
+    let mut svc = Service::spawn(
+        "m6-auth-server",
+        Command::new(binary("m6-auth-server"))
+            .arg(&env.site_dir)
+            .arg(&env.config_path)
+            .env("M6_SOCKET_OVERRIDE", &env.socket_path)
+            .env("M6_CHECK_SOCKET_OVERRIDE", &env.check_socket_path),
+    );
+    svc.wait_for_path(&env.socket_path, m6_core::testkit::STARTUP_BOUND);
+    svc.wait_for_path(&env.check_socket_path, m6_core::testkit::STARTUP_BOUND);
+    svc.wait_for_started(m6_core::testkit::STARTUP_BOUND);
+    assert!(
+        wait::for_unix(&env.socket_path, Duration::from_secs(10)),
+        "m6-auth-server created {} but never accepted a connection\n--- output ---\n{}",
+        env.socket_path.display(),
+        svc.output()
+    );
+    svc
+}
+
+/// Create a test user with the must-change flag set, at bcrypt's lowest cost.
+fn seed_must_change_user(env: &TestEnv, username: &str, password: &str) {
+    std::fs::create_dir_all(env.db_path.parent().unwrap()).unwrap();
+    let db = m6_auth::Db::open(&env.db_path).expect("open db");
+    db.user_create_with_cost_and_must_change(username, password, &["user"], 4, true)
+        .expect("create user");
+}
+
+fn seed_user(env: &TestEnv, username: &str, password: &str) {
+    std::fs::create_dir_all(env.db_path.parent().unwrap()).unwrap();
+    let db = m6_auth::Db::open(&env.db_path).expect("open db");
+    db.user_create_with_cost(username, password, &["user"], 4)
+        .expect("create user");
+}
+
+/// POST a form body to `path`, with the given `Cookie` header (empty for none).
+fn form_request(
+    svc: &mut Service,
+    socket_path: &Path,
+    path: &str,
+    cookie: &str,
+    body: &str,
+) -> String {
+    let cookie_line = if cookie.is_empty() {
+        String::new()
+    } else {
+        format!("Cookie: {cookie}\r\n")
+    };
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\n{cookie_line}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    http_request(svc, socket_path, &req)
+}
+
+fn json_login_request(body: &str) -> String {
+    format!(
+        "POST /auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+fn http_request(svc: &mut Service, socket_path: &Path, request: &str) -> String {
+    let mut stream = UnixStream::connect(socket_path)
+        .unwrap_or_else(|e| panic!("connect {:?}: {}", socket_path, e));
+    stream.write_all(request.as_bytes()).unwrap();
+    let method = request.split(' ').next().unwrap_or("");
+    let resp = read_response(svc, stream, method, RESPONSE_BOUND).unwrap_or_else(|e| panic!("{e}"));
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+/// POST to `/check` on the check socket with the given bearer token.
+fn check(env: &TestEnv, token: &str) -> String {
+    let mut stream = UnixStream::connect(&env.check_socket_path)
+        .unwrap_or_else(|e| panic!("connect {:?}: {}", &env.check_socket_path, e));
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let req = format!(
+        "POST /check HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    let resp = m6_core::testkit::read_one(&mut stream, "POST").unwrap_or_else(|e| panic!("{e}"));
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+fn parse_status(resp: &str) -> u16 {
+    resp.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+fn get_header<'a>(resp: &'a str, name: &str) -> Option<&'a str> {
+    let name_lower = name.to_ascii_lowercase();
+    for line in resp.lines() {
+        if let Some(colon) = line.find(':') {
+            let k = line[..colon].trim().to_ascii_lowercase();
+            if k == name_lower {
+                return Some(line[colon + 1..].trim());
+            }
+        }
+    }
+    None
+}
+
+fn get_all_headers<'a>(resp: &'a str, name: &str) -> Vec<&'a str> {
+    let name_lower = name.to_ascii_lowercase();
+    let mut result = Vec::new();
+    for line in resp.lines() {
+        if let Some(colon) = line.find(':') {
+            let k = line[..colon].trim().to_ascii_lowercase();
+            if k == name_lower {
+                result.push(line[colon + 1..].trim());
+            }
+        }
+    }
+    result
+}
+
+/// The value of the first `Set-Cookie` line for `name`, or empty.
+fn cookie_value<'a>(resp: &'a str, name: &str) -> &'a str {
+    for line in resp.lines() {
+        let (key, rest) = match line.trim_start().split_once(':') {
+            Some((k, r)) => (k, r),
+            None => continue,
+        };
+        if !key.eq_ignore_ascii_case("set-cookie") {
+            continue;
+        }
+        let rest = rest.trim();
+        if let Some(eq) = rest.find('=') {
+            if rest[..eq].trim() == name {
+                // The value is up to the first ';'.
+                let value = &rest[eq + 1..];
+                return value.split(';').next().unwrap_or("").trim();
+            }
+        }
+    }
+    ""
+}
+
+/// The form login for a user whose flag is set: 302 to the change page and the
+/// change token in the `session` cookie.
+fn login_for_change_token(
+    svc: &mut Service,
+    env: &TestEnv,
+    username: &str,
+    password: &str,
+) -> String {
+    let body = format!("username={username}&password={password}&next=/members");
+    let resp = form_request(svc, &env.socket_path, "/auth/login", "", &body);
+    assert_eq!(
+        parse_status(&resp),
+        302,
+        "the flag-set login should redirect\n{resp}"
+    );
+    let token = cookie_value(&resp, "session");
+    assert!(
+        !token.is_empty(),
+        "the flag-set login should set a session cookie holding the change token\n{resp}"
+    );
+    token.to_string()
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+/// A correct password with the flag set answers 302 to the change page and
+/// issues no normal session and no refresh token.
+#[test]
+fn a_flag_set_login_redirects_to_the_change_page_and_issues_no_session() {
+    let env = setup_test_env("mc-redirect", "");
+    seed_must_change_user(&env, "alice", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let body = "username=alice&password=correct_pass&next=/members";
+    let resp = form_request(&mut guard, &env.socket_path, "/auth/login", "", body);
+
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    let location = get_header(&resp, "Location").unwrap_or("");
+    assert!(
+        location.starts_with("/change-password?next="),
+        "expected the change page with next, got: {location}"
+    );
+
+    let session = cookie_value(&resp, "session");
+    assert!(!session.is_empty(), "no session cookie\n{resp}");
+    let cookies = get_all_headers(&resp, "Set-Cookie");
+    let has_refresh = cookies
+        .iter()
+        .any(|c| c.to_ascii_lowercase().starts_with("refresh="));
+    assert!(
+        !has_refresh,
+        "a flag-set login must not issue a refresh token\n{cookies:?}"
+    );
+}
+
+/// The change token travels in the `session` cookie, and `POST /check` refuses
+/// it, so the browser cannot reach a protected page before the change.
+#[test]
+fn the_change_token_is_refused_at_check() {
+    let env = setup_test_env("mc-check", "");
+    seed_must_change_user(&env, "alice", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let token = login_for_change_token(&mut guard, &env, "alice", "correct_pass");
+    let resp = check(&env, &token);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "the change token must be refused at /check\n{resp}"
+    );
+}
+
+/// A JSON login with the flag set answers 200 with a change-password token and
+/// no access or refresh token.
+#[test]
+fn a_flag_set_json_login_returns_a_change_password_token() {
+    let env = setup_test_env("mc-json", "");
+    seed_must_change_user(&env, "bob", "pass123");
+    let mut guard = spawn_server(&env);
+
+    let resp = http_request(
+        &mut guard,
+        &env.socket_path,
+        &json_login_request(r#"{"username":"bob","password":"pass123"}"#),
+    );
+    assert_eq!(parse_status(&resp), 200, "expected 200\n{resp}");
+    let start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
+    let body: serde_json::Value = serde_json::from_str(&resp[start..]).expect("valid JSON");
+    assert!(
+        body["change_password_token"].is_string(),
+        "missing change_password_token: {body}"
+    );
+    assert_eq!(body["expires_in"], 300, "wrong expires_in: {body}");
+    assert!(
+        body.get("access_token").is_none() && body.get("refresh_token").is_none(),
+        "a flag-set login must not return session tokens: {body}"
+    );
+}
+
+/// A good current password and a valid new password issues a normal session
+/// and clears the flag, so the next login works normally.
+#[test]
+fn a_good_password_change_issues_a_normal_session_and_clears_the_flag() {
+    let env = setup_test_env("mc-change", "");
+    seed_must_change_user(&env, "carol", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let change_token = login_for_change_token(&mut guard, &env, "carol", "correct_pass");
+    let body =
+        "current_password=correct_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={change_token}"),
+        body,
+    );
+
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    assert_eq!(
+        get_header(&resp, "Location").unwrap_or(""),
+        "/members",
+        "the change should send the browser to next\n{resp}"
+    );
+    let session = cookie_value(&resp, "session");
+    assert!(!session.is_empty(), "no new session cookie\n{resp}");
+    let has_refresh = get_all_headers(&resp, "Set-Cookie")
+        .iter()
+        .any(|c| c.to_ascii_lowercase().starts_with("refresh="));
+    assert!(has_refresh, "no refresh cookie after the change\n{resp}");
+
+    // The new session is a real session: /check answers 200.
+    let check_resp = check(&env, session);
+    assert_eq!(
+        parse_status(&check_resp),
+        200,
+        "new session refused at /check\n{check_resp}"
+    );
+
+    // The flag is cleared: a fresh login issues a normal session (and JSON login
+    // returns access and refresh tokens, not a change token).
+    let login = http_request(
+        &mut guard,
+        &env.socket_path,
+        &json_login_request(r#"{"username":"carol","password":"new_pass_123"}"#),
+    );
+    assert_eq!(parse_status(&login), 200, "relogin failed\n{login}");
+    let start = login.find("\r\n\r\n").map(|i| i + 4).unwrap_or(login.len());
+    let body: serde_json::Value = serde_json::from_str(&login[start..]).expect("valid JSON");
+    assert!(
+        body["access_token"].is_string() && body.get("change_password_token").is_none(),
+        "the flag was not cleared: {body}"
+    );
+}
+
+/// A normal session can also change the password: the route accepts either the
+/// change token or a session access token.
+#[test]
+fn a_normal_session_can_change_the_password() {
+    let env = setup_test_env("mc-session", "");
+    seed_user(&env, "dave", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let body = "username=dave&password=correct_pass&next=/";
+    let login = form_request(&mut guard, &env.socket_path, "/auth/login", "", body);
+    assert_eq!(parse_status(&login), 302, "login failed\n{login}");
+    let session = cookie_value(&login, "session");
+    assert!(!session.is_empty(), "no session cookie\n{login}");
+
+    let change = "current_password=correct_pass&new_password=changed_pass_9&new_password_confirm=changed_pass_9&next=/members";
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={session}"),
+        change,
+    );
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    assert_eq!(
+        get_header(&resp, "Location").unwrap_or(""),
+        "/members",
+        "the change should send the browser to next\n{resp}"
+    );
+}
+
+/// A wrong current password is refused and counts toward the account lock.
+#[test]
+fn a_wrong_current_password_is_refused_and_counts_toward_the_lock() {
+    // The per-IP throttle is off (`window_secs = 0`) so it does not mask the
+    // account lock this test drives.
+    let env = setup_test_env("mc-lock", "[rate_limit]\nwindow_secs = 0\n");
+    seed_must_change_user(&env, "erin", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let change_token = login_for_change_token(&mut guard, &env, "erin", "correct_pass");
+
+    let body =
+        "current_password=wrong_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={change_token}"),
+        body,
+    );
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    let location = get_header(&resp, "Location").unwrap_or("");
+    assert!(
+        location.contains("error=invalid_current"),
+        "expected invalid_current, got: {location}"
+    );
+
+    let db = m6_auth::Db::open(&env.db_path).unwrap();
+    let lock = db.account_lock_status("erin").unwrap();
+    assert_eq!(
+        lock.failures, 1,
+        "one wrong current password must record one failure"
+    );
+}
+
+/// A mismatched, too-short or same-as-current new password is refused with a
+/// stable error code.
+#[test]
+fn a_mismatched_too_short_or_same_as_current_new_password_is_refused() {
+    let env = setup_test_env("mc-validate", "");
+    seed_must_change_user(&env, "frank", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let change_token = login_for_change_token(&mut guard, &env, "frank", "correct_pass");
+
+    let cases = [
+        ("mismatch", "current_password=correct_pass&new_password=aaaaaaaaaaaa&new_password_confirm=bbbbbbbbbbbb&next=/members"),
+        ("too_short", "current_password=correct_pass&new_password=short&new_password_confirm=short&next=/members"),
+        ("same_as_current", "current_password=correct_pass&new_password=correct_pass&new_password_confirm=correct_pass&next=/members"),
+    ];
+    for (code, body) in cases {
+        let resp = form_request(
+            &mut guard,
+            &env.socket_path,
+            "/auth/password",
+            &format!("session={change_token}"),
+            body,
+        );
+        assert_eq!(parse_status(&resp), 302, "expected 302 for {code}\n{resp}");
+        let location = get_header(&resp, "Location").unwrap_or("");
+        assert!(
+            location.contains(&format!("error={code}")),
+            "expected error={code}, got: {location}"
+        );
+    }
+}
+
+/// A change-password request with no credential is sent to the login page.
+#[test]
+fn a_change_with_no_credential_goes_to_the_login_page() {
+    let env = setup_test_env("mc-no-cred", "");
+    seed_must_change_user(&env, "grace", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let body =
+        "current_password=correct_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
+    let resp = form_request(&mut guard, &env.socket_path, "/auth/password", "", body);
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    let location = get_header(&resp, "Location").unwrap_or("");
+    assert_eq!(
+        location, "/login",
+        "a credentialless change should go to the login page, got: {location}"
+    );
+}
+
+/// The `[routes] change_password_page` and `[password] min_password_length`
+/// keys are honoured.
+#[test]
+fn configured_change_page_and_min_length_are_used() {
+    let env = setup_test_env(
+        "mc-config",
+        "[routes]\nchange_password_page = \"/reset\"\n\n[password]\nmin_password_length = 4\n",
+    );
+    seed_must_change_user(&env, "heidi", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let body = "username=heidi&password=correct_pass&next=/members";
+    let resp = form_request(&mut guard, &env.socket_path, "/auth/login", "", body);
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    let location = get_header(&resp, "Location").unwrap_or("");
+    assert!(
+        location.starts_with("/reset?next="),
+        "expected the configured change page, got: {location}"
+    );
+
+    let change_token = cookie_value(&resp, "session");
+    assert!(!change_token.is_empty(), "no session cookie\n{resp}");
+    let body =
+        "current_password=correct_pass&new_password=wxyz&new_password_confirm=wxyz&next=/members";
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={change_token}"),
+        body,
+    );
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    assert_eq!(
+        get_header(&resp, "Location").unwrap_or(""),
+        "/members",
+        "a four-character password should pass the configured minimum\n{resp}"
+    );
+}
+
+/// An invalid `[routes] change_password_page` stops the start and names the
+/// setting.
+#[test]
+fn an_invalid_change_password_page_stops_the_start() {
+    let env = setup_test_env(
+        "mc-bad-page",
+        "[routes]\nchange_password_page = \"reset\"\n",
+    );
+    let mut svc = Service::spawn(
+        "m6-auth-server",
+        Command::new(binary("m6-auth-server"))
+            .arg(&env.site_dir)
+            .arg(&env.config_path)
+            .env("M6_SOCKET_OVERRIDE", &env.socket_path)
+            .env("M6_CHECK_SOCKET_OVERRIDE", &env.check_socket_path),
+    );
+    let status = svc
+        .wait_for_exit(std::time::Instant::now() + m6_core::testkit::STARTUP_BOUND)
+        .unwrap_or_else(|| {
+            panic!(
+                "m6-auth-server did not stop for a bad change page\n--- output ---\n{}",
+                svc.output()
+            )
+        });
+    assert_eq!(status.code(), Some(2), "should exit 2\n{}", svc.output());
+    assert!(
+        svc.output().contains("[routes] change_password_page"),
+        "the error should name [routes] change_password_page\n--- output ---\n{}",
+        svc.output()
+    );
+}
