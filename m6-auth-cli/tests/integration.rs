@@ -158,6 +158,31 @@ fn test_bootstrap_user_add() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }
 
+/// `user add --must-change-password` sets the flag so the next login has to
+/// change the password first.
+#[test]
+fn test_user_add_must_change_password() {
+    let env = TestEnv::new();
+    let out = env.run(&[
+        "user",
+        "add",
+        "alice",
+        "--password",
+        "first",
+        "--must-change-password",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_get("alice")
+            .expect("get")
+            .expect("alice exists")
+            .must_change_password,
+        "user add --must-change-password must set the flag"
+    );
+}
+
 #[test]
 fn test_bootstrap_group_add() {
     let env = TestEnv::new();

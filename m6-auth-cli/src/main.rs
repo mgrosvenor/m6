@@ -159,7 +159,7 @@ fn print_usage() {
     eprintln!();
     eprintln!("User commands:");
     eprintln!("  m6-auth-cli <config> user ls [--json]");
-    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>]");
+    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>] [--must-change-password]");
     eprintln!("  m6-auth-cli <config> user del <username>");
     eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw>]");
     eprintln!("  m6-auth-cli <config> user unlock <username>");
@@ -239,14 +239,15 @@ fn cmd_user_ls(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_add(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user add <username> [--role <role>]... [--password <pw>]");
+        bail!("usage: user add <username> [--role <role>]... [--password <pw>] [--must-change-password]");
     }
     let username = &args[0];
     let roles = collect_flag_values(args, "--role");
     let pw_flag = flag_value(args, "--password");
     let password = get_password(pw_flag, true)?;
+    let must_change = has_flag(args, "--must-change-password");
 
-    match db.user_create(username, &password, &roles) {
+    match db.user_create_with_must_change(username, &password, &roles, must_change) {
         Ok(_) => {
             eprintln!("user '{}' created", username);
             Ok(())
