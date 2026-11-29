@@ -261,7 +261,7 @@ pub struct CpuLimit {
 /// The clock, as the host describes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClockFacts {
-    /// The time zone's name, for example `Australia/Sydney`, from `TZ`,
+    /// The time zone's name, for example `Europe/Paris`, from `TZ`,
     /// `/etc/localtime` or `/etc/timezone`.
     pub timezone: Fact<String>,
     /// The kernel's clock source, from `/sys` on Linux. macOS does not report
@@ -566,7 +566,7 @@ pub(super) fn timezone() -> Fact<String> {
 }
 
 /// Whether a string looks like an IANA zone name: letters, digits, and the
-/// separators a zone name uses. `UTC` and `Australia/Sydney` both pass, and a
+/// separators a zone name uses. `UTC` and `Europe/Paris` both pass, and a
 /// POSIX rule such as `GMT0BST` passes as well, which is correct because it is
 /// still the zone the process would use.
 fn is_zone_name(name: &str) -> bool {
@@ -1560,12 +1560,12 @@ mod tests {
     /// empty string is not.
     #[test]
     fn a_zone_name_is_not_a_path() {
-        assert!(is_zone_name("Australia/Sydney"));
+        assert!(is_zone_name("Europe/Paris"));
         assert!(is_zone_name("UTC"));
         assert!(is_zone_name("GMT0BST"));
         assert!(!is_zone_name(""));
         assert!(!is_zone_name("/etc/localtime"));
-        assert!(!is_zone_name("Australia Sydney"));
+        assert!(!is_zone_name("Europe Paris"));
     }
 
     /// The time zone is either read or reported, never a panic, and a host
