@@ -20,6 +20,7 @@ use rand::RngCore;
 
 use m6_core::auth as core_auth;
 use m6_core::client::Upstream;
+use m6_core::request::url_encode_path;
 use m6_http_lib::analytics;
 use m6_http_lib::analytics::H3Headers;
 use m6_http_lib::auth;
@@ -5801,9 +5802,9 @@ fn handle_request_inner(
                         let redirect_url = if refresh.is_some() {
                             // The refresh route returns to `next`, so the
                             // browser lands back on the page it asked for.
-                            format!("{refresh_path}?next={}", urlencoded(&req.path))
+                            format!("{refresh_path}?next={}", url_encode_path(&req.path))
                         } else {
-                            format!("{login_page}?next={}", urlencoded(&req.path))
+                            format!("{login_page}?next={}", url_encode_path(&req.path))
                         };
                         let headers = vec![
                             ("Location".to_string(), redirect_url),
@@ -6195,16 +6196,16 @@ fn dispatch_custom_error_async(
     let original_host = origin_host(req, &state.config).to_string();
     let timeout = std::time::Duration::from_secs(state.config.server.backend_timeout_secs);
 
-    let mut error_query = format!("status={}&from={}", status, urlencoded(&req.path));
+    let mut error_query = format!("status={}&from={}", status, url_encode_path(&req.path));
     if let Some(c) = error_ctx {
         if let Some(ref r) = c.route {
-            error_query.push_str(&format!("&route={}", urlencoded(r)));
+            error_query.push_str(&format!("&route={}", url_encode_path(r)));
         }
         if let Some(ref b) = c.backend {
-            error_query.push_str(&format!("&backend={}", urlencoded(b)));
+            error_query.push_str(&format!("&backend={}", url_encode_path(b)));
         }
         if let Some(ref d) = c.detail {
-            error_query.push_str(&format!("&detail={}", urlencoded(d)));
+            error_query.push_str(&format!("&detail={}", url_encode_path(d)));
         }
     }
     let error_req = forward::HttpRequest {
@@ -7744,23 +7745,6 @@ fn parse_args(args: &[String]) -> anyhow::Result<Cli> {
         log_level,
         dump_config,
     })
-}
-
-/// Simple percent-encoding for path in redirect URLs.
-fn urlencoded(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        match c {
-            'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' | '/' => out.push(c),
-            c => {
-                let mut buf = [0u8; 4];
-                for b in c.encode_utf8(&mut buf).as_bytes() {
-                    out.push_str(&format!("%{:02X}", b));
-                }
-            }
-        }
-    }
-    out
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
