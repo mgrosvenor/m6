@@ -223,6 +223,12 @@ impl Server {
 ///
 /// m6-http runs at log level `debug` so the `auth check` line is emitted.
 fn start_server() -> Server {
+    start_server_with_auth("")
+}
+
+/// [`start_server`] with extra `[auth]` lines, so a test can name a custom
+/// login page or refresh path.
+fn start_server_with_auth(auth_extra: &str) -> Server {
     let dir = tempfile::tempdir_in(m6_core::testkit::socket_scratch_root()).unwrap();
     let site = dir.path();
 
@@ -315,7 +321,7 @@ name = "test-node"
 
 [auth]
 backend = "auth-check"
-"#,
+{auth_extra}"#,
             cert = site.join("cert.pem").display(),
             key = site.join("key.pem").display(),
         ),
@@ -459,9 +465,52 @@ fn browser_without_session_is_redirected_to_login_with_next() {
     );
 }
 
-/// A browser with a refresh cookie but no session is redirected to
-/// `/auth/refresh`. The wrong outcome it catches: the refresh cookie being
-/// ignored, so the browser is sent to `/login` instead.
+/// The two browser redirects name the configured `[auth] login_page` and
+/// `[auth] refresh_path`, not the hard-coded defaults. The wrong outcome it
+/// catches: moving the auth routes in m6-auth-server while m6-http keeps
+/// redirecting to the old paths.
+#[test]
+fn browser_redirects_use_the_configured_auth_paths() {
+    let srv = start_server_with_auth(
+        "login_page = \"/custom-login\"\nrefresh_path = \"/custom/refresh\"\n",
+    );
+
+    let login = https_get(
+        &srv,
+        "/private/secret.txt",
+        &[("Accept", "text/html")],
+        srv.tls(),
+    );
+    assert_eq!(login.status, 302, "headers:\n{}", login.headers);
+    assert_eq!(
+        login.header_value("Location").as_deref(),
+        Some("/custom-login?next=/private/secret.txt"),
+        "the login redirect must use the configured login page\nheaders:\n{}",
+        login.headers
+    );
+
+    let refresh = https_get(
+        &srv,
+        "/private/secret.txt",
+        &[
+            ("Accept", "text/html"),
+            ("Cookie", "refresh=some-refresh-token"),
+        ],
+        srv.tls(),
+    );
+    assert_eq!(refresh.status, 302, "headers:\n{}", refresh.headers);
+    assert_eq!(
+        refresh.header_value("Location").as_deref(),
+        Some("/custom/refresh?next=/private/secret.txt"),
+        "the refresh redirect must use the configured refresh path\nheaders:\n{}",
+        refresh.headers
+    );
+}
+
+/// A browser with a refresh cookie but no session is redirected to the
+/// refresh path, carrying the page it asked for in `next` so the GET refresh
+/// can return it there. The wrong outcomes it catches: the refresh cookie
+/// being ignored, and `next` being dropped from the refresh redirect.
 #[test]
 fn browser_with_refresh_cookie_and_no_session_is_redirected_to_refresh() {
     let srv = start_server();
@@ -482,8 +531,8 @@ fn browser_with_refresh_cookie_and_no_session_is_redirected_to_refresh() {
     );
     assert_eq!(
         resp.header_value("Location").as_deref(),
-        Some("/auth/refresh"),
-        "the redirect must go to /auth/refresh, not /login\nheaders:\n{}",
+        Some("/auth/refresh?next=/private/secret.txt"),
+        "the redirect must go to the refresh path with `next`, not /login\nheaders:\n{}",
         resp.headers
     );
 }

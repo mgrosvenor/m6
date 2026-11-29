@@ -807,6 +807,24 @@ pub struct AuthConfig {
     /// The `[[backend]]` whose members answer `POST /check`, with `sockets`.
     /// Its members are probed once at start.
     pub backend: String,
+    /// The login page a browser with no session is redirected to. Defaults to
+    /// `/login`, the same default m6-auth-server's `[routes] login_page` has,
+    /// so the two stay in step when neither config names a path.
+    #[serde(default = "default_login_page")]
+    pub login_page: String,
+    /// The refresh path a browser with a refresh cookie is redirected to.
+    /// Defaults to `/auth/refresh`, the same default m6-auth-server's
+    /// `[routes] prefix` + `/refresh` has.
+    #[serde(default = "default_refresh_path")]
+    pub refresh_path: String,
+}
+
+fn default_login_page() -> String {
+    "/login".to_string()
+}
+
+fn default_refresh_path() -> String {
+    "/auth/refresh".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

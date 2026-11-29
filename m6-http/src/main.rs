@@ -1940,6 +1940,18 @@ fn auth_backend_name(state: &ServerState) -> String {
         .unwrap_or_else(|| "[auth]".to_string())
 }
 
+/// The configured login page and refresh path a browser redirect names, or the
+/// defaults m6-auth-server ships when `[auth]` names none. Both paths are also
+/// defaults on the auth-server side, so the two stay in step by construction.
+fn auth_browser_paths(state: &ServerState) -> (String, String) {
+    state
+        .config
+        .auth
+        .as_ref()
+        .map(|auth| (auth.login_page.clone(), auth.refresh_path.clone()))
+        .unwrap_or_else(|| ("/login".to_string(), "/auth/refresh".to_string()))
+}
+
 /// Record whether the authority answered, with one log line per change.
 ///
 /// `answered` is false only when the check did not answer at all: a transport
@@ -5782,10 +5794,16 @@ fn handle_request_inner(
                         let cookie_header_owned = auth::combined_cookie_header(&req.headers);
                         let cookie_header = cookie_header_owned.as_deref();
                         let refresh = auth::extract_refresh_cookie(cookie_header);
+                        // The configured login page and refresh path, so a
+                        // deployment that moves the auth routes keeps the
+                        // browser flow working end to end.
+                        let (login_page, refresh_path) = auth_browser_paths(state);
                         let redirect_url = if refresh.is_some() {
-                            "/auth/refresh".to_string()
+                            // The refresh route returns to `next`, so the
+                            // browser lands back on the page it asked for.
+                            format!("{refresh_path}?next={}", urlencoded(&req.path))
                         } else {
-                            format!("/login?next={}", urlencoded(&req.path))
+                            format!("{login_page}?next={}", urlencoded(&req.path))
                         };
                         let headers = vec![
                             ("Location".to_string(), redirect_url),

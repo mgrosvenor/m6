@@ -500,7 +500,7 @@ fn a_browser_with_a_refresh_cookie_is_sent_to_refresh_when_the_check_refuses() {
     assert_eq!(response.status, 302, "{}", response.headers);
     assert_eq!(
         response.header_value("location").as_deref(),
-        Some("/auth/refresh"),
+        Some("/auth/refresh?next=/private/secret.txt"),
         "{}",
         response.headers
     );
