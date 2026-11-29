@@ -125,8 +125,8 @@ Both flags may repeat and may be combined in one command.
 m6-auth-server answers `POST /check` 401 for a deleted user, so a JWT issued to that user is refused at once, before its `exp`.
 
 `user passwd` revokes every refresh token of that user after the password changes, so a believed stolen session ends with the password change.
-
 `user unlock` clears a login lock the service set after too many consecutive failures, and resets the failure count, so the user can log in again without waiting for the lock to expire.
+Both commands also write one audit line to stdout, naming the username and never the password, which [`m6-auth.md`](m6-auth.md) section 11.3 lists with the service's other log events.
 
 `user ls --json` prints one JSON array.
 Each object carries `id`, `username`, `roles`, `groups` and `created_at`.

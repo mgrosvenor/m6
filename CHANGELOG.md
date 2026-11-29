@@ -56,6 +56,13 @@ The released versions, newest first:
   `POST /auth/password` accepts the change token or a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
   Verified by `m6-auth-server/tests/must_change_password.rs`, which drives the flag-set login, the token refusal at `/check`, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
 
+- **The auth audit log follows the OWASP Logging Cheat Sheet.**
+  A login or password-change failure now logs the username (cleaned by m6-core's `clean_log_field`: control characters escaped and the value cut to 64 characters) and `known_user`, whether the username names a real account, without changing the answer.
+  The failure that reaches the maximum logs `account locked`, and every later attempt while locked logs `login refused, account locked`.
+  A browser logout logs the user it revokes, and `m6-auth-cli user passwd` and `user unlock` each record one audit line.
+  Passwords and tokens are never logged.
+  Verified by `m6-core`'s `clean_log_field` unit tests and `m6-auth-server/tests/must_change_password.rs`, which assert the log fields for a hostile username, the lock, the refusal, the password-change failure and the logout user.
+
 ### Security
 
 - **Redirect targets are validated more strictly.** `is_same_origin_path` now refuses any byte below 0x21 and 0x7f, so a `next` value cannot smuggle a control character or a space that a browser strips into an off-site `Location`. The success `Location` is percent-encoded like the failure path, and the response writer refuses a header value carrying CR, LF or NUL.

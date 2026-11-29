@@ -574,15 +574,22 @@ Take from it that every login attempt is recorded with the address and every fai
 | event | level | fields |
 |---|---|---|
 | login success | info | `username`, `ip` |
-| login failure | warn | `ip`, `reason` |
+| login failure | warn | `username`, `known_user`, `ip`, `reason` |
 | login requires a password change | info | `username`, `ip` |
 | password changed | info | `username`, `ip` |
-| password change failure | warn | `ip`, `reason` |
+| password change failure | warn | `username`, `known_user`, `ip`, `reason` |
+| account locked | warn | `username`, `ip`, `lock_secs` |
+| login refused, account locked | warn | `username`, `ip` |
 | rate limit exceeded | warn | `ip` |
 | token refresh | info | `user_id` |
-| logout | info | `user_id` on the bearer path, none on the browser path |
+| logout | info | `user_id` |
 
 **Table 10: the log events this service adds to the core lifecycle lines.**
+
+A `username` in the log is the request's username, cleaned by [`m6-core`](m6-core-reference.md)'s `clean_log_field`: control characters become their escaped form and the value is cut to 64 characters on a character boundary, so one request writes one line and cannot forge a field.
+`known_user` is true when the username names an existing account, and the answer to the client is the same either way.
+The `account locked` line is written on the failure that reaches the maximum, and `login refused, account locked` on each later attempt while the account stays locked.
+No HTML escaping is done on these values: a page that later shows the log escapes them at render time.
 
 The service logs no password, token or key material.
 Its start-up record writes `<redacted>` for `[keys] private_key`, because the record's name rule treats any key holding `private_key` as a credential, even when its value is a path ([`m6-log.md`](m6-log.md) §9).
