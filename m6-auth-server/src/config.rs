@@ -123,7 +123,16 @@ fn validate_route_path(setting: &str, value: String) -> Result<String> {
 struct RateLimitConfig {
     max_attempts: Option<u32>,
     window_secs: Option<u64>,
+    account_max_attempts: Option<u32>,
+    account_lock_secs: Option<u64>,
 }
+
+/// The account lock's two defaults: five consecutive failures lock the account
+/// for 24 hours. The lock lives in the auth database, so a restart forgets
+/// nothing, and it ends only when the time passes, a login succeeds after that,
+/// or `m6-auth-cli user unlock` clears it.
+pub const DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS: u32 = 5;
+pub const DEFAULT_ACCOUNT_LOCK_SECS: u64 = 86_400;
 
 /// Parsed and validated auth server configuration.
 /// `[log]` is deliberately absent: `m6_core::site` resolves it for every
@@ -146,6 +155,11 @@ pub struct AuthConfig {
     /// Failed logins allowed per IP per `rate_limit_window_secs`.
     pub rate_limit_max_attempts: u32,
     pub rate_limit_window_secs: u64,
+    /// Consecutive failures that lock an account, and how long the lock lasts.
+    /// The lock is keyed by username and stored in the auth database, so it
+    /// survives a restart, unlike the per-IP budget.
+    pub account_lock_max_attempts: u32,
+    pub account_lock_secs: u64,
     pub routes: Routes,
 }
 
@@ -207,6 +221,8 @@ impl AuthConfig {
         let rl = raw.rate_limit.unwrap_or(RateLimitConfig {
             max_attempts: None,
             window_secs: None,
+            account_max_attempts: None,
+            account_lock_secs: None,
         });
         let rate_limit_max_attempts = rl
             .max_attempts
@@ -214,6 +230,10 @@ impl AuthConfig {
         let rate_limit_window_secs = rl
             .window_secs
             .unwrap_or(crate::rate_limit::DEFAULT_WINDOW_SECS);
+        let account_lock_max_attempts = rl
+            .account_max_attempts
+            .unwrap_or(DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS);
+        let account_lock_secs = rl.account_lock_secs.unwrap_or(DEFAULT_ACCOUNT_LOCK_SECS);
 
         let routes = Routes::from_raw(raw.routes)?;
 
@@ -227,6 +247,8 @@ impl AuthConfig {
             public_key_path,
             rate_limit_max_attempts,
             rate_limit_window_secs,
+            account_lock_max_attempts,
+            account_lock_secs,
             routes,
         })
     }

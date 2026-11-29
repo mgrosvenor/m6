@@ -1,10 +1,11 @@
 //! The authentication service: one process and one event loop.
 //!
-//! The loop serves five routes over one SQLite connection opened at start and
-//! kept for the life of the process. Four of the routes answer under the
-//! configured `[routes] prefix`, and the fifth is `/check`. The signing keys,
-//! the token lifetimes and the rate limiter are plain fields the loop owns. A
-//! login holds the process for its password verify, which is CPU work with no
+//! The loop serves six routes over one SQLite connection opened at start and
+//! kept for the life of the process. Five of the routes answer under the
+//! configured `[routes] prefix` (login, refresh as POST and as GET, logout and
+//! the public key), and the sixth is `/check`. The signing keys, the token
+//! lifetimes and the rate limiter are plain fields the loop owns. A login
+//! holds the process for its password verify, which is CPU work with no
 //! descriptor to wait on.
 //!
 //! **The connection model.** Connections beyond what the process can serve wait
@@ -12,7 +13,7 @@
 //! memory, keyed on the address the proxy forwarded.
 //!
 //! **Two listeners do not make two loops.** `/check` gets its own Unix socket
-//! and the other four routes keep the primary one, but both sockets feed this
+//! and the other five routes keep the primary one, but both sockets feed this
 //! one loop and this one connection table. A `/check` that arrives during a
 //! login waits for that login's bcrypt verify, so the second listener alone
 //! isolates nothing. Only a second process removes that tail: `--login-only`
@@ -51,7 +52,7 @@ use handlers::{AppState, Busy};
 use keys::KeyMaterial;
 use rate_limit::RateLimiter;
 
-/// The login listener, on the primary socket. The four login routes, under
+/// The login listener, on the primary socket. The five login routes, under
 /// the configured `[routes] prefix`, answer here.
 const LOGIN_LISTENER: Token = Token(usize::MAX);
 const SIGNALS: Token = Token(usize::MAX - 1);
@@ -73,9 +74,12 @@ const BUSY_RETRY: Duration = Duration::from_millis(5);
 /// for a long time.
 const BUSY_GIVE_UP: Duration = Duration::from_secs(1);
 
-/// The five routes, in the order `Handled::Code` indexes them, built from the
+/// The six routes, in the order `Handled::Code` indexes them, built from the
 /// configured prefix. The check route is fixed: it is what `[auth] backend`
 /// names, and a protected request's identity check always reaches it.
+///
+/// The refresh path appears twice: a bearer refresh is a POST, and the browser
+/// refresh the edge redirects to is a GET.
 fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
     vec![
         CodeRoute {
@@ -98,6 +102,10 @@ fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
             pattern: "/check",
             method: RouteMethod::Post,
         },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/refresh"),
+            method: RouteMethod::Get,
+        },
     ]
 }
 
@@ -105,7 +113,7 @@ fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
 ///
 /// `CodeRoute.pattern` is `&'static str` so a service can declare its routes in
 /// a `const`. This service's routes come from the config, so each pattern is
-/// leaked: the process never frees memory anyway (`never_return`), and four
+/// leaked: the process never frees memory anyway (`never_return`), and five
 /// strings live as long as the const they replace.
 fn leak_pattern(prefix: &str, suffix: &str) -> &'static str {
     Box::leak(format!("{prefix}{suffix}").into_boxed_str())
@@ -142,12 +150,13 @@ impl Side {
 }
 
 /// The listener each index in the route table belongs to.
-const ROUTE_SIDE: [Side; 5] = [
+const ROUTE_SIDE: [Side; 6] = [
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Check,
+    Side::Login,
 ];
 
 /// Which listeners this process binds.
@@ -160,7 +169,7 @@ struct Bind {
 /// Read `--login-only` and `--check-only`, which select the listeners.
 ///
 /// Neither flag binds both, which is the upgrade path: the primary socket and
-/// the four routes it serves are unchanged. The flags are mutually exclusive
+/// the five routes it serves are unchanged. The flags are mutually exclusive
 /// because a process with neither socket has nothing to serve.
 fn bind_from_args() -> Bind {
     let args: Vec<String> = std::env::args().collect();
@@ -313,6 +322,8 @@ fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppSta
                 cfg.rate_limit_max_attempts,
                 cfg.rate_limit_window_secs,
             )),
+            account_lock_max_attempts: cfg.account_lock_max_attempts,
+            account_lock_secs: cfg.account_lock_secs,
         },
         db,
     ))
@@ -890,7 +901,7 @@ fn turn(
             Read::Request(head) => {
                 // The reserved path is answered by `Site` before routing, so
                 // the side test in `run_route` never sees it. It belongs to
-                // the login side like the four login routes, and a check-only
+                // the login side like the five login routes, and a check-only
                 // process serves `/check` and nothing else: without this, a
                 // peer of the check socket can post `/genid` and make the
                 // process run its start path again.
@@ -901,7 +912,7 @@ fn turn(
                 };
                 let response = match handled {
                     Handled::Done(response) => response,
-                    // This service's four routes, by the index they were given
+                    // This service's six routes, by the index they were given
                     // to `Site::load` in.
                     Handled::Code(index, req) => {
                         match run_route(index, &req, None, site, state, db, side) {
@@ -993,7 +1004,8 @@ fn run_route(
         2 => handlers::dispatch_logout(req.raw(), state, db),
         3 => Ok(handlers::dispatch_public_key(state)),
         4 => Ok(handlers::dispatch_check(req.raw(), state, db)),
-        _ => unreachable!("the five code routes are the only Handled::Code indexes"),
+        5 => handlers::dispatch_refresh_browser(req.raw(), state, db),
+        _ => unreachable!("the six code routes are the only Handled::Code indexes"),
     }?;
     Ok(site.finish(req, response.into()))
 }

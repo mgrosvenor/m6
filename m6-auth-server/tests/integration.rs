@@ -331,9 +331,11 @@ fn t01_login_form_valid_credentials_302_cookies() {
     let has_session = cookies
         .iter()
         .any(|c| c.starts_with("session=") && c.contains("HttpOnly") && c.contains("Path=/"));
-    let has_refresh = cookies.iter().any(|c| {
-        c.starts_with("refresh=") && c.contains("HttpOnly") && c.contains("Path=/auth/refresh")
-    });
+    // `Path=/auth` (the prefix, not `/auth/refresh`) so a browser sends the
+    // cookie to every route under the prefix, including `/auth/logout`.
+    let has_refresh = cookies
+        .iter()
+        .any(|c| c.starts_with("refresh=") && c.contains("HttpOnly") && c.contains("Path=/auth"));
     assert!(
         has_session,
         "missing session cookie with HttpOnly and Path=/\ncookies: {:?}",
@@ -341,7 +343,7 @@ fn t01_login_form_valid_credentials_302_cookies() {
     );
     assert!(
         has_refresh,
-        "missing refresh cookie with HttpOnly and Path=/auth/refresh\ncookies: {:?}",
+        "missing refresh cookie with HttpOnly and Path=/auth\ncookies: {:?}",
         cookies
     );
 }
@@ -1015,6 +1017,212 @@ fn t10_next_external_url_falls_back_to_root() {
     );
 }
 
+/// A browser logout revokes the refresh token. The refresh cookie's `Path` is
+/// the prefix (not `<prefix>/refresh`), so a browser sends it to
+/// `/auth/logout`, and the handler deletes the row it names.
+#[test]
+fn t11_browser_logout_revokes_the_refresh_token() {
+    let env = setup_test_env("t11");
+    seed_user(&env.site_dir, "irene", "irenepw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/x-www-form-urlencoded",
+        "username=irene&password=irenepw",
+    );
+    assert_eq!(parse_status(&login), 302, "login failed\n{login}");
+    let refresh = get_all_headers(&login, "Set-Cookie")
+        .iter()
+        .find(|c| c.starts_with("refresh="))
+        .map(|c| {
+            c.split(';')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("refresh=")
+                .to_string()
+        })
+        .expect("login set a refresh cookie");
+
+    let logout = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/logout HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={refresh}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(parse_status(&logout), 302, "logout failed\n{logout}");
+
+    // The revoked token is refused at the refresh route.
+    let refresh_resp = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/refresh HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={refresh}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(
+        parse_status(&refresh_resp),
+        302,
+        "expected 302\n{refresh_resp}"
+    );
+    assert_eq!(
+        get_header(&refresh_resp, "Location").unwrap_or(""),
+        "/login",
+        "a revoked refresh token must redirect to /login\n{refresh_resp}"
+    );
+}
+
+/// The browser refresh is a GET: the edge redirects a browser whose session
+/// expired but whose refresh cookie is still valid, and the route returns it
+/// to `next` with a new session cookie.
+#[test]
+fn t12_refresh_get_returns_to_next_with_a_new_session() {
+    let env = setup_test_env("t12");
+    seed_user(&env.site_dir, "jules", "julespw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"jules","password":"julespw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let start = login.find("\r\n\r\n").map(|i| i + 4).unwrap_or(login.len());
+    let json: serde_json::Value = serde_json::from_str(&login[start..]).unwrap();
+    let refresh = json["refresh_token"]
+        .as_str()
+        .expect("refresh token")
+        .to_string();
+
+    let resp = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "GET /auth/refresh?next=/dashboard HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={refresh}\r\n\r\n"
+        ),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        302,
+        "a GET refresh must answer 302, not 404\n{resp}"
+    );
+    assert_eq!(
+        get_header(&resp, "Location").unwrap_or(""),
+        "/dashboard",
+        "the refresh must return to `next`\n{resp}"
+    );
+    let cookies = get_all_headers(&resp, "Set-Cookie");
+    assert!(
+        cookies
+            .iter()
+            .any(|c| c.starts_with("session=") && c.contains("HttpOnly")),
+        "a GET refresh must set a new session cookie\n{resp}"
+    );
+}
+
+/// Five consecutive failures lock the account, and the sixth attempt is
+/// refused even with the correct password, answered exactly like a wrong
+/// password so the lock state is not revealed.
+#[test]
+fn t13_account_lock_refuses_the_sixth_correct_password() {
+    let env = setup_test_env("t13");
+    // Raise the per-IP budget so only the per-account lock decides: the
+    // account lock is what stops an attacker spread over many addresses.
+    set_rate_limit(&env, 100, 900);
+    seed_user(&env.site_dir, "alice", "right");
+    let mut guard = spawn_server(&env);
+
+    let wrong = r#"{"username":"alice","password":"bad"}"#;
+    for attempt in 0..5 {
+        let resp = http_request_with_body(
+            &mut guard,
+            &env.socket_path,
+            "POST",
+            "/auth/login",
+            "application/json",
+            wrong,
+        );
+        assert_eq!(
+            parse_status(&resp),
+            401,
+            "failure {} of 5 must not lock the account yet\n{resp}",
+            attempt + 1
+        );
+    }
+
+    // The sixth attempt carries the correct password but is still refused with
+    // the same body a wrong password gets, so the lock is invisible.
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"alice","password":"right"}"#,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "the locked account must be refused\n{resp}"
+    );
+    let start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
+    assert!(
+        resp[start..].contains("invalid_credentials"),
+        "the locked answer must match a wrong password, not reveal the lock\n{resp}"
+    );
+}
+
+/// The lock lives in the database and ends when its time passes, without a
+/// restart or a manual unlock.
+#[test]
+fn t14_account_lock_lifts_after_the_lock_expires() {
+    let env = setup_test_env("t14");
+    set_rate_limit(&env, 100, 900);
+    seed_user(&env.site_dir, "alice", "right");
+    let mut guard = spawn_server(&env);
+
+    let wrong = r#"{"username":"alice","password":"bad"}"#;
+    for _ in 0..5 {
+        let resp = http_request_with_body(
+            &mut guard,
+            &env.socket_path,
+            "POST",
+            "/auth/login",
+            "application/json",
+            wrong,
+        );
+        assert_eq!(parse_status(&resp), 401, "a failure must be 401\n{resp}");
+    }
+
+    // Move the lock's end into the past instead of waiting a day.
+    {
+        let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open db");
+        db.account_lock_set_locked_until("alice", m6_auth::jwt::now_secs() - 1)
+            .expect("set the lock end into the past");
+    }
+
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"alice","password":"right"}"#,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "after the lock expires a correct password must log in\n{resp}"
+    );
+}
+
 // ─── Shutdown ─────────────────────────────────────────────────────────────────
 
 /// SIGTERM must run the shutdown path, not kill the process, and the socket
@@ -1214,7 +1422,7 @@ fn instances_opening_an_empty_database_at_once_produce_one_schema() {
     };
     assert_eq!(
         tables.expect("read the table names").join(","),
-        "api_tokens,groups,memberships,refresh_tokens,users",
+        "account_locks,api_tokens,groups,memberships,refresh_tokens,users",
         "the schema batch did not land once and whole"
     );
     let journal_mode: String = conn

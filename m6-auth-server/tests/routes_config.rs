@@ -330,13 +330,15 @@ fn refresh_cookie_path_uses_the_configured_prefix() {
         ),
     );
     assert_eq!(parse_status(&login), 302, "expected 302\n{}", login);
+    // `Path=/members` (the prefix, not `/members/refresh`) so a browser sends
+    // the cookie to `/members/logout` too.
     let cookies = get_all_headers(&login, "Set-Cookie");
     let has_refresh = cookies.iter().any(|c| {
-        c.starts_with("refresh=") && c.contains("HttpOnly") && c.contains("Path=/members/refresh")
+        c.starts_with("refresh=") && c.contains("HttpOnly") && c.contains("Path=/members")
     });
     assert!(
         has_refresh,
-        "missing refresh cookie with Path=/members/refresh\ncookies: {:?}",
+        "missing refresh cookie with Path=/members\ncookies: {:?}",
         cookies
     );
 
@@ -348,11 +350,11 @@ fn refresh_cookie_path_uses_the_configured_prefix() {
     assert_eq!(parse_status(&logout), 302, "expected 302\n{}", logout);
     let clear = get_all_headers(&logout, "Set-Cookie");
     let clears_refresh = clear.iter().any(|c| {
-        c.starts_with("refresh=") && c.contains("Path=/members/refresh") && c.contains("Max-Age=0")
+        c.starts_with("refresh=") && c.contains("Path=/members") && c.contains("Max-Age=0")
     });
     assert!(
         clears_refresh,
-        "missing clear refresh cookie with Path=/members/refresh\ncookies: {:?}",
+        "missing clear refresh cookie with Path=/members\ncookies: {:?}",
         clear
     );
 }

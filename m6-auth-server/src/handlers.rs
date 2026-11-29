@@ -8,9 +8,9 @@ use m6_core::http::{RawRequest, RawResponse};
 // found and fixed twice. That is the argument for consolidating, so they are
 // gone rather than merely correct.
 use m6_core::log::{info, warn};
-use m6_core::request::{cookie, parse_form_body, url_encode_path};
+use m6_core::request::{cookie, parse_form_body, parse_query_string, url_encode_path};
 
-use crate::jwt::{hash_token, now_secs, AccessClaims, RefreshClaims};
+use crate::jwt::{hash_token, now_secs, AccessClaims, RefreshClaims, TokenKind};
 use crate::keys::KeyMaterial;
 use crate::rate_limit::RateLimiter;
 
@@ -33,6 +33,11 @@ pub struct AppState {
     /// borrow is held across a call that returns to it, so a borrow cannot fail
     /// at run time.
     pub rate_limiter: RefCell<RateLimiter>,
+    /// Consecutive failures that lock an account, and how long the lock lasts.
+    /// The lock is keyed by username in the auth database, so a restart forgets
+    /// nothing, unlike the per-IP budget above.
+    pub account_lock_max_attempts: u32,
+    pub account_lock_secs: u64,
 }
 
 // The handlers are reached by route: `Site` matches the path and the method,
@@ -61,6 +66,17 @@ pub fn dispatch_login(
 
 pub fn dispatch_refresh(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
     handle_refresh(req, state, db)
+}
+
+/// The browser's GET on the refresh path: a redirect the edge issued when a
+/// session expired but a refresh cookie was still present. It reads the
+/// refresh cookie, mints a new session cookie and returns to `next`.
+pub fn dispatch_refresh_browser(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+) -> Result<RawResponse, Busy> {
+    handle_refresh_browser(req, state, db)
 }
 
 pub fn dispatch_logout(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
@@ -101,16 +117,7 @@ fn handle_login(
             // client is told a value it can act on. The floor of one second
             // covers the window ending between the check and this read.
             let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
-            if is_json {
-                return Ok(RawResponse::new(429)
-                    .header("Retry-After", retry_after.as_str())
-                    .content_type("application/json")
-                    .body(r#"{"error":"rate_limited"}"#));
-            } else {
-                return Ok(RawResponse::new(429)
-                    .header("Retry-After", retry_after.as_str())
-                    .body("Too Many Requests"));
-            }
+            return Ok(rate_limited_response(is_json, &retry_after));
         }
     }
 
@@ -124,14 +131,28 @@ fn handle_login(
     }
 }
 
-/// Count a wrong password against `peer_ip`'s budget.
+/// Count a wrong password against the address's budget.
 fn note_login_failure(state: &AppState, peer_ip: &str) {
     state.rate_limiter.borrow_mut().record_failure(peer_ip);
 }
 
-/// Forget `peer_ip`'s failures after a correct password.
+/// Forget the address's failures after a correct password.
 fn note_login_success(state: &AppState, peer_ip: &str) {
     state.rate_limiter.borrow_mut().clear(peer_ip);
+}
+
+/// The 429 a blocked address answers, shaped by the request's content type.
+fn rate_limited_response(is_json: bool, retry_after: &str) -> RawResponse {
+    if is_json {
+        RawResponse::new(429)
+            .header("Retry-After", retry_after)
+            .content_type("application/json")
+            .body(r#"{"error":"rate_limited"}"#)
+    } else {
+        RawResponse::new(429)
+            .header("Retry-After", retry_after)
+            .body("Too Many Requests")
+    }
 }
 
 fn form_field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -178,25 +199,71 @@ fn verified_login(
     let mut verified_here: Option<m6_auth::User> = None;
     let user: &m6_auth::User = match verified {
         Some(user) => user,
-        None => match db.user_verify_password(username, password) {
-            Ok(Some(u)) => &*verified_here.insert(u),
-            Ok(None) => {
-                warn!(ip = %peer_ip, reason = "invalid_credentials", "login failure");
-                note_login_failure(state, peer_ip);
-                return LoginOutcome::InvalidCredentials;
+        None => {
+            // The account lock, checked before the password verify. A locked
+            // account answers exactly like a wrong password, so the lock state
+            // is never revealed, and the check burns one bcrypt verify so the
+            // response time matches a wrong password's too.
+            match account_lock_check(db, username, password) {
+                Ok(true) => return LoginOutcome::InvalidCredentials,
+                Ok(false) => {}
+                Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
+                Err(e) => {
+                    warn!(error = %e, "db error checking the account lock");
+                    return LoginOutcome::Response(internal_error());
+                }
             }
-            Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
-            Err(e) => {
-                warn!(error = %e, "db error on login");
-                return LoginOutcome::Response(internal_error());
+            match db.user_verify_password(username, password) {
+                Ok(Some(u)) => &*verified_here.insert(u),
+                Ok(None) => {
+                    warn!(ip = %peer_ip, reason = "invalid_credentials", "login failure");
+                    note_login_failure(state, peer_ip);
+                    match db.account_lock_record_failure(
+                        username,
+                        state.account_lock_max_attempts,
+                        state.account_lock_secs as i64,
+                    ) {
+                        Ok(_) => {}
+                        Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
+                        Err(e) => {
+                            warn!(error = %e, "db error recording the login failure");
+                            return LoginOutcome::Response(internal_error());
+                        }
+                    }
+                    return LoginOutcome::InvalidCredentials;
+                }
+                Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
+                Err(e) => {
+                    warn!(error = %e, "db error on login");
+                    return LoginOutcome::Response(internal_error());
+                }
             }
-        },
+        }
     };
 
     match finish_login(state, db, user, peer_ip) {
         Ok((access_jwt, refresh_jwt)) => LoginOutcome::Tokens(access_jwt, refresh_jwt),
         Err(LoginFailure::Busy) => LoginOutcome::Busy(verified_here),
         Err(LoginFailure::Response(resp)) => LoginOutcome::Response(resp),
+    }
+}
+
+/// Whether `username`'s account is currently locked. A locked account answers
+/// like a wrong password, so this burns one bcrypt verify to keep the response
+/// time equal to a wrong password's, and the caller returns
+/// `InvalidCredentials` rather than a distinct "locked" answer.
+fn account_lock_check(db: &Db, username: &str, password: &str) -> Result<bool, m6_auth::AuthError> {
+    if username.is_empty() {
+        return Ok(false);
+    }
+    let lock = db.account_lock_status(username)?;
+    if lock.is_locked(now_secs()) {
+        // Mirror the wrong-password and missing-user paths, which each run one
+        // bcrypt verify before answering `InvalidCredentials`.
+        let _ = db.user_verify_password(username, password)?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
@@ -219,13 +286,20 @@ fn handle_login_form(
                 "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
                 access_jwt, state.access_ttl
             );
+            // `Path={prefix}` rather than `Path={prefix}/refresh`: the browser
+            // sends the cookie to every route under the prefix, so a logout at
+            // `{prefix}/logout` receives it and can revoke the row it names.
+            // The cookie's own path never appeared in a request, so this
+            // change moves no behaviour other than the logout revoke.
             let refresh_cookie = format!(
-                "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}/refresh; Max-Age={}",
+                "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age={}",
                 refresh_jwt, state.prefix, state.refresh_ttl
             );
 
+            // The success `Location` is encoded the same way the failure path
+            // encodes `next`, so neither writes a raw redirect target.
             Ok(RawResponse::new(302)
-                .header("Location", next)
+                .header("Location", url_encode_path(&next))
                 .header("Set-Cookie", session_cookie)
                 .header("Set-Cookie", refresh_cookie))
         }
@@ -313,11 +387,16 @@ fn handle_refresh_browser(
     match do_refresh(state, db, &token) {
         Ok((access_jwt, user_id)) => {
             info!(user_id = %user_id, "token refresh");
-            let location = req
-                .header("referer")
-                .filter(|r| is_same_origin_path(r))
-                .unwrap_or("/")
-                .to_string();
+            // The edge sends the browser here with `?next=<path>`, the page it
+            // was trying to reach. `validate_next` applies the same same-origin
+            // predicate the login `next` uses, so this redirect cannot leave
+            // the origin either.
+            let fields = req
+                .query
+                .as_deref()
+                .map(parse_query_string)
+                .unwrap_or_default();
+            let location = validate_next(form_field(&fields, "next"));
 
             let session_cookie = format!(
                 "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
@@ -441,8 +520,10 @@ fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<
     info!("logout (browser)");
 
     let clear_session = "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
+    // The same `Path={prefix}` the login sets, so the browser sends the
+    // cookie to this route and the clear matches what it received.
     let clear_refresh = format!(
-        "refresh=; HttpOnly; Secure; SameSite=Lax; Path={}/refresh; Max-Age=0",
+        "refresh=; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age=0",
         state.prefix
     );
 
@@ -502,9 +583,20 @@ fn handle_check(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
     };
     // Verifies the signature, the kind, the issuer, the audience and the expiry.
     // Only `sub` is read from the claims; the identity itself is the database's.
-    let Ok((_, data)) = state.keys.jwt.decode_access(token) else {
+    let Ok((kind, data)) = state.keys.jwt.decode_access(token) else {
         return unauthorised();
     };
+    // An API token is refused unless its hash still names a live row: a revoked
+    // token has no row, so `token revoke` ends it at the next check. A session
+    // token has no row and is checked by its signature alone.
+    if kind == TokenKind::Api {
+        let token_hash = hash_token(token);
+        match db.api_token_verify(&token_hash) {
+            Ok(Some(_)) => {}
+            Ok(None) => return unauthorised(),
+            Err(e) => return db_failure(e),
+        }
+    }
     let user = match db.user_get_by_id(&data.claims.sub) {
         Ok(Some(user)) => user,
         // A deleted user is a revoked user. An empty role list would describe
@@ -583,6 +675,15 @@ fn finish_login(
     peer_ip: &str,
 ) -> Result<(String, String), LoginFailure> {
     note_login_success(state, peer_ip);
+    // A correct password clears the account's failure count, so the next
+    // failure starts a fresh consecutive series.
+    if let Err(e) = db.account_lock_clear(&user.username) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to clear the account lock");
+        return Err(LoginFailure::Response(internal_error()));
+    }
 
     let (access_jwt, refresh_jwt) =
         issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles).map_err(|e| {
@@ -674,6 +775,8 @@ mod tests {
             prefix: "/auth".to_string(),
             login_page: "/login".to_string(),
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
+            account_lock_max_attempts: 5,
+            account_lock_secs: 86400,
         };
         let req = RawRequest {
             method: "POST".to_string(),
