@@ -1,13 +1,13 @@
 use std::cell::RefCell;
 
-use m6_auth::{AuthError, Db};
+use m6_auth::{AuthError, Db, LOG_USERNAME_MAX_CHARS};
 use m6_core::http::{RawRequest, RawResponse};
 // Form parsing, percent coding and cookie lookup are core's. This file had its
 // own of each; `url_decode` in particular was a second copy of the Latin-1
 // defect that reached production through a contact form, and it had to be
 // found and fixed twice. That is the argument for consolidating, so they are
 // gone rather than merely correct.
-use m6_core::log::{info, warn};
+use m6_core::log::{clean_log_field, info, warn};
 use m6_core::request::{cookie, parse_form_body, parse_query_string, url_encode_path};
 
 use crate::jwt::{hash_token, now_secs, AccessClaims, RefreshClaims, TokenKind};
@@ -164,6 +164,9 @@ fn note_login_success(state: &AppState, peer_ip: &str) {
 /// Record a wrong password against both limits: the per-IP budget and the
 /// account lock. The login route and the password route share this, so the two
 /// cannot drift apart on what a failure counts.
+///
+/// The failure that reaches the maximum locks the account, and that one event
+/// gets its own log line.
 fn record_password_failure(
     state: &AppState,
     db: &Db,
@@ -171,11 +174,19 @@ fn record_password_failure(
     peer_ip: &str,
 ) -> Result<(), m6_auth::AuthError> {
     note_login_failure(state, peer_ip);
-    db.account_lock_record_failure(
+    let lock = db.account_lock_record_failure(
         username,
         state.account_lock_max_attempts,
         state.account_lock_secs as i64,
     )?;
+    if lock.is_locked(now_secs()) {
+        warn!(
+            username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+            ip = %peer_ip,
+            lock_secs = state.account_lock_secs,
+            "account locked"
+        );
+    }
     Ok(())
 }
 
@@ -265,7 +276,7 @@ fn verified_login(
             // account answers exactly like a wrong password, so the lock state
             // is never revealed, and the check burns one bcrypt verify so the
             // response time matches a wrong password's too.
-            match account_lock_check(db, username, password) {
+            match account_lock_check(db, username, password, peer_ip) {
                 Ok(true) => return LoginOutcome::InvalidCredentials,
                 Ok(false) => {}
                 Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
@@ -277,7 +288,24 @@ fn verified_login(
             match db.user_verify_password(username, password) {
                 Ok(Some(u)) => &*verified_here.insert(u),
                 Ok(None) => {
-                    warn!(ip = %peer_ip, reason = "invalid_credentials", "login failure");
+                    // The log names whether the username is a real account; the
+                    // answer stays the same either way, so the distinction is
+                    // never revealed to the client.
+                    let known_user = match db.user_exists(username) {
+                        Ok(known) => known,
+                        Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
+                        Err(e) => {
+                            warn!(error = %e, "db error checking whether the user exists");
+                            return LoginOutcome::Response(internal_error());
+                        }
+                    };
+                    warn!(
+                        ip = %peer_ip,
+                        username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+                        known_user = known_user,
+                        reason = "invalid_credentials",
+                        "login failure"
+                    );
                     match record_password_failure(state, db, username, peer_ip) {
                         Ok(()) => {}
                         Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
@@ -316,7 +344,15 @@ fn verified_login(
 /// like a wrong password, so this burns one bcrypt verify to keep the response
 /// time equal to a wrong password's, and the caller returns
 /// `InvalidCredentials` rather than a distinct "locked" answer.
-fn account_lock_check(db: &Db, username: &str, password: &str) -> Result<bool, m6_auth::AuthError> {
+///
+/// Each attempt against a locked account is logged, while the response stays
+/// the wrong-password answer.
+fn account_lock_check(
+    db: &Db,
+    username: &str,
+    password: &str,
+    peer_ip: &str,
+) -> Result<bool, m6_auth::AuthError> {
     if username.is_empty() {
         return Ok(false);
     }
@@ -325,6 +361,11 @@ fn account_lock_check(db: &Db, username: &str, password: &str) -> Result<bool, m
         // Mirror the wrong-password and missing-user paths, which each run one
         // bcrypt verify before answering `InvalidCredentials`.
         let _ = db.user_verify_password(username, password)?;
+        warn!(
+            username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+            ip = %peer_ip,
+            "login refused, account locked"
+        );
         Ok(true)
     } else {
         Ok(false)
@@ -601,12 +642,21 @@ fn handle_logout(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawRespo
 }
 
 fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
+    // The user the browser's refresh token belonged to, read before the revoke
+    // so the log can name them. An absent or expired token names no user.
+    let mut user_id = String::new();
     if let Some(token) = req
         .header("cookie")
         .and_then(|h| cookie(h, "refresh"))
         .map(|v| v.to_string())
     {
         let token_hash = hash_token(&token);
+        match db.refresh_token_verify(&token_hash) {
+            Ok(Some(id)) => user_id = id,
+            Ok(None) => {}
+            Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+            Err(_) => {}
+        }
         // A failed revoke is ignored, as it always was, except for a lock: the
         // loop tries the request again rather than answering over a database
         // write that did not happen.
@@ -616,7 +666,7 @@ fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<
             }
         }
     }
-    info!("logout (browser)");
+    info!(user_id = %user_id, "logout (browser)");
 
     let clear_session = "session=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
     // The same `Path={prefix}` the login sets, so the browser sends the
@@ -816,7 +866,7 @@ fn handle_password(
 
     // The account lock, checked before the verify exactly as login does, so
     // the lock state is never revealed.
-    match account_lock_check(db, &loaded.username, current_password) {
+    match account_lock_check(db, &loaded.username, current_password, peer_ip) {
         Ok(true) => return Ok(password_failure(state, "invalid_current", &next)),
         Ok(false) => {}
         Err(e) if e.is_busy() => return Err(Busy { verified: None }),
@@ -829,7 +879,15 @@ fn handle_password(
     let user = match db.user_verify_password(&loaded.username, current_password) {
         Ok(Some(user)) => user,
         Ok(None) => {
-            warn!(ip = %peer_ip, reason = "invalid_current", "password change failure");
+            // The user was loaded from the token's subject above, so the
+            // account exists and only the password was wrong.
+            warn!(
+                ip = %peer_ip,
+                username = clean_log_field(&loaded.username, LOG_USERNAME_MAX_CHARS),
+                known_user = true,
+                reason = "invalid_current",
+                "password change failure"
+            );
             match record_password_failure(state, db, &loaded.username, peer_ip) {
                 Ok(()) => {}
                 Err(e) if e.is_busy() => return Err(Busy { verified: None }),

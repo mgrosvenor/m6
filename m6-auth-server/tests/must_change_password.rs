@@ -650,3 +650,215 @@ fn an_invalid_change_password_page_stops_the_start() {
         svc.output()
     );
 }
+
+// ─── The audit log fields ────────────────────────────────────────────────────
+
+/// Every JSON log line whose `fields.message` is `message`.
+fn log_lines(output: &str, message: &str) -> Vec<serde_json::Value> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| v["fields"]["message"] == message)
+        .collect()
+}
+
+/// A login failure names the username (cleaned) and whether the account
+/// exists, and the answer is the same either way.
+#[test]
+fn a_login_failure_log_names_the_username_and_whether_it_exists() {
+    let env = setup_test_env("log-login-fail", "");
+    seed_user(&env, "alice", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let wrong = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/login",
+        "",
+        "username=alice&password=wrong_pass",
+    );
+    assert_eq!(parse_status(&wrong), 302, "{wrong}");
+    let ghost = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/login",
+        "",
+        "username=ghost&password=wrong_pass",
+    );
+    assert_eq!(parse_status(&ghost), 302, "{ghost}");
+
+    let lines = log_lines(&guard.output(), "login failure");
+    assert_eq!(lines.len(), 2, "one line per failure\n{}", guard.output());
+    let real = lines
+        .iter()
+        .find(|l| l["fields"]["username"] == "alice")
+        .expect("the real user's failure line");
+    assert_eq!(real["fields"]["known_user"], true);
+    assert_eq!(real["fields"]["reason"], "invalid_credentials");
+    let missing = lines
+        .iter()
+        .find(|l| l["fields"]["username"] == "ghost")
+        .expect("the missing user's failure line");
+    assert_eq!(missing["fields"]["known_user"], false);
+}
+
+/// A hostile username cannot forge fields or break the one-line shape: control
+/// characters are escaped and the value stays one field.
+#[test]
+fn a_hostile_username_is_escaped_into_one_log_field() {
+    let env = setup_test_env("log-hostile", "");
+    let mut guard = spawn_server(&env);
+
+    let hostile = "evil\r\n\t\u{1b}[31m\" ip=1.2.3.4";
+    let encoded = m6_core::request::url_encode(hostile);
+    let body = format!("username={encoded}&password=x");
+    let resp = form_request(&mut guard, &env.socket_path, "/auth/login", "", &body);
+    assert_eq!(parse_status(&resp), 302, "{resp}");
+
+    let lines = log_lines(&guard.output(), "login failure");
+    assert_eq!(lines.len(), 1, "one line\n{}", guard.output());
+    let username = lines[0]["fields"]["username"]
+        .as_str()
+        .expect("a username field");
+    assert!(
+        !username.contains('\n') && !username.contains('\r') && !username.contains('\t'),
+        "no raw control characters survive: {username:?}"
+    );
+    assert!(
+        !username.contains('\u{1b}'),
+        "no raw ANSI escape survives: {username:?}"
+    );
+    assert!(
+        username.contains("\\r\\n"),
+        "CRLF is escaped readably, not dropped: {username:?}"
+    );
+    assert!(
+        username.contains("\\u{1b}"),
+        "the ANSI escape is escaped readably: {username:?}"
+    );
+    // The value is one field: the forged `ip=1.2.3.4` is part of the username,
+    // not a second `ip` field on the line.
+    assert_eq!(
+        lines[0]["fields"]["ip"].as_str(),
+        Some("unix"),
+        "the forged ip stayed inside the username: {}",
+        lines[0]
+    );
+}
+
+/// The failure that reaches the maximum logs "account locked", and every
+/// later attempt logs "login refused, account locked".
+#[test]
+fn the_lock_and_the_refusal_are_logged() {
+    let env = setup_test_env("log-lock", "[rate_limit]\nwindow_secs = 0\n");
+    seed_user(&env, "bob", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    for _ in 0..5 {
+        let resp = form_request(
+            &mut guard,
+            &env.socket_path,
+            "/auth/login",
+            "",
+            "username=bob&password=wrong_pass",
+        );
+        assert_eq!(parse_status(&resp), 302, "{resp}");
+    }
+    let locked = log_lines(&guard.output(), "account locked");
+    assert_eq!(locked.len(), 1, "one lock line\n{}", guard.output());
+    assert_eq!(locked[0]["fields"]["username"], "bob");
+    assert_eq!(locked[0]["fields"]["lock_secs"], 86_400);
+
+    // A correct password is still refused, and the attempt is logged.
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/login",
+        "",
+        "username=bob&password=correct_pass",
+    );
+    assert_eq!(
+        parse_status(&resp),
+        302,
+        "locked account is still 302\n{resp}"
+    );
+    let refused = log_lines(&guard.output(), "login refused, account locked");
+    assert_eq!(refused.len(), 1, "one refusal line\n{}", guard.output());
+    assert_eq!(refused[0]["fields"]["username"], "bob");
+}
+
+/// A password-change failure names the username, and the account always exists
+/// there because it came from the token's subject.
+#[test]
+fn a_password_change_failure_log_names_the_username() {
+    let env = setup_test_env("log-pw-fail", "");
+    seed_must_change_user(&env, "carol", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    let change_token = login_for_change_token(&mut guard, &env, "carol", "correct_pass");
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={change_token}"),
+        "current_password=wrong&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/",
+    );
+    assert_eq!(parse_status(&resp), 302, "{resp}");
+
+    let lines = log_lines(&guard.output(), "password change failure");
+    assert_eq!(lines.len(), 1, "one line\n{}", guard.output());
+    assert_eq!(lines[0]["fields"]["username"], "carol");
+    assert_eq!(lines[0]["fields"]["known_user"], true);
+    assert_eq!(lines[0]["fields"]["reason"], "invalid_current");
+}
+
+/// A browser logout names the user the refresh token belonged to, and leaves
+/// the field empty when no token was presented.
+#[test]
+fn a_browser_logout_logs_the_user_id() {
+    let env = setup_test_env("log-logout", "");
+    seed_user(&env, "dave", "correct_pass");
+    let expected_id = {
+        let db = m6_auth::Db::open(&env.db_path).unwrap();
+        db.user_get("dave").unwrap().expect("dave exists").id
+    };
+    let mut guard = spawn_server(&env);
+
+    let login = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/login",
+        "",
+        "username=dave&password=correct_pass&next=/",
+    );
+    assert_eq!(parse_status(&login), 302, "{login}");
+    let refresh = cookie_value(&login, "refresh");
+    assert!(!refresh.is_empty(), "no refresh cookie\n{login}");
+
+    let with_token = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/logout",
+        &format!("refresh={refresh}"),
+        "",
+    );
+    assert_eq!(parse_status(&with_token), 302, "{with_token}");
+    let without_token = form_request(&mut guard, &env.socket_path, "/auth/logout", "", "");
+    assert_eq!(parse_status(&without_token), 302, "{without_token}");
+
+    // The info line is buffered; stop flushes it.
+    let status = guard.terminate(std::time::Duration::from_secs(10));
+    assert!(status.success(), "clean shutdown: {status}");
+    let lines = log_lines(&guard.output(), "logout (browser)");
+    assert_eq!(lines.len(), 2, "two logouts\n{}", guard.output());
+    let named = lines
+        .iter()
+        .find(|l| l["fields"]["user_id"].as_str() == Some(expected_id.as_str()))
+        .expect("the logout that named its user");
+    assert_eq!(named["fields"]["user_id"], expected_id);
+    let anonymous = lines
+        .iter()
+        .find(|l| l["fields"]["user_id"].as_str() == Some(""))
+        .expect("the logout with no token");
+    assert_eq!(anonymous["fields"]["user_id"], "");
+}
