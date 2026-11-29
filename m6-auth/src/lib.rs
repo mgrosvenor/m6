@@ -16,6 +16,10 @@ pub fn new_token_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// The most characters a username contributes to one log field. Shared by the
+/// auth server and the CLI so the two truncate the same way.
+pub const LOG_USERNAME_MAX_CHARS: usize = 64;
+
 // ── Types ────────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,6 +29,9 @@ pub struct User {
     pub roles: Vec<String>,
     pub groups: Vec<String>, // populated by queries that join memberships
     pub created_at: i64,
+    /// Whether the next login must change the password before a normal
+    /// session is issued.
+    pub must_change_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +101,11 @@ pub enum AuthError {
 
 pub type Result<T> = std::result::Result<T, AuthError>;
 
+/// One `users` row as the list and membership SELECTs return it: id, username,
+/// roles, created_at, must_change_password. Named because five positional
+/// columns in a bare tuple is where a column-order mistake hides.
+type UserRow = (String, String, String, i64, bool);
+
 impl AuthError {
     /// Whether SQLite refused the statement because a lock is held, which the
     /// caller can retry once the lock is gone.
@@ -119,7 +131,8 @@ CREATE TABLE IF NOT EXISTS users (
     username   TEXT UNIQUE NOT NULL,
     password   TEXT NOT NULL,
     roles      TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL,
+    must_change_password INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS groups (
@@ -154,6 +167,28 @@ CREATE TABLE IF NOT EXISTS account_locks (
     locked_until INTEGER NOT NULL DEFAULT 0
 );
 ";
+
+/// Bring a database created before a column was added up to the current
+/// schema. `CREATE TABLE IF NOT EXISTS` does not add a column to an existing
+/// table, so each added column is applied here, guarded by a check that it is
+/// still absent.
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut names = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(users)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            names.push(name?);
+        }
+    }
+    if !names.iter().any(|n| n == "must_change_password") {
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 /// The cost production hashes at.
 ///
@@ -205,6 +240,7 @@ impl Db {
             .journal(m6_core::sqlite::Journal::Wal)
             .open(path)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Db(conn))
     }
 
@@ -280,6 +316,7 @@ impl Db {
         username: String,
         roles_json: String,
         created_at: i64,
+        must_change_password: bool,
     ) -> Result<User> {
         let roles: Vec<String> =
             serde_json::from_str(&roles_json).map_err(|e| AuthError::Roles(username.clone(), e))?;
@@ -290,13 +327,26 @@ impl Db {
             roles,
             groups,
             created_at,
+            must_change_password,
         })
     }
 
     // ── User ops ─────────────────────────────────────────────────────────────
 
     pub fn user_create(&self, username: &str, password: &str, roles: &[&str]) -> Result<User> {
-        self.user_create_at_cost(username, password, roles, BCRYPT_COST)
+        self.user_create_at_cost(username, password, roles, BCRYPT_COST, false)
+    }
+
+    /// As [`Db::user_create`], but set the must-change-password flag so the
+    /// user's next login has to change the password first.
+    pub fn user_create_with_must_change(
+        &self,
+        username: &str,
+        password: &str,
+        roles: &[&str],
+        must_change: bool,
+    ) -> Result<User> {
+        self.user_create_at_cost(username, password, roles, BCRYPT_COST, must_change)
     }
 
     /// As [`Db::user_create`], hashing at `cost`.
@@ -318,7 +368,21 @@ impl Db {
         roles: &[&str],
         cost: u32,
     ) -> Result<User> {
-        self.user_create_at_cost(username, password, roles, cost)
+        self.user_create_at_cost(username, password, roles, cost, false)
+    }
+
+    /// [`Db::user_create_with_cost`] with the must-change flag, for a test
+    /// that drives the forced password change.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn user_create_with_cost_and_must_change(
+        &self,
+        username: &str,
+        password: &str,
+        roles: &[&str],
+        cost: u32,
+        must_change: bool,
+    ) -> Result<User> {
+        self.user_create_at_cost(username, password, roles, cost, must_change)
     }
 
     fn user_create_at_cost(
@@ -327,6 +391,7 @@ impl Db {
         password: &str,
         roles: &[&str],
         cost: u32,
+        must_change: bool,
     ) -> Result<User> {
         // Check for duplicate username first to give a good error
         let exists: bool = self.0.query_row(
@@ -344,8 +409,8 @@ impl Db {
         let created_at = crate::jwt::now_secs();
 
         self.0.execute(
-            "INSERT INTO users (id, username, password, roles, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, username, hash, roles_json, created_at],
+            "INSERT INTO users (id, username, password, roles, created_at, must_change_password) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, username, hash, roles_json, created_at, must_change as i64],
         )?;
 
         Ok(User {
@@ -354,12 +419,13 @@ impl Db {
             roles: roles.iter().map(|s| s.to_string()).collect(),
             groups: vec![],
             created_at,
+            must_change_password: must_change,
         })
     }
 
     pub fn user_get(&self, username: &str) -> Result<Option<User>> {
         let result = self.0.query_row(
-            "SELECT id, username, roles, created_at FROM users WHERE username = ?1",
+            "SELECT id, username, roles, created_at, must_change_password FROM users WHERE username = ?1",
             params![username],
             |row| {
                 Ok((
@@ -367,14 +433,19 @@ impl Db {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             },
         );
 
         match result {
-            Ok((id, uname, roles_json, created_at)) => {
-                Ok(Some(self.row_to_user(id, uname, roles_json, created_at)?))
-            }
+            Ok((id, uname, roles_json, created_at, must_change)) => Ok(Some(self.row_to_user(
+                id,
+                uname,
+                roles_json,
+                created_at,
+                must_change,
+            )?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AuthError::Db(e)),
         }
@@ -382,7 +453,7 @@ impl Db {
 
     pub fn user_get_by_id(&self, id: &str) -> Result<Option<User>> {
         let result = self.0.query_row(
-            "SELECT id, username, roles, created_at FROM users WHERE id = ?1",
+            "SELECT id, username, roles, created_at, must_change_password FROM users WHERE id = ?1",
             params![id],
             |row| {
                 Ok((
@@ -390,14 +461,19 @@ impl Db {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             },
         );
 
         match result {
-            Ok((id, uname, roles_json, created_at)) => {
-                Ok(Some(self.row_to_user(id, uname, roles_json, created_at)?))
-            }
+            Ok((id, uname, roles_json, created_at, must_change)) => Ok(Some(self.row_to_user(
+                id,
+                uname,
+                roles_json,
+                created_at,
+                must_change,
+            )?)),
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(AuthError::Db(e)),
         }
@@ -406,23 +482,37 @@ impl Db {
     pub fn user_list(&self) -> Result<Vec<User>> {
         let mut stmt = self
             .0
-            .prepare("SELECT id, username, roles, created_at FROM users ORDER BY username")?;
-        let rows: std::result::Result<Vec<(String, String, String, i64)>, rusqlite::Error> = stmt
+            .prepare("SELECT id, username, roles, created_at, must_change_password FROM users ORDER BY username")?;
+        let rows: std::result::Result<Vec<UserRow>, rusqlite::Error> = stmt
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             })?
             .collect();
 
         let mut users = Vec::new();
-        for (id, uname, roles_json, created_at) in rows? {
-            users.push(self.row_to_user(id, uname, roles_json, created_at)?);
+        for (id, uname, roles_json, created_at, must_change) in rows? {
+            users.push(self.row_to_user(id, uname, roles_json, created_at, must_change)?);
         }
         Ok(users)
+    }
+
+    /// Whether a user with this username exists, without loading their roles
+    /// or groups. The login failure log uses this to say `known_user` without
+    /// changing the answer, which stays the same for a wrong password and a
+    /// missing user.
+    pub fn user_exists(&self, username: &str) -> Result<bool> {
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE username = ?1)",
+            params![username],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
     }
 
     pub fn user_delete(&self, username: &str) -> Result<()> {
@@ -456,8 +546,10 @@ impl Db {
 
     fn user_set_password_at_cost(&self, username: &str, password: &str, cost: u32) -> Result<()> {
         let hash = bcrypt::hash(password, cost)?;
+        // A password change also ends the must-change state, whatever path
+        // set it: the operator's `user passwd`, or the user's own change.
         let n = self.0.execute(
-            "UPDATE users SET password = ?1 WHERE username = ?2",
+            "UPDATE users SET password = ?1, must_change_password = 0 WHERE username = ?2",
             params![hash, username],
         )?;
         if n == 0 {
@@ -481,7 +573,7 @@ impl Db {
     /// Returns `None` for wrong password OR non-existent user (no user enumeration).
     pub fn user_verify_password(&self, username: &str, password: &str) -> Result<Option<User>> {
         let result = self.0.query_row(
-            "SELECT id, username, password, roles, created_at FROM users WHERE username = ?1",
+            "SELECT id, username, password, roles, created_at, must_change_password FROM users WHERE username = ?1",
             params![username],
             |row| {
                 Ok((
@@ -490,16 +582,17 @@ impl Db {
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, bool>(5)?,
                 ))
             },
         );
 
         match result {
-            Ok((id, uname, hash, roles_json, created_at)) => {
+            Ok((id, uname, hash, roles_json, created_at, must_change)) => {
                 // Read the whole user, groups included, before the expensive
                 // verify. The verify is then the last step, so a database read
                 // that fails busy leaves no password verified behind it.
-                let user = self.row_to_user(id, uname, roles_json, created_at)?;
+                let user = self.row_to_user(id, uname, roles_json, created_at, must_change)?;
                 if verify_bcrypt(password, &hash)? {
                     Ok(Some(user))
                 } else {
@@ -617,26 +710,27 @@ impl Db {
         let group_id = self.group_id_by_name(group)?;
 
         let mut stmt = self.0.prepare(
-            "SELECT u.id, u.username, u.roles, u.created_at
+            "SELECT u.id, u.username, u.roles, u.created_at, u.must_change_password
              FROM users u
              JOIN memberships m ON m.user_id = u.id
              WHERE m.group_id = ?1
              ORDER BY u.username",
         )?;
-        let rows: std::result::Result<Vec<(String, String, String, i64)>, rusqlite::Error> = stmt
+        let rows: std::result::Result<Vec<UserRow>, rusqlite::Error> = stmt
             .query_map(params![group_id], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             })?
             .collect();
 
         let mut users = Vec::new();
-        for (id, uname, roles_json, created_at) in rows? {
-            users.push(self.row_to_user(id, uname, roles_json, created_at)?);
+        for (id, uname, roles_json, created_at, must_change) in rows? {
+            users.push(self.row_to_user(id, uname, roles_json, created_at, must_change)?);
         }
         Ok(users)
     }
@@ -1083,6 +1177,32 @@ mod tests {
         assert_eq!(got.username, "alice");
     }
 
+    /// A username can be an email address: the `@`, `.`, `+` and `-`
+    /// characters are ordinary, so `matthew@example.com` creates and logs in.
+    #[test]
+    fn test_email_address_usernames_create_and_verify() {
+        let (db, _f) = tmp_db();
+        for name in [
+            "matthew@example.com",
+            "first.last+tag@example.co.uk",
+            "user-name@example.com",
+        ] {
+            db.user_create_test(name, "hunter2", &[])
+                .unwrap_or_else(|e| panic!("create {name}: {e}"));
+            assert_eq!(
+                db.user_get(name).expect("get").expect("some").username,
+                name,
+                "the username must round-trip"
+            );
+            assert!(
+                db.user_verify_password(name, "hunter2")
+                    .expect("verify")
+                    .is_some(),
+                "an email-address username must be able to log in"
+            );
+        }
+    }
+
     #[test]
     fn test_user_create_duplicate() {
         let (db, _f) = tmp_db();
@@ -1187,6 +1307,81 @@ mod tests {
             .user_verify_password("alice", "new_pass")
             .expect("verify")
             .is_some());
+    }
+
+    /// The must-change flag is stored on create and cleared by a password
+    /// change, whichever path changed it.
+    #[test]
+    fn test_must_change_password_flag() {
+        let (db, _f) = tmp_db();
+        let alice = db.user_create_test("alice", "first", &[]).expect("create");
+        assert!(
+            !alice.must_change_password,
+            "a normal create must not set the flag"
+        );
+
+        let bob = db
+            .user_create_with_cost_and_must_change("bob", "first", &[], 4, true)
+            .expect("create bob");
+        assert!(bob.must_change_password, "the flag must be set on create");
+        assert!(
+            db.user_get("bob")
+                .expect("get")
+                .expect("some")
+                .must_change_password,
+            "the flag must read back from the row"
+        );
+
+        // A password change clears it.
+        db.user_set_password_test("bob", "second").expect("set pw");
+        assert!(
+            !db.user_get("bob")
+                .expect("get")
+                .expect("some")
+                .must_change_password,
+            "a password change must clear the flag"
+        );
+    }
+
+    #[test]
+    fn user_exists_reports_whether_the_row_is_there() {
+        let (db, _f) = tmp_db();
+        assert!(!db.user_exists("alice").expect("absent"), "not created yet");
+        db.user_create_test("alice", "first", &[]).expect("create");
+        assert!(db.user_exists("alice").expect("present"), "created");
+        db.user_delete("alice").expect("delete");
+        assert!(!db.user_exists("alice").expect("deleted"), "gone again");
+    }
+
+    /// A database created before the column existed gains it on open, so an
+    /// operator upgrading a live database does not lose the flag.
+    #[test]
+    fn the_migration_adds_the_column_to_an_existing_users_table() {
+        let f = NamedTempFile::new().expect("tempfile");
+        // Create an old-shape users table by hand, then open through Db.
+        let conn = rusqlite::Connection::open(f.path()).expect("open");
+        conn.execute_batch(
+            "CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password TEXT NOT NULL,
+                roles TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );",
+        )
+        .expect("old schema");
+        drop(conn);
+
+        let db = Db::open(f.path()).expect("open through Db");
+        // The column is present and the flag reads false.
+        db.user_create_test("alice", "pw", &[]).expect("create");
+        assert!(
+            !db.user_get("alice")
+                .expect("get")
+                .expect("some")
+                .must_change_password,
+            "the migrated column must default to false"
+        );
     }
 
     #[test]

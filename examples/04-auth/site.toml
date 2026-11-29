@@ -54,6 +54,10 @@ path    = "/login"
 backend = "m6-html"
 
 [[route]]
+path    = "/change-password"
+backend = "m6-html"
+
+[[route]]
 path    = "/auth/login"
 backend = "m6-auth"
 
@@ -63,6 +67,10 @@ backend = "m6-auth"
 
 [[route]]
 path    = "/auth/refresh"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/password"
 backend = "m6-auth"
 
 [[route]]

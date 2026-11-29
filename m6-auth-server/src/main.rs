@@ -1,19 +1,19 @@
 //! The authentication service: one process and one event loop.
 //!
-//! The loop serves six routes over one SQLite connection opened at start and
-//! kept for the life of the process. Five of the routes answer under the
-//! configured `[routes] prefix` (login, refresh as POST and as GET, logout and
-//! the public key), and the sixth is `/check`. The signing keys, the token
-//! lifetimes and the rate limiter are plain fields the loop owns. A login
-//! holds the process for its password verify, which is CPU work with no
-//! descriptor to wait on.
+//! The loop serves seven routes over one SQLite connection opened at start and
+//! kept for the life of the process. Six of the routes answer under the
+//! configured `[routes] prefix` (login, refresh as POST and as GET, logout,
+//! the public key and the password change), and the seventh is `/check`. The
+//! signing keys, the token lifetimes and the rate limiter are plain fields the
+//! loop owns. A login holds the process for its password verify, which is CPU
+//! work with no descriptor to wait on.
 //!
 //! **The connection model.** Connections beyond what the process can serve wait
 //! in the kernel's listen queue. The login rate limit is per process and in
 //! memory, keyed on the address the proxy forwarded.
 //!
 //! **Two listeners do not make two loops.** `/check` gets its own Unix socket
-//! and the other five routes keep the primary one, but both sockets feed this
+//! and the other six routes keep the primary one, but both sockets feed this
 //! one loop and this one connection table. A `/check` that arrives during a
 //! login waits for that login's bcrypt verify, so the second listener alone
 //! isolates nothing. Only a second process removes that tail: `--login-only`
@@ -74,7 +74,7 @@ const BUSY_RETRY: Duration = Duration::from_millis(5);
 /// for a long time.
 const BUSY_GIVE_UP: Duration = Duration::from_secs(1);
 
-/// The six routes, in the order `Handled::Code` indexes them, built from the
+/// The seven routes, in the order `Handled::Code` indexes them, built from the
 /// configured prefix. The check route is fixed: it is what `[auth] backend`
 /// names, and a protected request's identity check always reaches it.
 ///
@@ -105,6 +105,10 @@ fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
         CodeRoute {
             pattern: leak_pattern(&routes.prefix, "/refresh"),
             method: RouteMethod::Get,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/password"),
+            method: RouteMethod::Post,
         },
     ]
 }
@@ -150,12 +154,13 @@ impl Side {
 }
 
 /// The listener each index in the route table belongs to.
-const ROUTE_SIDE: [Side; 6] = [
+const ROUTE_SIDE: [Side; 7] = [
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Check,
+    Side::Login,
     Side::Login,
 ];
 
@@ -318,6 +323,9 @@ fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppSta
             audience: cfg.audience.clone(),
             prefix: cfg.routes.prefix.clone(),
             login_page: cfg.routes.login_page.clone(),
+            change_password_page: cfg.routes.change_password_page.clone(),
+            min_password_length: cfg.min_password_length,
+            change_password_ttl: handlers::CHANGE_PASSWORD_TTL,
             rate_limiter: RefCell::new(RateLimiter::with_limits(
                 cfg.rate_limit_max_attempts,
                 cfg.rate_limit_window_secs,
@@ -912,8 +920,8 @@ fn turn(
                 };
                 let response = match handled {
                     Handled::Done(response) => response,
-                    // This service's six routes, by the index they were given
-                    // to `Site::load` in.
+                    // This service's seven routes, by the index they were
+                    // given to `Site::load` in.
                     Handled::Code(index, req) => {
                         match run_route(index, &req, None, site, state, db, side) {
                             Ok(response) => response,
@@ -1005,7 +1013,8 @@ fn run_route(
         3 => Ok(handlers::dispatch_public_key(state)),
         4 => Ok(handlers::dispatch_check(req.raw(), state, db)),
         5 => handlers::dispatch_refresh_browser(req.raw(), state, db),
-        _ => unreachable!("the six code routes are the only Handled::Code indexes"),
+        6 => handlers::dispatch_password(req.raw(), state, db, &peer_ip(req)),
+        _ => unreachable!("the seven code routes are the only Handled::Code indexes"),
     }?;
     Ok(site.finish(req, response.into()))
 }

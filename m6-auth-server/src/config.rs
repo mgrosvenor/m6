@@ -10,6 +10,7 @@ struct RawConfig {
     keys: KeysConfig,
     rate_limit: Option<RateLimitConfig>,
     routes: Option<RawRoutesConfig>,
+    password: Option<PasswordConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,23 +39,34 @@ struct KeysConfig {
 struct RawRoutesConfig {
     prefix: Option<String>,
     login_page: Option<String>,
+    change_password_page: Option<String>,
 }
 
-/// `[routes]` — the paths this service serves and the login page it redirects
-/// to. Both have defaults, so an existing config keeps today's paths.
+/// `[password]` — the only rule for a new password.
+#[derive(Debug, Deserialize)]
+struct PasswordConfig {
+    min_password_length: Option<u32>,
+}
+
+/// `[routes]` — the paths this service serves and the pages it redirects to.
+/// All have defaults, so an existing config keeps today's paths.
 #[derive(Debug, Clone)]
 pub struct Routes {
-    /// The prefix of the four login routes: `{prefix}/login`,
-    /// `{prefix}/refresh`, `{prefix}/logout` and `{prefix}/public-key`. The
+    /// The prefix of the login routes: `{prefix}/login`, `{prefix}/refresh`,
+    /// `{prefix}/logout`, `{prefix}/password` and `{prefix}/public-key`. The
     /// check route is not under it.
     pub prefix: String,
     /// The page a failed login and a failed browser refresh redirect to.
     pub login_page: String,
+    /// The page a login whose account must change its password first, and a
+    /// failed password change, redirect to.
+    pub change_password_page: String,
 }
 
 impl Routes {
     pub const DEFAULT_PREFIX: &str = "/auth";
     pub const DEFAULT_LOGIN_PAGE: &str = "/login";
+    pub const DEFAULT_CHANGE_PASSWORD_PAGE: &str = "/change-password";
 
     /// Read `[routes]` alone, before the full config load. The route table the
     /// service serves is built from the prefix, and `Site::load_deferring_dump`
@@ -83,6 +95,11 @@ impl Routes {
                 "[routes] login_page",
                 raw.login_page
                     .unwrap_or_else(|| Self::DEFAULT_LOGIN_PAGE.to_string()),
+            )?,
+            change_password_page: validate_route_path(
+                "[routes] change_password_page",
+                raw.change_password_page
+                    .unwrap_or_else(|| Self::DEFAULT_CHANGE_PASSWORD_PAGE.to_string()),
             )?,
         })
     }
@@ -133,6 +150,9 @@ struct RateLimitConfig {
 /// or `m6-auth-cli user unlock` clears it.
 pub const DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS: u32 = 5;
 pub const DEFAULT_ACCOUNT_LOCK_SECS: u64 = 86_400;
+/// The smallest number of characters a new password may have, per NIST
+/// 800-63B. No composition rule beyond length is applied.
+pub const DEFAULT_MIN_PASSWORD_LENGTH: u32 = 12;
 
 /// Parsed and validated auth server configuration.
 /// `[log]` is deliberately absent: `m6_core::site` resolves it for every
@@ -160,6 +180,8 @@ pub struct AuthConfig {
     /// survives a restart, unlike the per-IP budget.
     pub account_lock_max_attempts: u32,
     pub account_lock_secs: u64,
+    /// The smallest number of characters a new password may have.
+    pub min_password_length: u32,
     pub routes: Routes,
 }
 
@@ -237,6 +259,11 @@ impl AuthConfig {
 
         let routes = Routes::from_raw(raw.routes)?;
 
+        let min_password_length = raw
+            .password
+            .and_then(|p| p.min_password_length)
+            .unwrap_or(DEFAULT_MIN_PASSWORD_LENGTH);
+
         Ok(AuthConfig {
             db_path,
             access_ttl,
@@ -249,6 +276,7 @@ impl AuthConfig {
             rate_limit_window_secs,
             account_lock_max_attempts,
             account_lock_secs,
+            min_password_length,
             routes,
         })
     }

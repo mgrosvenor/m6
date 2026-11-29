@@ -1318,6 +1318,10 @@ const SECRET_WORDS: [&str; 5] = ["password", "secret", "token", "credential", "p
 /// The endings of a key whose value is where a secret is, not the secret.
 const PATH_ENDINGS: [&str; 5] = ["_path", "_paths", "_file", "_files", "_dir"];
 
+/// The endings of a key whose value is a property of a secret, not the secret:
+/// a minimum password length, a change-password page, a token lifetime.
+const PROPERTY_ENDINGS: [&str; 3] = ["_length", "_page", "_ttl"];
+
 /// Whether a config key names a credential.
 ///
 /// This is the rule for a value that no type describes: a table in `site.toml`
@@ -1326,14 +1330,19 @@ const PATH_ENDINGS: [&str; 5] = ["_path", "_paths", "_file", "_files", "_dir"];
 /// mark it, and the key's name is the only thing left to judge it by. A key
 /// holding `password`, `secret`, `token`, `credential` or `private_key` is
 /// redacted. A key that names where a secret is kept, ending in `_path`,
-/// `_file` or `_dir`, is a setting and is logged, as is any `public_key`.
+/// `_file` or `_dir`, is a setting and is logged, as is any `public_key`. A key
+/// that names a property of a secret, ending in `_length`, `_page` or `_ttl`,
+/// is a setting and is logged too.
 ///
 /// The test `m6-core/tests/secret_fields.rs` holds every typed config field to
 /// the same rule, so a typed field this rule would name is declared
 /// [`crate::config::Secret`] and the two cannot disagree.
 pub fn names_a_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");
-    if key.contains("public_key") || PATH_ENDINGS.iter().any(|end| key.ends_with(end)) {
+    if key.contains("public_key")
+        || PATH_ENDINGS.iter().any(|end| key.ends_with(end))
+        || PROPERTY_ENDINGS.iter().any(|end| key.ends_with(end))
+    {
         return false;
     }
     SECRET_WORDS.iter().any(|word| key.contains(word)) || key.contains("privatekey")

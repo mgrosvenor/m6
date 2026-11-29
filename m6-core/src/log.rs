@@ -145,6 +145,44 @@ pub fn parse_level(s: &str) -> anyhow::Result<Level> {
     }
 }
 
+// ── Cleaning a request-derived log value ─────────────────────────────────────
+
+/// The marker a cut log value ends with, so a cut value is never mistaken for
+/// a short one.
+pub const TRUNCATED: &str = "...";
+
+/// Clean one request-derived value for a log field.
+///
+/// Control characters become their escaped form (`\n`, `\t`, `\u{1b}`), so
+/// the value stays one line and still reads as what the client sent. A value
+/// longer than `max_chars` characters is cut on a character boundary and ends
+/// with [`TRUNCATED`], so a cut value says it was cut. The cut is measured in
+/// the characters a reader sees, so an escape counts as the several characters
+/// it prints and a multi-byte sequence is never split in half.
+///
+/// The input is a `&str`, so it is already valid UTF-8: a caller that starts
+/// from bytes runs `String::from_utf8_lossy` first, which turns invalid bytes
+/// into U+FFFD. Quotes and backslashes pass through here and are escaped by
+/// the JSON line writer. No HTML escaping is done here; a page that shows these
+/// values escapes them at render time.
+pub fn clean_log_field(value: &str, max_chars: usize) -> String {
+    let marker_chars = TRUNCATED.chars().count();
+    let mut shown: Vec<char> = Vec::new();
+    for c in value.chars() {
+        if c.is_control() {
+            shown.extend(c.escape_debug());
+        } else {
+            shown.push(c);
+        }
+        if shown.len() > max_chars {
+            shown.truncate(max_chars.saturating_sub(marker_chars));
+            shown.extend(TRUNCATED.chars());
+            break;
+        }
+    }
+    shown.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +275,58 @@ mod tests {
         let bytes = std::fs::read(&gz).unwrap();
         std::fs::write(&gz, &bytes[..bytes.len() / 2]).unwrap();
         assert!(!read_tail(&gz, 1 << 20).unwrap().is_empty());
+    }
+
+    // ── clean_log_field ─────────────────────────────────────────────────────
+
+    #[test]
+    fn clean_log_field_escapes_control_characters_into_one_line() {
+        let value = "curl/8.4.0\n        INJECTION\u{1b}[2K";
+        let out = clean_log_field(value, 200);
+        assert!(!out.contains('\n'), "a newline must not survive: {out:?}");
+        assert!(!out.contains('\u{1b}'), "an ESC must not survive: {out:?}");
+        assert!(
+            out.contains("\\n"),
+            "the newline is escaped rather than dropped: {out:?}"
+        );
+        assert!(
+            out.contains("\\u{1b}"),
+            "the ESC is escaped rather than dropped: {out:?}"
+        );
+    }
+
+    #[test]
+    fn clean_log_field_truncates_on_a_character_boundary_with_a_marker() {
+        let value = "é".repeat(100);
+        let out = clean_log_field(&value, 64);
+        assert_eq!(out.chars().count(), 64, "cut to the cap: {out:?}");
+        assert!(
+            out.ends_with(TRUNCATED),
+            "a cut value says it was cut: {out:?}"
+        );
+        assert!(
+            out.trim_end_matches(TRUNCATED).chars().all(|c| c == 'é'),
+            "every character before the marker survived intact: {out:?}"
+        );
+    }
+
+    #[test]
+    fn clean_log_field_leaves_quotes_and_backslashes_for_the_json_writer() {
+        let value = "a\"b\\c";
+        assert_eq!(clean_log_field(value, 64), value, "not escaped here");
+    }
+
+    #[test]
+    fn clean_log_field_keeps_a_replacement_character() {
+        // A caller that starts from bytes runs from_utf8_lossy, which turns an
+        // invalid byte into U+FFFD; the cleaner must treat it as one character.
+        let value = String::from_utf8_lossy(b"a\xffb").into_owned();
+        assert!(value.contains('\u{fffd}'), "the fixture carries U+FFFD");
+        assert_eq!(clean_log_field(&value, 64), value, "U+FFFD survives");
+    }
+
+    #[test]
+    fn clean_log_field_leaves_a_short_value_unchanged() {
+        assert_eq!(clean_log_field("alice", 64), "alice");
     }
 }
