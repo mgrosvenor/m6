@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.18.0, 2026-11-29](#1180-2026-11-29)
 - [1.17.0, 2026-11-24](#1170-2026-11-24)
 - [1.15.0, 2026-10-29](#1150-2026-10-29)
 - [1.14.0, 2026-10-27](#1140-2026-10-27)
@@ -36,6 +37,152 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.18.0, 2026-11-29
+
+**The 1.18 line replaces the site generation ID with the standard `PURGE` method, a cache registration over one open connection and a change counter, records redirects, consent and the backbone `Via` in the access line, and carries the original host on the HTTP/2 forward.**
+`1.18.0` is `1.18.0-rc.4` plus the dependency and test fixes below. The candidate sections are kept in full, newest first, and every change they record is published with `1.18.0`.
+
+### Security
+
+- **jsonwebtoken 10.** m6-auth and m6-auth-server move from jsonwebtoken 9.3.1, which carries a type-confusion advisory fixed in 10.3.0, to 10.4.0 with the `aws_lc_rs` backend rustls already uses. m6's use of the API is unchanged.
+- **The examples' lockfile takes its advisory fixes.** lettre 0.11.24, rustls 0.23.46, rustls-webpki 0.103.17 and rand 0.8.8, all semver-compatible.
+
+### Fixed
+
+- **render-admin's bench tests no longer race on ETXTBSY.** A test exec'd a script it had just written while other tests forked, and Linux refuses to exec a file a forked child still holds open for writing. One lock now covers the script write and every process start in the test binary. On Linux, 150 runs failed 7 times before and 0 times after.
+
+
+### 1.18.0-rc.4, 2026-11-28
+
+**The HTTP/2 forward carries the original host when a request arrived without a Host header.**
+This is a release candidate, a develop build on staging and not a release.
+A request that arrived over HTTP/3 names its host only in `:authority`, and ingress strips pseudo-headers, so the owned request had no Host header.
+The HTTP/2 forward then emitted `:authority` as the backbone address and no host, so the origin derived the host from the backbone address and a host-matched backend answered 404.
+The forward now adds Host from `original_host`, the same rule the HTTP/1.1 leg already applies.
+
+#### Fixed
+
+- **A cache node dropping the host of an HTTP/3 request on its forward to the origin.**
+  The h2 leg synthesises Host from `original_host` exactly when the request has no Host header, so a host-matched backend such as m6-redirect receives the visitor's host and not the backbone address.
+
+#### Notes
+
+- Verified by `cargo test -p m6-http`, which includes the h2-client test that decodes the forwarded HEADERS frame and asserts the original host is carried.
+
+---
+
+### 1.18.0-rc.3, 2026-11-28
+
+**The access line records the `Via` a backbone peer sent, so the origin can tell a relayed request from a visitor's own.**
+This is a release candidate, a develop build on staging and not a release.
+A cache node forwards a visitor's request to the origin over the trusted backbone, and both nodes write an access line.
+The origin's line now carries `via`, the peer's `Via` entry, only when the request arrived on the backbone listener.
+A public listener never logs it, so a client's own `Via` header cannot name a node.
+
+#### Added
+
+- **A `via` field on the access line.**
+  Present only on a request the backbone listener received, and only with the `Via` value the peer sent, so the origin can tell the forwarded leg apart from a visitor's own request.
+  A public-listener request carrying a `Via` logs no `via`.
+  [`docs/m6-http.md`](docs/m6-http.md) section 11 lists the field.
+- **`docs/PERFORMANCE.md` records the redirect latency of a cached m6-redirect 302 at the edge against a hosted bulk-redirect service.**
+  The m6 302 reaches a curl client's first byte in one network round trip, and the README links the new section.
+
+#### Notes
+
+- Verified by `cargo test -p m6-http`, which includes the `received_via` unit tests in `m6-http/src/analytics.rs` and the golden access-line test.
+
+---
+
+### 1.18.0-rc.2, 2026-11-27
+
+**The access line records a redirect as it arrived and with where it went, m6-redirect logs its own answers, and m6-http honours a site's consent cookie.**
+This is a release candidate, a develop build on staging and not a release.
+The consent behaviour is generic and driven by new `[analytics]` config, unset by default, so a node that names neither key behaves as before.
+
+#### Added
+
+- **The request's query and the redirect's target on the access line.**
+  A `request` access line now carries `query` (the raw query string, absent when there was none) and, on a redirect, `location` (the `Location` sent).
+  The edge writes this line on every request, HIT or MISS, so a cached `302` is still attributed where it was served.
+  [`docs/m6-http.md`](docs/m6-http.md) section 11 lists the fields.
+- **m6-redirect logging.**
+  The engine writes one access line per request it answers, with `node`, `host`, `path`, `query`, `status` and `location`, and one line per list replace with the rules count on success or the reason on failure.
+  A 404 carries no `location`.
+  [`docs/m6-redirect.md`](docs/m6-redirect.md) section 7 lists the fields.
+- **The `[analytics] consent_cookie` and `consent_version` keys.**
+  `consent_cookie` names the site's consent cookie and `consent_version` is the current policy version, the md5 hex of the policy text.
+  With both set, m6-http sets `m6consent=unknown` (twelve months) on a response whose request carried no consent cookie, mints `_m6sid` only for a `true:<current version>` cookie, clears a carried `_m6sid` (`Max-Age=0`) on a decline, and mints nothing for `unknown` or an old version.
+  The cookie is added per response and never stored in the cache.
+- **A `consent` field on the access line**, carrying the consent cookie's value as received, or nothing when the request carried none, so the record shows which policy version a visitor accepted.
+- **The access line omits the session fields when there is no session.**
+  With a consent cookie configured and the request not current consent, `session_id` and `session_new` are left off the line rather than written as an empty id and `false`, the way `consent` is left off when absent.
+
+#### Notes
+
+- With `consent_cookie` unset this is the previous behaviour: every request may get `_m6sid` and no consent cookie is set.
+- Verified by `cargo test -p m6-http`, which includes the consent unit tests in `m6-http/src/analytics.rs` for each cookie value and the golden access-line test.
+
+---
+
+### 1.18.0-rc.1, 2026-11-26
+
+**The site generation ID is gone, replaced by the standard `PURGE` method, cache registration over one open connection, and a change counter.**
+m6 also gains `m6-redirect`, a generic static redirect engine.
+The cache evicts expired entries first and then the least recently read, reports its fill, entries and evictions on the metrics line, and stores a response that declares its own freshness, so a short-link `302` carrying `s-maxage` is cached.
+This is a release candidate, a develop build on staging and not a release.
+
+#### Migration
+
+Every node whose system config carries `[genid]` must move to `[registration]`, and every publisher that sent `POST /genid` must send `PURGE` instead.
+Table 1 maps each use.
+
+| # | the old generation ID | its replacement |
+|---|---|---|
+| 1 | The `[genid]` system-config table | `[registration]`, with `read_require` and `write_require` on an origin |
+| 2 | `POST /genid` to flush the caches and reload the backends | `PURGE /<path>` or `PURGE /*`. The backends' own `POST /genid` reload signal is unchanged |
+| 3 | `GET /genid` to read the ID | `GET /m6/status`, the change counter and the registered caches |
+| 4 | The `$STATE_DIRECTORY/genid` state file | gone. The counter is in memory and a cache reconciles by the counter it saved |
+| 5 | The ten-second cache heartbeat | one open control connection per cache |
+| 6 | The `M6-Genid` store rule | a purge plus the change counter |
+| 7 | The generation-keyed disk directory | one flat folder with a `<dir>/change-counter` file |
+
+**Table 1: every generation-ID use and what replaces it.**
+A publisher now sends each backend its own reload signal, then `PURGE` for the changed paths or `PURGE /*` for a full deploy, in that order.
+
+#### Added
+
+- **`m6-redirect`**, a generic static redirect engine in the Cloudflare Bulk Redirects shape.
+  It exact-matches host and path against one JSON list, answers the rule's status and target, and answers 404 otherwise.
+  The list is replaced over the internal listener with a `POST /m6-redirect/rules`, or re-read on the backend reload signal.
+  [`docs/m6-redirect.md`](docs/m6-redirect.md) gives the list and the endpoints, and its behaviour and lifecycle suites run the binary over a real socket.
+- **`PURGE` and `PURGE /*`**, the standard cache-purge method Varnish, Fastly and Squid answer, plus `GET /m6/status`.
+  The origin purges itself, fans the purge out to every registered cache over its control channel, and answers one entry per node saying whether the path was resident.
+  [`docs/m6-http.md`](docs/m6-http.md) section 8 gives the reply and the reachability rule, and the purge and status integration tests prove it.
+- **Cache registration and the change counter.**
+  Each cache holds one plain TCP connection open to its origin, announces itself and the counter it saved, and the origin pushes each purge down it.
+  The origin raises the counter by one on every purge, and a cache whose counter differs, or whose disk copy is missing, purges and refills.
+  TCP keepalive and a re-register on the accounting tick replace the polling heartbeat, so nothing polls.
+  `m6-http/tests/control_channel.rs` proves the round-trip and the internal-peers admission.
+- **Cache figures on the metrics line.**
+  The perf document gains a top-level `cache` object (`bytes`, `limit`, `entries`, `disk_bytes`, `evictions`, `disk_full`, `expired`), a `registration` object and a `disk_cache` object.
+  m6-monitor reports each node's fill, entries and evictions, and marks any eviction a fault.
+
+#### Changed
+
+- **Cache eviction** now drops expired entries first, then the least recently read, when an insert passes the `[limits.cache_bytes]` bound, and only on insert, never on a read.
+  An expired entry is served no longer and frees memory instead of waiting for a later eviction.
+- **The cache bound is raisable.** `[limits.cache_bytes]` defaults to 128 MiB and its maximum is 4 GiB, so an operator raises the bound through the limit rather than a built-in ceiling.
+- **Storability** follows RFC 9111 explicit freshness: a status off the default list, such as a `302` carrying `s-maxage`, is storable, and a `206` stays excluded.
+- **The disk cache** is one flat folder with a `change-counter` file, with no generation subdirectory.
+
+#### Removed
+
+- The site generation ID: the `[genid]` table, the `/genid` endpoints, the state file, the heartbeat, the `M6-Genid` header and its store rule, and the generation-keyed disk layout.
+  Each use is replaced by Table 1.
+
+---
 
 ## 1.17.0, 2026-11-24
 
@@ -687,7 +834,7 @@ Verified on 2026-11-17 on a macOS sandbox: a real cache node in front of a real 
 **Every m6 service installs mimalloc as its global allocator, and a warm service stays out of the kernel's memory calls.**
 `m6_core::alloc::M6Alloc` wraps mimalloc and is the one allocator type: m6-http, m6-file, m6-html, m6-md, m6-auth-server and m6-monitor declare it in `main.rs`, and every allocation-counting test and example declares the same type, so counts are taken against the allocator production runs. Under `alloc-count` (the `testkit` and `count-allocations` features) it counts exactly as `testkit::alloc_count::Counting` did, and without them the counting is not compiled. `Counting` is removed. A library crate declares no allocator. m6-auth-cli is a one-shot command and keeps the system allocator.
 Each service sets mimalloc's options in code at the top of `main`: freed memory is never returned to the OS (purge delay -1, and the option's number is counted from the bundled `mimalloc.h` by `m6-core/build.rs`, because the binding does not export it), so the heap grows and does not shrink. It then reserves `[limits.heap_reserve]` bytes from the OS once, committed and on huge pages where the kernel offers them, and logs once when the heap later grows past it. Growth is never a failure.
-This is on trial. `docs/PERFORMANCE.md` §2.8 says the A/B in §8.2 decides whether it stays, and a worse latency, or memory calls that do not fall to zero, reverts it.
+This is on trial. `docs/PERFORMANCE.md` §2.8 says the A/B in §9.2 decides whether it stays, and a worse latency, or memory calls that do not fall to zero, reverts it.
 Verified on macOS: 2301 tests pass. Every counting test (`alloc_count_armed`, `event_allocs`, `limit_page_allocs`, `server_conn`, `site_allocs`, `upstream_no_alloc`, `email_allocs`, `allocations`, `client_allocs`) builds and passes with its budget unchanged.
 Not yet verified on Linux: the strace, `perf stat`, latency and RSS comparison on the idle build host (`tools/memcalls.sh`, `tools/hwcounters.sh`, `tools/perfcheck.sh`).
 

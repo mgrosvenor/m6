@@ -168,9 +168,10 @@ Tier 4 repeats tier 3 across N nodes, and each cache node reaches the origin thr
 
 ## 3. Components
 
-m6 ships seven binaries (`m6-http`, `m6-html`, `m6-file`, `m6-auth-server`, `m6-auth-cli`, `m6-monitor`, `m6-md`) and four libraries (`m6-core`, `m6-auth`, `m6-log`, `m6-platform`).
+m6 ships eight binaries (`m6-http`, `m6-html`, `m6-file`, `m6-auth-server`, `m6-auth-cli`, `m6-monitor`, `m6-md`, `m6-redirect`) and four libraries (`m6-core`, `m6-auth`, `m6-log`, `m6-platform`).
 Sections 3.1 to 3.7 cover the components a request meets.
-[`docs/m6-monitor.md`](docs/m6-monitor.md), [`docs/m6-md.md`](docs/m6-md.md), [`docs/m6-log.md`](docs/m6-log.md) and [`docs/m6-platform.md`](docs/m6-platform.md) cover the other four.
+[`docs/m6-monitor.md`](docs/m6-monitor.md), [`docs/m6-md.md`](docs/m6-md.md), [`docs/m6-log.md`](docs/m6-log.md), [`docs/m6-platform.md`](docs/m6-platform.md) and [`docs/m6-redirect.md`](docs/m6-redirect.md) cover the rest.
+`m6-redirect` is a static redirect engine in the Cloudflare Bulk Redirects shape: it exact-matches host and path against one JSON list and answers the rule's status and target, or 404.
 
 ### 3.1 m6-http
 
@@ -199,6 +200,7 @@ Reverse proxy, cache, and router.
 **Benchmark results:**
 An end-to-end HTTP/2 cache hit measured 225.7 to 259.2 µs p50 on a 4 vCPU host over loopback, TLS and the client included, and a cache hit costs about 2.2 µs inside m6.
 [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) §5 gives every protocol's latency and throughput with the conditions, §8 the Criterion microbenchmarks, and [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) what each component costs.
+A cached redirect from an m6 edge is bound by one network round trip, and [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §8 records the measured comparison against a hosted bulk-redirect service.
 
 ---
 

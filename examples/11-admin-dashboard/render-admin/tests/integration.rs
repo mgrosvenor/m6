@@ -13,6 +13,17 @@ fn tmp() -> TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
+// Held while a test writes a script it will execute, and around every process
+// start in this binary. Linux refuses to exec a file that any process holds open
+// for writing (ETXTBSY), and a child forked by another test thread inherits the
+// writer's descriptor until that child execs. `spawn` returns only after the
+// child has exec'd, so under this lock no child can hold a script open.
+static SPAWN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    SPAWN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // ── perf ──────────────────────────────────────────────────────────────────────
 
 mod perf_tests {
@@ -472,6 +483,7 @@ mod bench_tests {
     #[test]
     fn start_bench_with_nonexistent_binary_produces_failed_status() {
         let mut store = new_job_store();
+        let _spawn = spawn_lock();
         let (job_id, run) = start_bench(
             std::path::Path::new("/no-such-binary"),
             &mut store,
@@ -507,10 +519,22 @@ mod bench_tests {
         fn bench_script(dir: &TempDir, body: &str) -> std::path::PathBuf {
             use std::os::unix::fs::PermissionsExt;
             let path = dir.path().join("bench.sh");
+            let _spawn = spawn_lock();
             fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write the bench script");
             fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
                 .expect("make the bench script executable");
             path
+        }
+
+        // A temp dir on a filesystem that permits exec. The bench script is
+        // executed, and a hardened host mounts `/tmp` `noexec`, where spawning
+        // a script there fails with EACCES and `start_bench` returns None. A
+        // plain `tempfile::tempdir()` follows `TMPDIR` into `/tmp`, so the
+        // script lands on the noexec mount. `scratch_dir` probes for a
+        // writable, exec-capable base and skips a `noexec` `/tmp`, which is
+        // the case the platform helper exists for.
+        fn exec_tmp() -> TempDir {
+            tempfile::tempdir_in(m6_core::platform::scratch_dir()).expect("exec scratch dir")
         }
 
         // Drive a running bench the way the service loop does, with a socket
@@ -589,12 +613,15 @@ mod bench_tests {
 
         fn start(script: &std::path::Path) -> (String, Running, JobStore) {
             let mut store = new_job_store();
-            let (job_id, run) = start_bench(script, &mut store, "127.0.0.1:9999", "h1", 1, 1);
+            let (job_id, run) = {
+                let _spawn = spawn_lock();
+                start_bench(script, &mut store, "127.0.0.1:9999", "h1", 1, 1)
+            };
             (job_id, run.expect("the bench script starts"), store)
         }
 
         pub(super) fn a_silent_child_does_not_stop_the_loop() {
-            let dir = tmp();
+            let dir = exec_tmp();
             // The child closes its stdout at once and then sleeps: end of file
             // arrives while the child is alive, so the loop must keep serving.
             let script = bench_script(&dir, "exec 1>&-\nsleep 2\nexit 0");
@@ -611,7 +638,7 @@ mod bench_tests {
         }
 
         pub(super) fn a_failing_child_reports_its_status() {
-            let dir = tmp();
+            let dir = exec_tmp();
             let script = bench_script(&dir, "echo boom\nexit 7");
             let (job_id, run, mut store) = start(&script);
             drive(run, &mut store);
@@ -623,6 +650,7 @@ mod bench_tests {
 
         pub(super) fn echo_child_is_done() {
             let mut store = new_job_store();
+            let _spawn = spawn_lock();
             let (job_id, run) = start_bench(
                 std::path::Path::new("echo"),
                 &mut store,
@@ -840,7 +868,10 @@ mod ops_tests {
             name: "test".into(),
             pid_file: "/tmp/no-such-render-admin-test.pid".into(),
         };
-        let v = restart_service(&svc);
+        let v = {
+            let _spawn = spawn_lock();
+            restart_service(&svc)
+        };
         assert!(v["error"].is_string(), "expected error key, got: {v}");
     }
 
@@ -853,17 +884,23 @@ mod ops_tests {
             name: "test".into(),
             pid_file: pid_file.to_string_lossy().into(),
         };
-        let v = restart_service(&svc);
+        let v = {
+            let _spawn = spawn_lock();
+            restart_service(&svc)
+        };
         assert!(v["error"].is_string());
     }
 
     #[test]
     fn restart_returns_ok_true_on_success() {
         // Spawn a sleep process we can SIGTERM safely.
-        let mut child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = {
+            let _spawn = spawn_lock();
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .expect("spawn sleep")
+        };
         let pid = child.id();
 
         let dir = tmp();
@@ -873,7 +910,10 @@ mod ops_tests {
             name: "sleep".into(),
             pid_file: pid_file.to_string_lossy().into(),
         };
-        let v = restart_service(&svc);
+        let v = {
+            let _spawn = spawn_lock();
+            restart_service(&svc)
+        };
         // Reap the child to avoid zombie.
         child.wait().ok();
 
