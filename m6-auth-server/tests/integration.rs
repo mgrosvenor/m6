@@ -1127,6 +1127,45 @@ fn t12_refresh_get_returns_to_next_with_a_new_session() {
     );
 }
 
+/// A refresh with no `next` returns the browser to the page it came from: the
+/// `Referer`, checked with the same same-origin predicate as `next`.
+#[test]
+fn t15_refresh_without_next_returns_to_the_referer() {
+    let env = setup_test_env("t15");
+    seed_user(&env.site_dir, "kim", "kimpw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"kim","password":"kimpw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let start = login.find("\r\n\r\n").map(|i| i + 4).unwrap_or(login.len());
+    let json: serde_json::Value = serde_json::from_str(&login[start..]).unwrap();
+    let refresh = json["refresh_token"]
+        .as_str()
+        .expect("refresh token")
+        .to_string();
+
+    let resp = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/refresh HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={refresh}\r\nReferer: /dashboard\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
+    assert_eq!(
+        get_header(&resp, "Location").unwrap_or(""),
+        "/dashboard",
+        "a refresh without next must return to the Referer\n{resp}"
+    );
+}
+
 /// Five consecutive failures lock the account, and the sixth attempt is
 /// refused even with the correct password, answered exactly like a wrong
 /// password so the lock state is not revealed.

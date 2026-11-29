@@ -388,15 +388,23 @@ fn handle_refresh_browser(
         Ok((access_jwt, user_id)) => {
             info!(user_id = %user_id, "token refresh");
             // The edge sends the browser here with `?next=<path>`, the page it
-            // was trying to reach. `validate_next` applies the same same-origin
-            // predicate the login `next` uses, so this redirect cannot leave
-            // the origin either.
+            // was trying to reach. A refresh with no `next` falls back to the
+            // `Referer`, the same predicate the old POST path used, so a
+            // browser POST refresh still returns to the page it came from.
+            // Both go through `validate_next`, which applies the same
+            // same-origin predicate the login `next` uses, so this redirect
+            // cannot leave the origin either.
             let fields = req
                 .query
                 .as_deref()
                 .map(parse_query_string)
                 .unwrap_or_default();
-            let location = validate_next(form_field(&fields, "next"));
+            let next = form_field(&fields, "next");
+            let location = if next.is_some() {
+                validate_next(next)
+            } else {
+                validate_next(req.header("referer"))
+            };
 
             let session_cookie = format!(
                 "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
