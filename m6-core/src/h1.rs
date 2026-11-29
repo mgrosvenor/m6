@@ -1242,6 +1242,16 @@ fn write_head_to<'a, W: std::io::Write>(
         if k.eq_ignore_ascii_case("content-length") || k.eq_ignore_ascii_case("connection") {
             continue;
         }
+        // A value carrying CR, LF or NUL would split one field into more, or
+        // end the header block, so the response would write bytes its caller
+        // never chose. The caller sanitises its values, so this is the last
+        // line of defence, not the first.
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "response header value carries CR, LF or NUL",
+            ));
+        }
         w.write_all(k.as_bytes())?;
         w.write_all(b": ")?;
         w.write_all(v.as_bytes())?;
@@ -1699,7 +1709,11 @@ impl ServerConn {
             return;
         }
         let mut out = OutBuf::new(&mut self.out_buf, &mut self.out_len, &self.write_limit);
-        let bodyless = write_head_to(
+        // A refused head (an unsafe header value, or a head that exceeds the
+        // buffer limit) queues nothing rather than writing bytes the caller
+        // did not choose. It cannot happen from trusted callers; it is the
+        // same refusal as `has_room_for` above.
+        let bodyless = match write_head_to(
             &mut out,
             status,
             headers.iter().copied(),
@@ -1707,8 +1721,10 @@ impl ServerConn {
             self.is_head,
             self.keep_alive,
             None,
-        )
-        .expect("the slot's output buffer cannot fail");
+        ) {
+            Ok(bodyless) => bodyless,
+            Err(_) => return,
+        };
         if !bodyless {
             out.write_all(body)
                 .expect("the slot's output buffer cannot fail");
@@ -1734,7 +1750,7 @@ impl ServerConn {
                     return;
                 }
                 let mut out = OutBuf::new(&mut self.out_buf, &mut self.out_len, &self.write_limit);
-                let bodyless = write_head_to(
+                let bodyless = match write_head_to(
                     &mut out,
                     status,
                     crate::response::head_fields(&headers, bytes.is_empty()),
@@ -1742,8 +1758,10 @@ impl ServerConn {
                     self.is_head,
                     self.keep_alive,
                     etag,
-                )
-                .expect("the slot's output buffer cannot fail");
+                ) {
+                    Ok(bodyless) => bodyless,
+                    Err(_) => return,
+                };
                 if !bodyless {
                     out.write_all(&bytes)
                         .expect("the slot's output buffer cannot fail");
@@ -1753,7 +1771,7 @@ impl ServerConn {
                 let bodyless = {
                     let mut out =
                         OutBuf::new(&mut self.out_buf, &mut self.out_len, &self.write_limit);
-                    write_head_to(
+                    match write_head_to(
                         &mut out,
                         status,
                         crate::response::head_fields(&headers, false),
@@ -1761,8 +1779,10 @@ impl ServerConn {
                         self.is_head,
                         self.keep_alive,
                         None,
-                    )
-                    .expect("the slot's output buffer cannot fail")
+                    ) {
+                        Ok(bodyless) => bodyless,
+                        Err(_) => return,
+                    }
                 };
                 if !bodyless {
                     self.body = Some(StreamBody {
@@ -2670,6 +2690,31 @@ mod stream_tests {
         let s = String::from_utf8_lossy(&out);
         assert!(s.contains("Content-Length: 4096"), "{s}");
         assert!(s.ends_with("\r\n\r\n"), "a HEAD must carry no body");
+    }
+
+    /// A response header value carrying CR, LF or NUL would split one field
+    /// into more or end the header block, so the writer refuses it rather than
+    /// write bytes the caller did not choose. The redirect target a login
+    /// builds is the value this guards.
+    #[test]
+    fn a_header_value_with_cr_lf_or_nul_is_refused() {
+        for bad in [
+            "/a\r\nSet-Cookie: x=1",
+            "/a\rSet-Cookie: x=1",
+            "/a\nx=1",
+            "/a\u{0}b",
+        ] {
+            let mut out: Vec<u8> = Vec::new();
+            let r = {
+                let mut resp = Responder::new(&mut out, "GET", false);
+                resp.send(302, &[("Location", bad)], b"")
+            };
+            assert_eq!(
+                r.err().map(|e| e.kind()),
+                Some(std::io::ErrorKind::InvalidInput),
+                "a Location of {bad:?} must be refused"
+            );
+        }
     }
 }
 

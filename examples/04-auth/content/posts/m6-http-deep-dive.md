@@ -115,7 +115,7 @@ require = "group:staff"
 
 The token is taken from `Authorization: Bearer` or the `session` cookie (header takes precedence) and sent to the check backend named by `[auth] backend` in the system config, which is m6-auth's check socket. m6-auth verifies the signature, kind, issuer, audience and expiry and answers with the caller's current roles and groups, and m6-http checks them against the `require` declaration. A role change therefore takes effect without a new token. The refusal is `{"error":"unauthorised"}` (401) or `{"error":"forbidden"}` (403) for an API client.
 
-For browser clients with an expired token but a valid refresh cookie, m6-http transparently redirects through `POST /auth/refresh` and back to the original path. API clients always receive 401 directly.
+For browser clients with an expired token but a valid refresh cookie, m6-http transparently redirects through `GET /auth/refresh` and back to the original path. API clients always receive 401 directly.
 
 ## Error handling
 

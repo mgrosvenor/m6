@@ -251,6 +251,14 @@ pub fn is_same_origin_path(candidate: &str) -> bool {
     if b.first() != Some(&b'/') {
         return false;
     }
+    // Any byte below 0x21 (the controls and SP) or 0x7f (DEL) is refused.
+    // A browser strips some of these before it resolves a URL, so `\t` in
+    // `/\t/evil.example.com` becomes `//evil.example.com`, and a CR or LF in
+    // a `Location` would split the header block. No such byte belongs in a
+    // path on this origin.
+    if b.iter().any(|&byte| byte < 0x21 || byte == 0x7f) {
+        return false;
+    }
     !matches!(b.get(1), Some(b'/') | Some(b'\\'))
 }
 
@@ -278,6 +286,18 @@ mod redirect_tests {
         assert!(!is_same_origin_path("https://evil.example.com"));
         assert!(!is_same_origin_path("evil.example.com"));
         assert!(!is_same_origin_path(""));
+    }
+
+    /// A browser deletes a tab before resolving the URL, so `/\t/evil` becomes
+    /// `//evil`. The same goes for other control bytes it strips or a browser
+    /// that forwards verbatim. None of them is a same-origin path.
+    #[test]
+    fn rejects_tab_crlf_space_and_del() {
+        assert!(!is_same_origin_path("/\t/evil.example.com"));
+        assert!(!is_same_origin_path("/\r\n/evil.example.com"));
+        assert!(!is_same_origin_path("/ /evil.example.com"));
+        assert!(!is_same_origin_path("/\u{7f}/evil.example.com"));
+        assert!(!is_same_origin_path("/a b"));
     }
 }
 

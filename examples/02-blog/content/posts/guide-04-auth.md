@@ -139,10 +139,10 @@ On successful login, m6-auth sets two HttpOnly cookies:
 
 ```
 Set-Cookie: session=<access_token>;  HttpOnly; Secure; SameSite=Strict; Path=/;             Max-Age=900
-Set-Cookie: refresh=<refresh_token>; HttpOnly; Secure; SameSite=Strict; Path=/auth/refresh; Max-Age=2592000
+Set-Cookie: refresh=<refresh_token>; HttpOnly; Secure; SameSite=Strict; Path=/auth; Max-Age=2592000
 ```
 
-The `session` cookie is sent on every request — m6-http sends it to the check socket, which verifies it and answers with the caller's current roles and groups. The `refresh` cookie is sent **only** to `POST /auth/refresh` due to its restricted `Path`. JavaScript can read neither cookie. No XSS exposure of tokens.
+The `session` cookie is sent on every request — m6-http sends it to the check socket, which verifies it and answers with the caller's current roles and groups. The `refresh` cookie is scoped to `/auth`, so the browser sends it to every auth route and logout revokes it. JavaScript can read neither cookie. No XSS exposure of tokens.
 
 ## Session expiry and transparent refresh
 
@@ -150,7 +150,7 @@ When the `session` cookie expires:
 
 1. Next request to a protected route → m6-http finds no valid access token
 2. Browser request (Accept: text/html)? Check for `refresh` cookie
-3. Refresh cookie present and valid? → redirect to `POST /auth/refresh`
+3. Refresh cookie present and valid? → redirect to `GET /auth/refresh`
 4. m6-auth issues new cookies → redirect back to original path
 5. User never sees a login page
 

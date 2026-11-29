@@ -233,8 +233,8 @@ LOGIN_REFRESH=$(cookie_value refresh)
 
 check "the session cookie is scoped to the whole site for 900 s" \
     "$(cookie_scope session)" "Path=/; Max-Age=900"
-check "the refresh cookie is scoped to /auth/refresh for 30 days" \
-    "$(cookie_scope refresh)" "Path=/auth/refresh; Max-Age=2592000"
+check "the refresh cookie is scoped to /auth for 30 days" \
+    "$(cookie_scope refresh)" "Path=/auth; Max-Age=2592000"
 
 # ── The one secret that must not leak ────────────────────────────────────────
 #
@@ -312,7 +312,7 @@ check "POST /auth/logout" "$CODE" "302"
 check "logout sends the browser home" "$(hdr Location)" "/"
 check "logout clears the session cookie" "$(cookie_scope session)" "Path=/; Max-Age=0"
 check "logout clears the refresh cookie" "$(cookie_scope refresh)" \
-    "Path=/auth/refresh; Max-Age=0"
+    "Path=/auth; Max-Age=0"
 
 # The cookie is gone from the browser, but the token is still in the database's
 # revocation table — a copy taken before logout must stop working. This is the

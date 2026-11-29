@@ -3,10 +3,12 @@
 //! These assert the **secure** behaviour. They failed when written and pass now
 //! that the finding is fixed.
 //!
-//! `validate_next` and the refresh handler's `Referer` check are private to the
-//! binary crate, but both now delegate to `m6_core::is_same_origin_path`, so
-//! these tests exercise the *real* predicate rather than a copy of it that
-//! could silently drift out of sync with the code being protected.
+//! `validate_next` — `src/handlers.rs` — is private to the binary crate, but
+//! it delegates to `m6_core::is_same_origin_path`, so these tests exercise the
+//! *real* predicate rather than a copy of it that could silently drift out of
+//! sync with the code being protected. Both the login handler and the browser
+//! refresh handler read their redirect target through `validate_next`, so one
+//! predicate guards both.
 
 use m6_core::is_same_origin_path;
 
@@ -17,14 +19,6 @@ fn validate_next(next: Option<&str>) -> String {
         Some(n) if is_same_origin_path(n) => n.to_string(),
         _ => "/".to_string(),
     }
-}
-
-/// The `Referer` predicate in `handle_refresh_browser` — `src/handlers.rs`.
-fn refresh_redirect_location(referer: Option<&str>) -> String {
-    referer
-        .filter(|r| is_same_origin_path(r))
-        .unwrap_or("/")
-        .to_string()
 }
 
 /// A `Location` is off-site if a browser resolves it to another origin.
@@ -70,18 +64,19 @@ fn finding_8b_login_next_must_not_allow_backslash_redirect() {
     assert_eq!(next, "/");
 }
 
-/// The refresh handler applied the identical predicate to a header the client
-/// fully controls, so `/auth/refresh` was a second open redirect.
+/// The browser refresh handler reads `next` from the query and applies the
+/// identical predicate the login handler applies, so the GET refresh is the
+/// second open redirect the shared predicate closes.
 ///
 /// Property: the refresh redirect must stay on this origin.
 #[test]
-fn finding_8c_refresh_referer_must_not_allow_protocol_relative_redirect() {
-    let location = refresh_redirect_location(Some("//evil.example.com/phish"));
+fn finding_8c_refresh_next_must_not_allow_protocol_relative_redirect() {
+    let location = validate_next(Some("//evil.example.com/phish"));
 
     assert!(
         !is_offsite(&location),
         "/auth/refresh redirects off-site to `{location}` based on a \
-         client-supplied Referer"
+         client-supplied next"
     );
     assert_eq!(location, "/");
 }
@@ -93,10 +88,6 @@ fn finding_8_legitimate_relative_paths_still_accepted() {
     assert_eq!(validate_next(Some("/dashboard")), "/dashboard");
     assert_eq!(validate_next(Some("/a/b?c=d")), "/a/b?c=d");
     assert_eq!(validate_next(Some("/")), "/");
-    assert_eq!(
-        refresh_redirect_location(Some("/admin/page")),
-        "/admin/page"
-    );
 
     // Absolute URLs and missing values fall back to the site root.
     assert_eq!(validate_next(Some("https://evil.example.com")), "/");
