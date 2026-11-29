@@ -35,7 +35,7 @@ fn escaping_matches_json() {
         .expect("one newline-terminated line");
     assert!(!line.contains('\n'), "{text}");
     assert!(
-        !line.bytes().any(|byte| byte < 0x20),
+        !line.bytes().any(|byte| byte < 0x20 || byte == 0x7f),
         "a raw control byte survived: {line}"
     );
     let value: serde_json::Value = serde_json::from_str(line).expect("valid JSON");
