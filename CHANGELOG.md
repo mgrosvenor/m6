@@ -41,7 +41,17 @@ The released versions, newest first:
 ## 1.18.0, 2026-11-29
 
 **The 1.18 line replaces the site generation ID with the standard `PURGE` method, a cache registration over one open connection and a change counter, records redirects, consent and the backbone `Via` in the access line, and carries the original host on the HTTP/2 forward.**
-`1.18.0` is the same code as `1.18.0-rc.4`. The candidate sections are kept in full, newest first, and every change they record is published with `1.18.0`.
+`1.18.0` is `1.18.0-rc.4` plus the dependency and test fixes below. The candidate sections are kept in full, newest first, and every change they record is published with `1.18.0`.
+
+### Security
+
+- **jsonwebtoken 10.** m6-auth and m6-auth-server move from jsonwebtoken 9.3.1, which carries a type-confusion advisory fixed in 10.3.0, to 10.4.0 with the `aws_lc_rs` backend rustls already uses. m6's use of the API is unchanged.
+- **The examples' lockfile takes its advisory fixes.** lettre 0.11.24, rustls 0.23.46, rustls-webpki 0.103.17 and rand 0.8.8, all semver-compatible.
+
+### Fixed
+
+- **render-admin's bench tests no longer race on ETXTBSY.** A test exec'd a script it had just written while other tests forked, and Linux refuses to exec a file a forked child still holds open for writing. One lock now covers the script write and every process start in the test binary. On Linux, 150 runs failed 7 times before and 0 times after.
+
 
 ### 1.18.0-rc.4, 2026-11-28
 
