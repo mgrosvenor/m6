@@ -1,0 +1,740 @@
+#![allow(
+    clippy::disallowed_methods,
+    reason = "test code: blocking clients drive the service from outside"
+)]
+
+//! Passkey registration and authentication, driven end to end through the real
+//! `m6-auth-server` binary with a virtual authenticator.
+//!
+//! The virtual authenticator is `webauthn-authenticator-rs`'s `SoftToken`, the
+//! same project's in-memory passkey. It performs the real ES256 ceremony, so a
+//! test here is a real registration and a real assertion, not a stub.
+
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use m6_auth::webauthn::{
+    CreationChallengeResponse, RegisterPublicKeyCredential, RequestChallengeResponse,
+};
+use m6_core::testkit::{binary, read_response, Service, RESPONSE_BOUND};
+use webauthn_authenticator_rs::softtoken::SoftToken;
+use webauthn_authenticator_rs::AuthenticatorBackend;
+use webauthn_authenticator_rs::prelude::Url;
+
+const RP_ID: &str = "example.com";
+const RP_ORIGIN: &str = "https://example.com";
+
+/// The origin the virtual authenticator signs for on the happy path.
+fn origin() -> Url {
+    Url::parse(RP_ORIGIN).expect("a valid origin")
+}
+
+/// A wrong origin the server must refuse: a subdomain is a valid suffix of the
+/// relying-party id, so the virtual authenticator signs it, and the server then
+/// rejects it because it is not in its allowed origins.
+fn wrong_origin() -> Url {
+    Url::parse("https://sub.example.com").expect("a valid origin")
+}
+
+// ─── Test fixtures ────────────────────────────────────────────────────────────
+
+struct TestEnv {
+    _temp: tempfile::TempDir,
+    site_dir: PathBuf,
+    config_path: PathBuf,
+    socket_path: PathBuf,
+    _key_dir: tempfile::TempDir,
+}
+
+/// The `[passkey]` block a test uses, chosen by the caller.
+fn default_passkey_block() -> String {
+    format!("[passkey]\nrp_id = \"{}\"\nrp_origin = \"{}\"\n", RP_ID, RP_ORIGIN)
+}
+
+fn setup_test_env(id: &str, passkey: &str) -> TestEnv {
+    let temp = tempfile::Builder::new()
+        .prefix("auth-")
+        .tempdir_in(m6_core::testkit::socket_scratch_root())
+        .unwrap();
+    let key_dir = tempfile::Builder::new()
+        .prefix("auth-")
+        .tempdir_in(m6_core::testkit::socket_scratch_root())
+        .unwrap();
+
+    let site_dir = temp.path().to_path_buf();
+    let config_path = site_dir.join("m6-auth-test.conf");
+
+    // Generate an RSA key pair the way a deployment does.
+    let private_key_path = key_dir.path().join("auth.pem");
+    let public_key_path = key_dir.path().join("auth.pub");
+    let generated = Command::new("openssl")
+        .args(["genrsa", "-out"])
+        .arg(&private_key_path)
+        .arg("2048")
+        .output()
+        .expect("openssl genrsa");
+    assert!(
+        generated.status.success(),
+        "openssl genrsa failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let exported = Command::new("openssl")
+        .args(["rsa", "-in"])
+        .arg(&private_key_path)
+        .args(["-pubout", "-out"])
+        .arg(&public_key_path)
+        .output()
+        .expect("openssl rsa -pubout");
+    assert!(
+        exported.status.success(),
+        "openssl rsa -pubout failed: {}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+
+    let db_path = site_dir.join("data/auth.db").display().to_string();
+    let config = format!(
+        r#"[storage]
+path = "{}"
+
+[tokens]
+access_ttl  = 900
+refresh_ttl = 2592000
+issuer      = "test.example.com"
+
+[keys]
+private_key = "{}"
+public_key  = "{}"
+{}
+"#,
+        db_path,
+        private_key_path.display(),
+        public_key_path.display(),
+        passkey,
+    );
+    std::fs::write(&config_path, &config).unwrap();
+
+    std::fs::create_dir_all(site_dir.join("data")).unwrap();
+    std::fs::write(site_dir.join("site.toml"), "").unwrap();
+
+    let socket_path = temp.path().join(format!("{id}.sock"));
+
+    TestEnv {
+        _temp: temp,
+        site_dir,
+        config_path,
+        socket_path,
+        _key_dir: key_dir,
+    }
+}
+
+/// Create a user and an enrolment code for them, before the server starts.
+/// Returns the user id, which is the WebAuthn user handle.
+fn seed_user_with_code(
+    env: &TestEnv,
+    username: &str,
+    password: &str,
+    code: &str,
+    expires_in: i64,
+) -> String {
+    let db_path = env.site_dir.join("data/auth.db");
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = m6_auth::Db::open(&db_path).expect("open db");
+    let user = db
+        .user_create_with_cost(username, password, &["user"], 4)
+        .expect("create user");
+    let code_hash = m6_auth::jwt::hash_token(code);
+    let expires_at = m6_auth::jwt::now_secs() + expires_in;
+    db.enrolment_code_issue(&user.id, &code_hash, expires_at)
+        .expect("issue the enrolment code");
+    user.id
+}
+
+fn spawn_server(env: &TestEnv) -> Service {
+    let mut svc = Service::spawn(
+        "m6-auth-server",
+        Command::new(binary("m6-auth-server"))
+            .arg(&env.site_dir)
+            .arg(&env.config_path)
+            .env("M6_SOCKET_OVERRIDE", &env.socket_path),
+    );
+    svc.wait_for_path(&env.socket_path, m6_core::testkit::STARTUP_BOUND);
+    svc.wait_for_started(m6_core::testkit::STARTUP_BOUND);
+    assert!(
+        m6_core::testkit::wait::for_unix(&env.socket_path, m6_core::testkit::STARTUP_BOUND),
+        "m6-auth-server created {} but never accepted a connection\n--- output ---\n{}",
+        env.socket_path.display(),
+        svc.output()
+    );
+    svc
+}
+
+/// Spawn `m6-auth-server` expecting a start failure, and return its output.
+fn start_failure(env: &TestEnv, what: &str) -> String {
+    let mut svc = Service::spawn(
+        "m6-auth-server",
+        Command::new(binary("m6-auth-server"))
+            .arg(&env.site_dir)
+            .arg(&env.config_path)
+            .env("M6_SOCKET_OVERRIDE", &env.socket_path),
+    );
+    let status = svc
+        .wait_for_exit(std::time::Instant::now() + m6_core::testkit::STARTUP_BOUND)
+        .unwrap_or_else(|| {
+            panic!(
+                "m6-auth-server did not stop for {what}\n--- output ---\n{}",
+                svc.output()
+            )
+        });
+    assert_eq!(
+        status.code(),
+        Some(2),
+        "m6-auth-server should exit 2 for {what}\n--- output ---\n{}",
+        svc.output()
+    );
+    svc.output()
+}
+
+// ─── HTTP helpers ─────────────────────────────────────────────────────────────
+
+fn http_request(svc: &mut Service, socket_path: &Path, request: &str) -> String {
+    let mut stream = UnixStream::connect(socket_path).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let method = request.split(' ').next().unwrap_or("");
+    let resp = read_response(svc, stream, method, RESPONSE_BOUND)
+        .unwrap_or_else(|e| panic!("{e}"));
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+fn http_request_with_body(
+    svc: &mut Service,
+    socket_path: &Path,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &str,
+) -> String {
+    let req = format!(
+        "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: {}\r\nContent-Length: {}\r\n\r\n{}",
+        method,
+        path,
+        content_type,
+        body.len(),
+        body
+    );
+    http_request(svc, socket_path, &req)
+}
+
+fn parse_status(resp: &str) -> u16 {
+    resp.split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+fn json_body(resp: &str) -> serde_json::Value {
+    let at = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
+    serde_json::from_str(&resp[at..]).unwrap_or_else(|e| {
+        panic!("a JSON body was expected: {e}\n--- response ---\n{resp}")
+    })
+}
+
+/// Every value of one response header, so a response with two `Set-Cookie`
+/// headers yields both.
+fn header_values<'a>(resp: &'a str, name: &str) -> Vec<&'a str> {
+    let headers = resp.split("\r\n\r\n").next().unwrap_or("");
+    headers
+        .split("\r\n")
+        .filter_map(|line| {
+            line.split_once(':')
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+        })
+        .collect()
+}
+
+fn header_value<'a>(resp: &'a str, name: &str) -> Option<&'a str> {
+    header_values(resp, name).into_iter().next()
+}
+
+/// Start a registration with an enrolment code, returning the challenge id and
+/// the creation options.
+fn begin_register(
+    svc: &mut Service,
+    socket_path: &Path,
+    code: &str,
+    name: &str,
+) -> (String, CreationChallengeResponse) {
+    let body = serde_json::json!({ "enrolment_code": code, "name": name }).to_string();
+    let resp = http_request_with_body(
+        svc,
+        socket_path,
+        "POST",
+        "/auth/passkey/register/begin",
+        "application/json",
+        &body,
+    );
+    assert_eq!(parse_status(&resp), 200, "begin register failed\n{resp}");
+    let parsed = json_body(&resp);
+    let challenge_id = parsed["challenge_id"].as_str().expect("challenge_id").to_string();
+    let options: CreationChallengeResponse =
+        serde_json::from_value(parsed["options"].clone()).expect("the creation options");
+    (challenge_id, options)
+}
+
+/// Complete a registration.
+fn finish_register(
+    svc: &mut Service,
+    socket_path: &Path,
+    challenge_id: &str,
+    reg: &RegisterPublicKeyCredential,
+) -> String {
+    let body = serde_json::json!({
+        "challenge_id": challenge_id,
+        "credential": serde_json::to_value(reg).expect("serialise the registration"),
+    })
+    .to_string();
+    http_request_with_body(
+        svc,
+        socket_path,
+        "POST",
+        "/auth/passkey/register/finish",
+        "application/json",
+        &body,
+    )
+}
+
+/// Start an authentication for a username.
+fn begin_auth(
+    svc: &mut Service,
+    socket_path: &Path,
+    username: &str,
+) -> (String, RequestChallengeResponse) {
+    let body = serde_json::json!({ "username": username }).to_string();
+    let resp = http_request_with_body(
+        svc,
+        socket_path,
+        "POST",
+        "/auth/passkey/authenticate/begin",
+        "application/json",
+        &body,
+    );
+    assert_eq!(parse_status(&resp), 200, "begin auth failed\n{resp}");
+    let parsed = json_body(&resp);
+    let challenge_id = parsed["challenge_id"].as_str().expect("challenge_id").to_string();
+    let options: RequestChallengeResponse =
+        serde_json::from_value(parsed["options"].clone()).expect("the request options");
+    (challenge_id, options)
+}
+
+/// Complete an authentication.
+fn finish_auth(
+    svc: &mut Service,
+    socket_path: &Path,
+    challenge_id: &str,
+    cred: &m6_auth::webauthn::PublicKeyCredential,
+) -> String {
+    let body = serde_json::json!({
+        "challenge_id": challenge_id,
+        "credential": serde_json::to_value(cred).expect("serialise the assertion"),
+    })
+    .to_string();
+    http_request_with_body(
+        svc,
+        socket_path,
+        "POST",
+        "/auth/passkey/authenticate/finish",
+        "application/json",
+        &body,
+    )
+}
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
+
+/// The whole ceremony: register with an enrolment code, then sign in with the
+/// passkey, and the sign-in answers with the same tokens a password login does.
+#[test]
+fn register_with_an_enrolment_code_then_sign_in() {
+    let env = setup_test_env("passkey-round-trip", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    // Register.
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("the virtual authenticator registers");
+    let resp = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg);
+    assert_eq!(parse_status(&resp), 200, "finish register failed\n{resp}");
+    let body = json_body(&resp);
+    assert!(body["id"].is_string(), "the answer names the credential id\n{body}");
+    assert_eq!(body["name"], "phone", "the answer names the passkey label\n{body}");
+
+    // Sign in.
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("the virtual authenticator asserts");
+    let resp = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(parse_status(&resp), 200, "finish auth failed\n{resp}");
+    let body = json_body(&resp);
+    assert!(body["access_token"].is_string(), "no access token\n{body}");
+    assert!(body["refresh_token"].is_string(), "no refresh token\n{body}");
+    assert!(body["next"].is_string(), "no next target\n{body}");
+}
+
+/// A successful passkey sign-in sets the same session and refresh cookies a
+/// password login sets, so m6-http, /check, refresh and logout are unchanged.
+#[test]
+fn a_successful_sign_in_sets_the_session_and_refresh_cookies() {
+    let env = setup_test_env("passkey-cookies", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        200
+    );
+
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert");
+    let resp = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(parse_status(&resp), 200, "finish auth failed\n{resp}");
+
+    let cookies = header_values(&resp, "set-cookie");
+    let session = cookies
+        .iter()
+        .find(|c| c.starts_with("session="))
+        .unwrap_or_else(|| panic!("the session cookie is missing\n{resp}"));
+    assert!(
+        session.contains("HttpOnly")
+            && session.contains("Secure")
+            && session.contains("SameSite=Lax")
+            && session.contains("Path=/"),
+        "the session cookie is not hardened: {session}"
+    );
+    assert!(
+        cookies.iter().any(|c| c.starts_with("refresh=")),
+        "the refresh cookie is missing\n{resp}"
+    );
+}
+
+/// A challenge id is single-use: finishing it twice is refused.
+#[test]
+fn a_replayed_challenge_is_refused() {
+    let env = setup_test_env("passkey-replay", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        200,
+        "the first finish succeeds"
+    );
+    let replay = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg);
+    assert_eq!(
+        parse_status(&replay),
+        400,
+        "a replayed challenge id is refused\n{replay}"
+    );
+}
+
+/// An assertion whose client data names a different origin is refused.
+#[test]
+fn an_authentication_with_a_wrong_origin_is_refused() {
+    let env = setup_test_env("passkey-wrong-origin", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        200
+    );
+
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(wrong_origin(), rcr.public_key, 60000)
+        .expect("the virtual authenticator signs the wrong origin");
+    let resp = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a wrong origin is refused\n{resp}"
+    );
+}
+
+/// A config whose relying-party id is not an effective domain of the origin
+/// stops the start, exit 2.
+#[test]
+fn a_wrong_relying_party_id_stops_the_start() {
+    let env = setup_test_env(
+        "passkey-wrong-rp-id",
+        "[passkey]\nrp_id = \"evil.example.net\"\nrp_origin = \"https://example.com\"\n",
+    );
+    let output = start_failure(&env, "a wrong relying-party id");
+    assert!(
+        output.contains("rp_id"),
+        "the failure names the rp_id: {output}"
+    );
+}
+
+/// A cloned authenticator is refused: after a sign-in advances the server's
+/// stored counter, a second authenticator with the older counter is rejected.
+#[test]
+fn a_cloned_authenticator_is_refused() {
+    let env = setup_test_env("passkey-clone", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        200
+    );
+
+    // The clone is the authenticator's state right after registration, before
+    // any assertion advanced its counter.
+    let clone_bytes = serde_json::to_vec(&soft).expect("serialise the authenticator");
+
+    // The original signs in once, advancing the server's stored counter.
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert with the original");
+    assert_eq!(
+        parse_status(&finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred)),
+        200,
+        "the original signs in"
+    );
+
+    // The clone, still at its pre-assertion counter, is refused.
+    let mut clone: SoftToken =
+        serde_json::from_slice(&clone_bytes).expect("deserialise the clone");
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = clone
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert with the clone");
+    let resp = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a cloned authenticator is refused\n{resp}"
+    );
+}
+
+/// An expired enrolment code is refused.
+#[test]
+fn an_expired_enrolment_code_is_refused() {
+    let env = setup_test_env("passkey-expired-code", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "expired-code", -1);
+    let mut guard = spawn_server(&env);
+
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/passkey/register/begin",
+        "application/json",
+        r#"{"enrolment_code":"expired-code","name":"phone"}"#,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "an expired enrolment code is refused\n{resp}"
+    );
+}
+
+/// A reused enrolment code is refused: one redemption only.
+#[test]
+fn a_reused_enrolment_code_is_refused() {
+    let env = setup_test_env("passkey-reused-code", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    // First redemption succeeds.
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        200
+    );
+
+    // Second redemption with the same code is refused before the ceremony.
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/passkey/register/begin",
+        "application/json",
+        r#"{"enrolment_code":"code-1234","name":"other"}"#,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a reused enrolment code is refused\n{resp}"
+    );
+}
+
+/// A credential id cannot be registered twice, as the specification requires.
+#[test]
+fn a_credential_id_cannot_be_registered_twice() {
+    let env = setup_test_env("passkey-duplicate-cred", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    // First registration succeeds.
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        200
+    );
+
+    // A second registration with the same credential id is refused even
+    // though a fresh, valid enrolment code authorises it.
+    seed_user_with_code(&env, "bob", "bobpw", "code-bob", 900);
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-bob", "other");
+    // The same authenticator registers again: same credential id.
+    let reg_again = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register again");
+    let resp = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg_again);
+    assert_eq!(
+        parse_status(&resp),
+        400,
+        "a duplicate credential id is refused\n{resp}"
+    );
+}
+
+/// Passwordless mode refuses a password login.
+#[test]
+fn passwordless_mode_refuses_a_password_login() {
+    let env = setup_test_env(
+        "passkey-passwordless",
+        "[passkey]\nrp_id = \"example.com\"\nrp_origin = \"https://example.com\"\npasswordless = true\n",
+    );
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"alice","password":"alicepw"}"#,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        404,
+        "a password login is refused in passwordless mode\n{resp}"
+    );
+}
+
+/// A signed-in user can list and remove their passkeys.
+#[test]
+fn a_signed_in_user_lists_and_removes_a_passkey() {
+    let env = setup_test_env("passkey-list-delete", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    let register_resp = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg);
+    assert_eq!(parse_status(&register_resp), 200);
+    let cred_id = json_body(&register_resp)["id"].as_str().unwrap().to_string();
+
+    // Sign in to obtain the session cookie.
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert");
+    let sign_in = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(parse_status(&sign_in), 200);
+    let session = header_value(&sign_in, "set-cookie").unwrap().to_string();
+    let cookie = session.split(';').next().unwrap().to_string();
+
+    // List.
+    let list_req = format!(
+        "GET /auth/passkeys HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n",
+        cookie
+    );
+    let list_resp = http_request(&mut guard, &env.socket_path, &list_req);
+    assert_eq!(parse_status(&list_resp), 200, "list failed\n{list_resp}");
+    let list = json_body(&list_resp);
+    let passkeys = list["passkeys"].as_array().expect("a passkeys array");
+    assert_eq!(passkeys.len(), 1, "one passkey is listed\n{list}");
+    assert_eq!(passkeys[0]["id"], cred_id, "the listed id matches\n{list}");
+
+    // Delete.
+    let delete_body = serde_json::json!({ "id": cred_id }).to_string();
+    let delete_req = format!(
+        "POST /auth/passkeys/delete HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        cookie,
+        delete_body.len(),
+        delete_body
+    );
+    let delete_resp = http_request(&mut guard, &env.socket_path, &delete_req);
+    assert_eq!(parse_status(&delete_resp), 200, "delete failed\n{delete_resp}");
+
+    // The list is empty now.
+    let list_req = format!(
+        "GET /auth/passkeys HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\n\r\n",
+        cookie
+    );
+    let list_resp = http_request(&mut guard, &env.socket_path, &list_req);
+    assert_eq!(parse_status(&list_resp), 200);
+    assert_eq!(
+        json_body(&list_resp)["passkeys"].as_array().unwrap().len(),
+        0,
+        "the deleted passkey is gone\n{list_resp}"
+    );
+}
