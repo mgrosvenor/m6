@@ -475,6 +475,7 @@ A route's `require` and a source's `[registration]` claims are the two credentia
 `m6_core::auth` owns the shapes: `Identity`, `Answer`, `Decision`, the `require` matcher, the answer parser and the one `X-Auth-Claims` encoder.
 `m6_core::http::token_refusal` is the one definition of the 401 and 403 bytes, and every route answers it unchanged for an API client: 401 `{"error":"unauthorised"}` with `WWW-Authenticate: Bearer` (RFC 9110 section 11.6.1), 403 `{"error":"forbidden"}` without it.
 `[auth]` needs `backend`. Config validation refuses a `require` route or a `[registration]` claim without `[auth]`, and refuses `[auth]` without a `backend`, so a running node cannot reach a gated path with no authority.
+`[auth]` also takes `login_page` (default `/login`) and `refresh_path` (default `/auth/refresh`), the two paths the browser 401 redirect names, which a deployment that moves the auth routes sets to the same values as m6-auth-server's `[routes] login_page` and `[routes] prefix` + `/refresh`.
 
 `[auth] backend` names the `[[backend]]` whose members answer `POST /check`.
 Its `sockets` glob must match at least one socket, and a `url` backend is refused by name (`m6-http/src/config.rs`, the `[auth].backend ... is a URL backend` error).
@@ -483,7 +484,7 @@ The members are probed once at start (section 2 step 8).
 Valid requests are forwarded with the identity the authority answered, base64 JSON in `X-Auth-Claims`.
 That header carries `sub`, `username`, `roles` and `groups` and no token claim.
 
-**401 handling:** A browser (`Accept: text/html`) sent to a protected route with no credential, an invalid one or an expired one is redirected: to `/auth/refresh` when a `refresh` cookie is present, otherwise to `/login?next=<original-path>`. A browser whose credential verifies but lacks the role gets the site's own 403 error page, keeping the check's status. API clients (non-`text/html` Accept) receive the JSON refusal directly.
+**401 handling:** A browser (`Accept: text/html`) sent to a protected route with no credential, an invalid one or an expired one is redirected: to `[auth] refresh_path?next=<original-path>` when a `refresh` cookie is present, otherwise to `[auth] login_page?next=<original-path>`. A browser whose credential verifies but lacks the role gets the site's own 403 error page, keeping the check's status. API clients (non-`text/html` Accept) receive the JSON refusal directly.
 
 ---
 

@@ -99,10 +99,11 @@ Take from it that `add` sets the roles at creation and `roles` reads and changes
 | `user ls [--json]` | lists every user as USERNAME, ROLES and CREATED |
 | `user add <username> [--role <role>]... [--password <pw>]` | creates a user and prompts for the password twice |
 | `user del <username>` | deletes a user and the rows that belong to them |
-| `user passwd <username> [--password <pw>]` | sets a new password and prompts twice |
+| `user passwd <username> [--password <pw>]` | sets a new password, revokes the user's refresh tokens, and prompts twice |
+| `user unlock <username>` | ends the account's login lock and resets its failure count |
 | `user roles <username> [--set <role>]... [--unset <role>]...` | prints the roles, or adds and removes them |
 
-**Table 3: the five user commands and what each one does.**
+**Table 3: the six user commands and what each one does.**
 
 `user add` fails with exit 1 when the username is taken, and its message names that user.
 
@@ -117,8 +118,12 @@ A route's `require = "role:admin"` in `site.toml` is where a role gains meaning,
 `--set` adds a role that is absent and leaves one that is present in place, and `--unset` removes it.
 Both flags may repeat and may be combined in one command.
 
-`user del` removes the user row, and the schema removes the user's memberships, refresh tokens and API token records with it.
+`user del` removes the user row, and the schema removes the user's memberships, refresh tokens, API token records and account lock row with it.
 m6-auth-server answers `POST /check` 401 for a deleted user, so a JWT issued to that user is refused at once, before its `exp`.
+
+`user passwd` revokes every refresh token of that user after the password changes, so a believed stolen session ends with the password change.
+
+`user unlock` clears a login lock the service set after too many consecutive failures, and resets the failure count, so the user can log in again without waiting for the lock to expire.
 
 `user ls --json` prints one JSON array.
 Each object carries `id`, `username`, `roles`, `groups` and `created_at`.

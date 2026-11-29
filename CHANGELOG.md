@@ -49,6 +49,18 @@ The released versions, newest first:
   A value that does not start with `/`, ends with `/`, or carries a `?`, `#` or control character stops the start with exit 2 and names the setting.
   Verified by `m6-auth-server/tests/routes_config.rs`, which runs the service on a custom prefix and login page and asserts the configured paths answer, the old paths 404, the redirects and cookie name the configured values, and the invalid values stop the start.
 
+### Security
+
+- **Redirect targets are validated more strictly.** `is_same_origin_path` now refuses any byte below 0x21 and 0x7f, so a `next` value cannot smuggle a control character or a space that a browser strips into an off-site `Location`. The success `Location` is percent-encoded like the failure path, and the response writer refuses a header value carrying CR, LF or NUL.
+- **An API token ends at the next check after `token revoke`.** `POST /check` now reads the `api_tokens` table for an API token and refuses one whose row is gone, the same shape `refresh_token_verify` gives a refresh token.
+- **A browser logout ends the refresh token.** The refresh cookie's `Path` is now the configured prefix, so a browser sends it to logout and the handler revokes the row it names. `user passwd` also revokes every refresh token of that user after the password changes.
+- **A failed login is limited per account as well as per address.** Five consecutive failures on one username lock that account for 24 hours by default, whatever address each failure came from. A locked account answers like a wrong password, so the lock is not revealed. The lock lives in the auth database and survives a restart, and `m6-auth-cli user unlock <username>` clears it. The failure count and the lock length are `[rate_limit] account_max_attempts` and `account_lock_secs`.
+
+### Fixed
+
+- **The browser refresh flow works end to end.** `GET /auth/refresh` is now a route: the edge redirects a browser whose session expired to `refresh_path?next=<page>`, and the route sets a new session cookie and returns to `next`.
+- **m6-http's browser redirect honours the configured paths.** `[auth] login_page` and `[auth] refresh_path` (defaulting to `/login` and `/auth/refresh`) replace the hard-coded paths in the two 401 redirects.
+
 ## 1.18.0, 2026-11-29
 
 **The 1.18 line replaces the site generation ID with the standard `PURGE` method, a cache registration over one open connection and a change counter, records redirects, consent and the backbone `Via` in the access line, and carries the original host on the HTTP/2 forward.**
