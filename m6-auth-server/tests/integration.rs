@@ -1166,6 +1166,29 @@ fn t15_refresh_without_next_returns_to_the_referer() {
     );
 }
 
+/// A username can be an email address, and it logs in through the login route
+/// like any other username.
+#[test]
+fn t16_email_username_can_log_in() {
+    let env = setup_test_env("t16");
+    seed_user(&env.site_dir, "matthew@example.com", "right");
+    let mut guard = spawn_server(&env);
+
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"matthew@example.com","password":"right"}"#,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "an email-address username must be able to log in\n{resp}"
+    );
+}
+
 /// Five consecutive failures lock the account, and the sixth attempt is
 /// refused even with the correct password, answered exactly like a wrong
 /// password so the lock state is not revealed.

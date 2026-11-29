@@ -1160,6 +1160,32 @@ mod tests {
         assert_eq!(got.username, "alice");
     }
 
+    /// A username can be an email address: the `@`, `.`, `+` and `-`
+    /// characters are ordinary, so `matthew@example.com` creates and logs in.
+    #[test]
+    fn test_email_address_usernames_create_and_verify() {
+        let (db, _f) = tmp_db();
+        for name in [
+            "matthew@example.com",
+            "first.last+tag@example.co.uk",
+            "user-name@example.com",
+        ] {
+            db.user_create_test(name, "hunter2", &[])
+                .unwrap_or_else(|e| panic!("create {name}: {e}"));
+            assert_eq!(
+                db.user_get(name).expect("get").expect("some").username,
+                name,
+                "the username must round-trip"
+            );
+            assert!(
+                db.user_verify_password(name, "hunter2")
+                    .expect("verify")
+                    .is_some(),
+                "an email-address username must be able to log in"
+            );
+        }
+    }
+
     #[test]
     fn test_user_create_duplicate() {
         let (db, _f) = tmp_db();
