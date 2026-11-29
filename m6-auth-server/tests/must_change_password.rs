@@ -709,7 +709,7 @@ fn a_hostile_username_is_escaped_into_one_log_field() {
     let env = setup_test_env("log-hostile", "");
     let mut guard = spawn_server(&env);
 
-    let hostile = "evil\r\n\t\u{1b}[31m\" ip=1.2.3.4";
+    let hostile = "evil\r\n\t\0\u{1b}[31m\" ip=1.2.3.4";
     let encoded = m6_core::request::url_encode(hostile);
     let body = format!("username={encoded}&password=x");
     let resp = form_request(&mut guard, &env.socket_path, "/auth/login", "", &body);
@@ -721,8 +721,15 @@ fn a_hostile_username_is_escaped_into_one_log_field() {
         .as_str()
         .expect("a username field");
     assert!(
-        !username.contains('\n') && !username.contains('\r') && !username.contains('\t'),
+        !username.contains('\n')
+            && !username.contains('\r')
+            && !username.contains('\t')
+            && !username.contains('\0'),
         "no raw control characters survive: {username:?}"
+    );
+    assert!(
+        username.contains("\\0"),
+        "NUL is escaped readably, not dropped: {username:?}"
     );
     assert!(
         !username.contains('\u{1b}'),
