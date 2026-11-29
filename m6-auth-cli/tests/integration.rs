@@ -371,6 +371,62 @@ fn test_user_passwd() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }
 
+/// A password change ends the user's refresh tokens, the operator's gesture to
+/// end a believed stolen session. `user passwd` calls `refresh_tokens_revoke_all`
+/// after the update.
+#[test]
+fn test_user_passwd_revokes_refresh_tokens() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    let alice = db.user_get("alice").expect("get").expect("alice exists");
+    db.refresh_token_store(&alice.id, "tok-hash", i64::MAX)
+        .expect("store a refresh token");
+    drop(db);
+
+    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.refresh_token_verify("tok-hash")
+            .expect("verify")
+            .is_none(),
+        "user passwd must revoke the user's refresh tokens"
+    );
+}
+
+/// `user unlock` ends a locked account's lock and resets its failure count.
+#[test]
+fn test_user_unlock_clears_the_lock() {
+    let env = TestEnv::new();
+    env.seed("alice", "pw", &[]);
+
+    // Lock the account through the library, the way five wrong logins would.
+    {
+        let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+        for _ in 0..5 {
+            db.account_lock_record_failure("alice", 5, 86400)
+                .expect("record");
+        }
+        assert!(
+            db.account_lock_status("alice")
+                .expect("status")
+                .is_locked(m6_auth::jwt::now_secs()),
+            "five failures must lock the account"
+        );
+    }
+
+    let out = env.run(&["user", "unlock", "alice"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    let lock = db.account_lock_status("alice").expect("status");
+    assert!(!lock.is_locked(m6_auth::jwt::now_secs()));
+    assert_eq!(lock.failures, 0, "unlock must reset the failure count");
+}
+
 // ── user roles ────────────────────────────────────────────────────────────────
 
 #[test]

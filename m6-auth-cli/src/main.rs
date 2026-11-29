@@ -162,6 +162,7 @@ fn print_usage() {
     eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>]");
     eprintln!("  m6-auth-cli <config> user del <username>");
     eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw>]");
+    eprintln!("  m6-auth-cli <config> user unlock <username>");
     eprintln!("  m6-auth-cli <config> user roles <username> [--set <role>]... [--unset <role>]...");
     eprintln!();
     eprintln!("Group commands:");
@@ -284,6 +285,12 @@ fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
 
     match db.user_set_password(username, &password) {
         Ok(()) => {
+            // A password change is the operator's gesture to end a believed
+            // stolen session, so every refresh token of that user goes with it.
+            // The user's id is what the token store is keyed by.
+            if let Some(user) = db.user_get(username)? {
+                db.refresh_tokens_revoke_all(&user.id)?;
+            }
             eprintln!("password updated for '{}'", username);
             Ok(())
         }
@@ -292,6 +299,23 @@ fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// `user unlock` ends an account's lock and resets its failure count, the
+/// operator's manual way back in without waiting for the lock to expire.
+fn cmd_user_unlock(db: &Db, args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: user unlock <username>");
+    }
+    let username = &args[0];
+    // Name the error when the user does not exist, rather than silently
+    // deleting nothing.
+    if db.user_get(username)?.is_none() {
+        bail!("user '{}' not found", username);
+    }
+    db.account_lock_unlock(username)?;
+    eprintln!("user '{}' unlocked", username);
+    Ok(())
 }
 
 fn cmd_user_roles(db: &Db, args: &[String]) -> Result<()> {
@@ -569,7 +593,7 @@ fn cmd_token_revoke(db: &Db, args: &[String]) -> Result<()> {
     match db.api_token_revoke(token_id) {
         Ok(()) => {
             eprintln!(
-                "token '{}' revoked (note: token remains valid until its expiry date)",
+                "token '{}' revoked: it is refused at the next check",
                 token_id
             );
             Ok(())
@@ -624,6 +648,7 @@ fn run() -> Result<()> {
             "add" => cmd_user_add(&db, &rest)?,
             "del" => cmd_user_del(&db, &rest)?,
             "passwd" => cmd_user_passwd(&db, &rest)?,
+            "unlock" => cmd_user_unlock(&db, &rest)?,
             "roles" => cmd_user_roles(&db, &rest)?,
             other => {
                 eprintln!("error: unknown user command: {}", other);
