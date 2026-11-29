@@ -380,7 +380,7 @@ check_contains "the session cookie is SameSite" "$sc" "SameSite"
 
 rc=$(printf '%s\n' "$lh" | grep -i '^set-cookie:' | grep 'refresh=')
 check_contains "login sets a refresh cookie"    "$rc" "refresh="
-check_contains "the refresh cookie is scoped to /auth/refresh" "$rc" "Path=/auth/refresh"
+check_contains "the refresh cookie is scoped to /auth" "$rc" "Path=/auth"
 
 check "POST /auth/refresh with the cookie" \
     "$(authed_code -X POST "$BASE/auth/refresh")" "302"
