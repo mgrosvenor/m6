@@ -409,7 +409,7 @@ fn a_purge_reaches_a_cache_whose_control_connection_sat_idle() {
         .unwrap();
     let mut writer = stream.try_clone().unwrap();
     let mut reader = std::io::BufReader::new(stream);
-    writer.write_all(b"REGISTER lon 0\n").unwrap();
+    writer.write_all(b"REGISTER edge-a 0\n").unwrap();
     let counter = read_line(&mut reader);
     assert!(counter.starts_with("COUNTER "), "got {counter:?}");
 
@@ -428,7 +428,7 @@ fn a_purge_reaches_a_cache_whose_control_connection_sat_idle() {
         let reply = purge.join().unwrap();
         assert_eq!(reply.status, 200, "body: {}", reply.body);
         assert!(
-            reply.body.contains("\"lon\":{\"resident\":true}"),
+            reply.body.contains("\"edge-a\":{\"resident\":true}"),
             "the reply must carry the cache's answer: {}",
             reply.body
         );

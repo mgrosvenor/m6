@@ -323,7 +323,7 @@ A `PURGE` runs three steps on the origin, in this order.
 The reply is one entry per node, the origin and each registered cache:
 
 ```json
-{"nodes": {"origin": {"resident": true}, "lon": {"resident": false}, "chi": {"pending": true}}}
+{"nodes": {"origin": {"resident": true}, "edge-a": {"resident": false}, "edge-b": {"pending": true}}}
 ```
 
 `resident` says whether the path was present when the node purged it, so purging a path no node holds is success with `resident` false everywhere.

@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.18.1, 2026-11-29](#1181-2026-11-29)
 - [1.18.0, 2026-11-29](#1180-2026-11-29)
 - [1.17.0, 2026-11-24](#1170-2026-11-24)
 - [1.15.0, 2026-10-29](#1150-2026-10-29)
@@ -61,6 +62,18 @@ The released versions, newest first:
 - **The browser refresh flow works end to end.** `GET /auth/refresh` is now a route: the edge redirects a browser whose session expired to `refresh_path?next=<page>`, and the route sets a new session cookie and returns to `next`.
 - **m6-http's browser redirect honours the configured paths.** `[auth] login_page` and `[auth] refresh_path` (defaulting to `/login` and `/auth/refresh`) replace the hard-coded paths in the two 401 redirects.
 - **The auth-check test fixture answers on a worker that is already waiting.** The old fixture answered each check from a thread the test spawned for the request, which could miss m6-http's 50 ms `POST /check` deadline under a parallel workspace run and turn an expected 401 or redirect into a 503. The fixture now uses the warm `SharedCheck` test authority, and a new test pins that it answers before the first request.
+
+## 1.18.1, 2026-11-29
+
+**Example and test data no longer name a real deployment.**
+The example node names in the m6-http docs, its registration and purge tests, and the time-zone examples in m6-platform were a real deployment's. They are now generic names, and a repo-wide test fails on any tracked file that holds a deployment's node names or time-zone cities.
+
+### Fixed
+
+- **Example node names and time zones are generic.**
+  m6-http's docs and tests and m6-platform's time-zone examples use the generic edge names and a neutral time zone.
+- **A repo-wide gate keeps them generic.**
+  `m6-http/tests/no_site_names.rs` scans every tracked file for a deployment's node names and time-zone cities and fails on a match, so a specific name cannot come back in a later change.
 
 ## 1.18.0, 2026-11-29
 
