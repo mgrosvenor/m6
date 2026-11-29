@@ -720,7 +720,7 @@ mod tests {
         let mut cache = ControlConn::accepted(client).expect("cache side");
         let mut origin = ControlConn::accepted(server).expect("origin side");
 
-        cache.send_line(&register_line("lon", 7));
+        cache.send_line(&register_line("edge-a", 7));
         assert!(cache.drive(), "the cache side stays open");
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert!(origin.drive(), "the origin side stays open");
@@ -729,7 +729,7 @@ mod tests {
         assert!(matches!(
             parse_cache_line(&lines[0]),
             CacheLine::Register {
-                name: "lon",
+                name: "edge-a",
                 counter: 7
             }
         ));
@@ -815,11 +815,11 @@ mod tests {
 
     #[test]
     fn register_line_parses_round_trip() {
-        let line = register_line("lon", 7);
+        let line = register_line("edge-a", 7);
         let CacheLine::Register { name, counter } = parse_cache_line(line.trim()) else {
             panic!("a register line parses");
         };
-        assert_eq!(name, "lon");
+        assert_eq!(name, "edge-a");
         assert_eq!(counter, 7);
     }
 
@@ -851,7 +851,7 @@ mod tests {
         assert!(matches!(parse_cache_line(""), CacheLine::Unknown));
         assert!(matches!(parse_cache_line("REGISTER"), CacheLine::Unknown));
         assert!(matches!(
-            parse_cache_line("REGISTER lon nope"),
+            parse_cache_line("REGISTER edge-a nope"),
             CacheLine::Unknown
         ));
         assert!(matches!(parse_origin_line("PURGE /x"), OriginLine::Unknown));
@@ -861,8 +861,8 @@ mod tests {
     #[test]
     fn a_purge_raises_the_counter_and_collects_residency() {
         let mut s = Source::new(0);
-        s.register("lon".to_string(), tok(1));
-        s.register("chi".to_string(), tok(2));
+        s.register("edge-a".to_string(), tok(1));
+        s.register("edge-b".to_string(), tok(2));
         assert_eq!(s.counter(), 0);
 
         assert!(s.post_purge("/r/abc123".to_string(), true, waiter(9), timeout()));
@@ -878,8 +878,8 @@ mod tests {
         assert_eq!(
             f.nodes,
             vec![
-                ("lon".to_string(), NodeAnswer::Resident(true)),
-                ("chi".to_string(), NodeAnswer::Resident(false))
+                ("edge-a".to_string(), NodeAnswer::Resident(true)),
+                ("edge-b".to_string(), NodeAnswer::Resident(false))
             ]
         );
         assert_eq!(f.waiters, vec![waiter(9)]);
@@ -889,14 +889,14 @@ mod tests {
     #[test]
     fn a_purge_during_a_fanout_is_queued_for_the_next() {
         let mut s = Source::new(0);
-        s.register("lon".to_string(), tok(1));
+        s.register("edge-a".to_string(), tok(1));
         assert!(s.post_purge("/a".to_string(), true, waiter(1), timeout()));
         assert!(!s.post_purge("/b".to_string(), false, waiter(2), timeout()));
         assert!(s.resident(tok(1), true));
         let first = s.finish_fanout().expect("finished");
         assert_eq!(
             first.nodes,
-            vec![("lon".to_string(), NodeAnswer::Resident(true))]
+            vec![("edge-a".to_string(), NodeAnswer::Resident(true))]
         );
         assert!(first.again, "a queued purge waits");
         let next = s.take_queued().expect("queued");
@@ -907,26 +907,26 @@ mod tests {
     #[test]
     fn a_cache_that_drops_before_answering_is_pending() {
         let mut s = Source::new(0);
-        s.register("lon".to_string(), tok(1));
+        s.register("edge-a".to_string(), tok(1));
         assert!(s.post_purge("/a".to_string(), false, waiter(1), timeout()));
-        assert_eq!(s.unregister(tok(1)), Some("lon".to_string()));
+        assert_eq!(s.unregister(tok(1)), Some("edge-a".to_string()));
         let f = s.finish_fanout().expect("finished");
-        assert_eq!(f.nodes, vec![("lon".to_string(), NodeAnswer::Pending)]);
+        assert_eq!(f.nodes, vec![("edge-a".to_string(), NodeAnswer::Pending)]);
     }
 
     #[test]
     fn a_re_registration_on_the_same_connection_replaces_the_name() {
         let mut s = Source::new(0);
-        s.register("lon".to_string(), tok(1));
-        s.register("lon-new".to_string(), tok(1));
+        s.register("edge-a".to_string(), tok(1));
+        s.register("edge-a-new".to_string(), tok(1));
         assert_eq!(s.registered().len(), 1);
-        assert_eq!(s.registered()[0].name, "lon-new");
+        assert_eq!(s.registered()[0].name, "edge-a-new");
     }
 
     #[test]
     fn a_missing_counter_register_line_is_unknown() {
         assert!(matches!(
-            parse_cache_line("REGISTER lon"),
+            parse_cache_line("REGISTER edge-a"),
             CacheLine::Unknown
         ));
     }
