@@ -158,6 +158,31 @@ fn test_bootstrap_user_add() {
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }
 
+/// `user add --must-change-password` sets the flag so the next login has to
+/// change the password first.
+#[test]
+fn test_user_add_must_change_password() {
+    let env = TestEnv::new();
+    let out = env.run(&[
+        "user",
+        "add",
+        "alice",
+        "--password",
+        "first",
+        "--must-change-password",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_get("alice")
+            .expect("get")
+            .expect("alice exists")
+            .must_change_password,
+        "user add --must-change-password must set the flag"
+    );
+}
+
 #[test]
 fn test_bootstrap_group_add() {
     let env = TestEnv::new();
@@ -425,6 +450,30 @@ fn test_user_unlock_clears_the_lock() {
     let lock = db.account_lock_status("alice").expect("status");
     assert!(!lock.is_locked(m6_auth::jwt::now_secs()));
     assert_eq!(lock.failures, 0, "unlock must reset the failure count");
+}
+
+/// `user passwd` and `user unlock` each record one audit line on stdout that
+/// names the username and never the password.
+#[test]
+fn user_passwd_and_unlock_record_an_audit_line() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("user password changed"), "stdout: {log}");
+    assert!(log.contains("\"username\":\"alice\""), "stdout: {log}");
+    assert!(
+        !log.contains("newpass"),
+        "the new password must not be logged: {log}"
+    );
+
+    let out = env.run(&["user", "unlock", "alice"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("user unlocked"), "stdout: {log}");
+    assert!(log.contains("\"username\":\"alice\""), "stdout: {log}");
 }
 
 // ── user roles ────────────────────────────────────────────────────────────────

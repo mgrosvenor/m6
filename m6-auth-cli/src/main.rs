@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use m6_auth::{
     jwt::{hash_token, now_secs, AccessClaims, JwtEngine},
-    Db,
+    Db, LOG_USERNAME_MAX_CHARS,
 };
+use m6_core::log::{clean_log_field, info};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -159,7 +160,7 @@ fn print_usage() {
     eprintln!();
     eprintln!("User commands:");
     eprintln!("  m6-auth-cli <config> user ls [--json]");
-    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>]");
+    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>] [--must-change-password]");
     eprintln!("  m6-auth-cli <config> user del <username>");
     eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw>]");
     eprintln!("  m6-auth-cli <config> user unlock <username>");
@@ -239,14 +240,15 @@ fn cmd_user_ls(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_add(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user add <username> [--role <role>]... [--password <pw>]");
+        bail!("usage: user add <username> [--role <role>]... [--password <pw>] [--must-change-password]");
     }
     let username = &args[0];
     let roles = collect_flag_values(args, "--role");
     let pw_flag = flag_value(args, "--password");
     let password = get_password(pw_flag, true)?;
+    let must_change = has_flag(args, "--must-change-password");
 
-    match db.user_create(username, &password, &roles) {
+    match db.user_create_with_must_change(username, &password, &roles, must_change) {
         Ok(_) => {
             eprintln!("user '{}' created", username);
             Ok(())
@@ -291,6 +293,10 @@ fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
             if let Some(user) = db.user_get(username)? {
                 db.refresh_tokens_revoke_all(&user.id)?;
             }
+            info!(
+                username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+                "user password changed"
+            );
             eprintln!("password updated for '{}'", username);
             Ok(())
         }
@@ -314,6 +320,10 @@ fn cmd_user_unlock(db: &Db, args: &[String]) -> Result<()> {
         bail!("user '{}' not found", username);
     }
     db.account_lock_unlock(username)?;
+    info!(
+        username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+        "user unlocked"
+    );
     eprintln!("user '{}' unlocked", username);
     Ok(())
 }
@@ -719,7 +729,17 @@ fn main() {
     // and the subcommand are required. The auth list includes m6-auth.
     m6_core::version_flags!(m6_auth::build_info::linked());
 
-    match run() {
+    // Open the structured log on stdout so a security-relevant command (user
+    // passwd, user unlock) records its audit line.
+    if let Err(e) = m6_core::log::init(m6_core::log::Level::Info) {
+        eprintln!("error: opening the log: {e}");
+        process::exit(1);
+    }
+
+    let result = run();
+    let _ = m6_core::log::stop();
+
+    match result {
         Ok(()) => {}
         Err(e) => {
             let msg = e.to_string();

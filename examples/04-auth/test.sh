@@ -15,17 +15,20 @@
 #
 # ── What this example actually serves ────────────────────────────────────────
 #
-# Read from the code, not assumed. `site.toml` routes three paths to the
-# `m6-auth` backend, and `m6-auth-server/src/main.rs` registers exactly four
+# Read from the code, not assumed. `site.toml` routes four paths to the
+# `m6-auth` backend, and `m6-auth-server/src/main.rs` registers exactly seven
 # routes on it:
 #
 #   POST /auth/login    form body  -> 302 /next + Set-Cookie session, refresh
 #                       JSON body  -> 200 {"access_token","refresh_token","expires_in"}
 #   POST /auth/refresh  refresh cookie -> 302 + a new session cookie
 #                       JSON body  -> 200 {"access_token","expires_in"}
+#   GET  /auth/refresh  the browser refresh, with ?next=<page>
 #   POST /auth/logout   browser (no bearer) -> 302 / + clears both cookies,
 #                       and revokes the refresh token in the database
 #                       Authorization: Bearer -> 204
+#   POST /auth/password the forced password change -> 302 /next + a new
+#                       session and refresh cookie
 #   GET  /auth/public-key -> the public key PEM. NOT routed in site.toml, so
 #                       through the front it is a 404, and this file does not
 #                       pretend otherwise.
