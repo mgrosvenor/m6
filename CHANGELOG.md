@@ -42,12 +42,12 @@ The released versions, newest first:
 ## 1.18.1, 2026-11-29
 
 **Example and test data no longer name a real deployment.**
-The example node names in the m6-http docs, its registration and purge tests, and the time-zone examples in m6-platform were a real deployment's. They are now generic names, and a repo-wide test fails on any tracked file that names a deployment's node names or time-zone cities.
+The example node names in the m6-http docs, its registration and purge tests, and the time-zone examples in m6-platform were a real deployment's. They are now generic names, and a repo-wide test fails on any tracked file that holds a deployment's node names or time-zone cities.
 
 ### Fixed
 
 - **Example node names and time zones are generic.**
-  m6-http's docs and tests and m6-platform's time-zone examples now use generic edge names and a neutral zone, not a deployment's.
+  m6-http's docs and tests and m6-platform's time-zone examples use the generic edge names and a neutral time zone.
 - **A repo-wide gate keeps them generic.**
   `m6-http/tests/no_site_names.rs` scans every tracked file for a deployment's node names and time-zone cities and fails on a match, so a specific name cannot come back in a later change.
 

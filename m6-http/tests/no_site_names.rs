@@ -3,8 +3,8 @@
 //! m6 is public and generic. Docs, examples, tests and fixtures speak in
 //! generic edge names, so a real deployment's node names and the time-zone
 //! cities it uses never leak into the repository. This test scans every
-//! tracked file and fails on the spellings below, the same way a review would
-//! but as a test that runs every build.
+//! tracked file and fails on the spellings below, so the check runs in every
+//! build.
 //!
 //! The forbidden spellings are built from single letters here, never written
 //! out, so this file is not its own first failure.
