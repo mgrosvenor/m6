@@ -119,7 +119,7 @@ fn escaped_byte(b: u8) -> ([u8; 6], usize) {
             out[..2].copy_from_slice(b"\\\\");
             2
         }
-        0x00..=0x1f => {
+        0x00..=0x1f | 0x7f => {
             let hex = b"0123456789abcdef";
             out.copy_from_slice(&[
                 b'\\',
