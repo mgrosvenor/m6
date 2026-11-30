@@ -151,33 +151,86 @@ pub fn parse_level(s: &str) -> anyhow::Result<Level> {
 /// a short one.
 pub const TRUNCATED: &str = "...";
 
-/// Clean one request-derived value for a log field.
+/// The invisible format characters (Unicode Cf) that reorder or hide text:
+/// the Trojan Source bidi controls, the zero-width marks and the BOM. These
+/// are the ones that deceive a reader, so they are escaped; the rest of Cf
+/// (a soft hyphen, say) is rare in a request value and stays readable.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'                    // Arabic letter mark
+            | '\u{200b}'..='\u{200f}' // zero-width space, ZWNJ, ZWJ, LRM, RLM
+            | '\u{202a}'..='\u{202e}' // bidi embedding, override, isolate, pop
+            | '\u{2060}'               // word joiner
+            | '\u{2066}'..='\u{2069}' // bidi isolates
+            | '\u{feff}'               // zero-width no-break space, the BOM
+    )
+}
+
+/// Clean one request-derived value for a log field, given as text.
 ///
-/// Control characters become their escaped form (`\n`, `\t`, `\u{1b}`), so
-/// the value stays one line and still reads as what the client sent. A value
-/// longer than `max_chars` characters is cut on a character boundary and ends
-/// with [`TRUNCATED`], so a cut value says it was cut. The cut is measured in
-/// the characters a reader sees, so an escape counts as the several characters
-/// it prints and a multi-byte sequence is never split in half.
-///
-/// The input is a `&str`, so it is already valid UTF-8: a caller that starts
-/// from bytes runs `String::from_utf8_lossy` first, which turns invalid bytes
-/// into U+FFFD. Quotes and backslashes pass through here and are escaped by
-/// the JSON line writer. No HTML escaping is done here; a page that shows these
-/// values escapes them at render time.
+/// A `&str` is already valid UTF-8, so this delegates to
+/// [`clean_log_field_bytes`]; the escaping and truncation are described there.
 pub fn clean_log_field(value: &str, max_chars: usize) -> String {
+    clean_log_field_bytes(value.as_bytes(), max_chars)
+}
+
+/// Clean one request-derived value for a log field, given as bytes.
+///
+/// The value must round-trip: every byte a client sent can be recovered from
+/// the cleaned line. The standard library's [`str::utf8_chunks`] walks the
+/// bytes without a lossy conversion, so a valid UTF-8 run is handled as
+/// characters and an invalid byte is escaped individually instead of being
+/// turned into U+FFFD.
+///
+/// The characters that must not reach a line raw are escaped with
+/// [`char::escape_debug`], which prints them as `\n`, `\t`, `\u{1b}`,
+/// `\u{202e}` and so on. The set is every control character (Unicode Cc: C0,
+/// DEL, C1), the invisible format characters (the bidi controls, zero-width
+/// marks and BOM, the Trojan Source set) and the backslash itself, escaped
+/// as `\\`, so the literal text `\n` can never be confused with an
+/// escaped newline. An invalid byte is escaped as `\xHH`, [`u8::escape_ascii`]'s
+/// spelling. Every other character passes through unchanged: quotes, spaces and
+/// printable non-ASCII stay readable. The JSON line writer then escapes the
+/// quotes and backslashes it owns, which is a format need and is not done
+/// here.
+///
+/// A value longer than `max_chars` characters is cut on a character boundary
+/// and ends with [`TRUNCATED`], so a cut value says it was cut. The cut is
+/// measured in the characters a reader sees, so an escape counts as the
+/// several characters it prints and a multi-byte sequence is never split in
+/// half.
+///
+/// No HTML escaping is done here; a page that shows these values escapes them
+/// at render time.
+pub fn clean_log_field_bytes(value: &[u8], max_chars: usize) -> String {
     let marker_chars = TRUNCATED.chars().count();
     let mut shown: Vec<char> = Vec::new();
-    for c in value.chars() {
-        if c.is_control() {
-            shown.extend(c.escape_debug());
-        } else {
-            shown.push(c);
+    for chunk in value.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c.is_control() || is_invisible_format(c) {
+                shown.extend(c.escape_debug());
+            } else if c == '\\' {
+                shown.push('\\');
+                shown.push('\\');
+            } else {
+                shown.push(c);
+            }
+            if shown.len() > max_chars {
+                shown.truncate(max_chars.saturating_sub(marker_chars));
+                shown.extend(TRUNCATED.chars());
+                return shown.into_iter().collect();
+            }
         }
-        if shown.len() > max_chars {
-            shown.truncate(max_chars.saturating_sub(marker_chars));
-            shown.extend(TRUNCATED.chars());
-            break;
+        for &b in chunk.invalid() {
+            for c in b.escape_ascii() {
+                shown.push(c as char);
+            }
+            if shown.len() > max_chars {
+                shown.truncate(max_chars.saturating_sub(marker_chars));
+                shown.extend(TRUNCATED.chars());
+                return shown.into_iter().collect();
+            }
         }
     }
     shown.into_iter().collect()
@@ -287,12 +340,43 @@ mod tests {
         assert!(!out.contains('\u{1b}'), "an ESC must not survive: {out:?}");
         assert!(
             out.contains("\\n"),
-            "the newline is escaped rather than dropped: {out:?}"
+            "the newline is escaped as \\n, not dropped: {out:?}"
         );
         assert!(
             out.contains("\\u{1b}"),
-            "the ESC is escaped rather than dropped: {out:?}"
+            "the ESC is escaped as \\u{{1b}}, not dropped: {out:?}"
         );
+    }
+
+    #[test]
+    fn clean_log_field_escapes_bidi_and_zero_width_format_characters() {
+        // The Trojan Source set: a right-to-left override, an isolate and a
+        // zero-width space must not reach a line raw, or a value could render
+        // as something it is not.
+        let value = "a\u{202e}b\u{2066}c\u{200b}d\u{feff}e";
+        let out = clean_log_field(value, 200);
+        assert!(!out.contains('\u{202e}'), "RLO must not survive: {out:?}");
+        assert!(!out.contains('\u{200b}'), "ZWSP must not survive: {out:?}");
+        assert!(
+            out.contains("\\u{202e}"),
+            "the RLO is escaped as \\u{{202e}}: {out:?}"
+        );
+        assert!(
+            out.contains("\\u{200b}"),
+            "the ZWSP is escaped as \\u{{200b}}: {out:?}"
+        );
+        assert!(
+            out.contains("\\u{feff}"),
+            "the BOM is escaped as \\u{{feff}}: {out:?}"
+        );
+    }
+
+    #[test]
+    fn clean_log_field_escapes_a_backslash_for_unambiguous_reversal() {
+        // A literal backslash becomes \\, so the text \\n can never be
+        // confused with an escaped newline.
+        let value = "a\\b";
+        assert_eq!(clean_log_field(value, 64), "a\\\\b");
     }
 
     #[test]
@@ -311,22 +395,88 @@ mod tests {
     }
 
     #[test]
-    fn clean_log_field_leaves_quotes_and_backslashes_for_the_json_writer() {
-        let value = "a\"b\\c";
-        assert_eq!(clean_log_field(value, 64), value, "not escaped here");
+    fn clean_log_field_keeps_a_quote_and_space_and_printable_unicode() {
+        // A quote is the JSON writer's to escape, and printable bytes stay
+        // readable: only the non-printable set and the backslash are escaped.
+        let value = "a\"b c é ☃";
+        assert_eq!(clean_log_field(value, 64), value);
+    }
+
+    #[test]
+    fn clean_log_field_keeps_a_soft_hyphen_which_is_not_in_the_invisible_set() {
+        // A soft hyphen is a format character but not a Trojan Source or
+        // zero-width one, so it stays readable rather than being escaped.
+        let value = "a\u{ad}b";
+        assert_eq!(clean_log_field(value, 64), value);
     }
 
     #[test]
     fn clean_log_field_keeps_a_replacement_character() {
-        // A caller that starts from bytes runs from_utf8_lossy, which turns an
-        // invalid byte into U+FFFD; the cleaner must treat it as one character.
-        let value = String::from_utf8_lossy(b"a\xffb").into_owned();
-        assert!(value.contains('\u{fffd}'), "the fixture carries U+FFFD");
-        assert_eq!(clean_log_field(&value, 64), value, "U+FFFD survives");
+        // U+FFFD is an ordinary printable character, so it passes through.
+        let value = "a\u{fffd}b";
+        assert_eq!(clean_log_field(value, 64), value, "U+FFFD survives");
     }
 
     #[test]
     fn clean_log_field_leaves_a_short_value_unchanged() {
         assert_eq!(clean_log_field("alice", 64), "alice");
+    }
+
+    #[test]
+    fn clean_log_field_bytes_round_trips_every_single_byte() {
+        // All 256 byte values, controls and invalid UTF-8 included, must come
+        // back byte-for-byte. The test-only unescape is the inverse of the
+        // escape_debug and escape_ascii spellings the cleaner emits.
+        let input: Vec<u8> = (0u16..=255).map(|b| b as u8).collect();
+        let out = clean_log_field_bytes(&input, usize::MAX);
+        assert_eq!(unescape(&out), input);
+    }
+
+    #[test]
+    fn clean_log_field_bytes_round_trips_invalid_utf8() {
+        let input = b"a\xffb\x80c\xc0\xafd";
+        let out = clean_log_field_bytes(input, usize::MAX);
+        assert_eq!(unescape(&out), input);
+    }
+
+    /// The test-only inverse of the cleaner's escaping: `\\`, `\\n`, `\\t`,
+    /// `\\r`, `\\0`, `\\xHH` and `\\u{...}` all fold back to their bytes.
+    fn unescape(s: &str) -> Vec<u8> {
+        fn hex(c: char) -> u8 {
+            c.to_digit(16).expect("a hex digit") as u8
+        }
+        let mut out = Vec::new();
+        let mut chars = s.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                continue;
+            }
+            match chars.next().expect("a backslash starts an escape") {
+                '\\' => out.push(b'\\'),
+                'n' => out.push(b'\n'),
+                't' => out.push(b'\t'),
+                'r' => out.push(b'\r'),
+                '0' => out.push(0),
+                'x' => out.push(hex(chars.next().unwrap()) * 16 + hex(chars.next().unwrap())),
+                'u' => {
+                    assert_eq!(chars.next(), Some('{'), "\\u{{...}}");
+                    let mut digits = String::new();
+                    for c in chars.by_ref() {
+                        if c == '}' {
+                            break;
+                        }
+                        digits.push(c);
+                    }
+                    let cp = u32::from_str_radix(&digits, 16).expect("a code point");
+                    let c = char::from_u32(cp).expect("a scalar value");
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+                other => panic!("unexpected escape \\{other}"),
+            }
+        }
+        out
     }
 }
