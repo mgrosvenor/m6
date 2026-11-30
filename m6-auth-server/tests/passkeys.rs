@@ -659,6 +659,47 @@ fn a_reused_enrolment_code_is_refused() {
     );
 }
 
+/// A begin for a missing user counts against the per-address budget, so a
+/// caller cannot enumerate usernames without meeting the throttle, the same
+/// as a failed password login.
+#[test]
+fn a_missing_user_begin_counts_against_the_rate_limit() {
+    let env = setup_test_env("passkey-begin-rate-limit", &default_passkey_block());
+    let mut guard = spawn_server(&env);
+
+    for _ in 0..5 {
+        let body = serde_json::json!({ "username": "ghost" }).to_string();
+        let resp = http_request_with_body(
+            &mut guard,
+            &env.socket_path,
+            "POST",
+            "/auth/passkey/authenticate/begin",
+            "application/json",
+            &body,
+        );
+        assert_eq!(
+            parse_status(&resp),
+            401,
+            "a missing user answers 401\n{resp}"
+        );
+    }
+
+    let body = serde_json::json!({ "username": "ghost" }).to_string();
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/passkey/authenticate/begin",
+        "application/json",
+        &body,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        429,
+        "the sixth begin is throttled\n{resp}"
+    );
+}
+
 /// Passwordless mode refuses a password login.
 #[test]
 fn passwordless_mode_refuses_a_password_login() {
