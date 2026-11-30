@@ -40,6 +40,12 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
+## Unreleased
+
+### Added
+
+- **`m6-auth-cli` reads a password from stdin with `--password-stdin`.** `user add` and `user passwd` take `--password-stdin`, which reads one line from standard input and strips the trailing newline, the way `docker login --password-stdin` does. The line is never echoed or logged, so a script pipes the password in without it reaching the process arguments, the shell history or `ps`. An empty line is refused, and the flag is mutually exclusive with `--password` and with the interactive prompt. Verified by `m6-auth-cli/tests/integration.rs`, which creates a user from a piped password and logs in with it, sets a password from stdin and logs in with it, refuses an empty line, and refuses `--password` combined with `--password-stdin`.
+
 ## 1.19.0-rc.1, 2026-11-30
 
 **The auth server's paths are configurable, the login path is hardened, a flagged account must change its password at first login, and every auth event is audited with sanitised fields.**
