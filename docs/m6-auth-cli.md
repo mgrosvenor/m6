@@ -105,8 +105,9 @@ Take from it that `add` sets the roles at creation and `roles` reads and changes
 | `user passwd <username> [--password <pw> \| --password-stdin]` | sets a new password, revokes the user's refresh tokens, and takes the password from a flag, stdin or a prompt |
 | `user unlock <username>` | ends the account's login lock and resets its failure count |
 | `user roles <username> [--set <role>]... [--unset <role>]...` | prints the roles, or adds and removes them |
+| `user passkey-enrol <username> [--ttl-secs <n>]` | prints a single-use passkey enrolment code, stored only as its hash |
 
-**Table 3: the six user commands and what each one does.**
+**Table 3: the seven user commands and what each one does.**
 
 `user add` fails with exit 1 when the username is taken, and its message names that user.
 
@@ -133,6 +134,8 @@ Both flags may repeat and may be combined in one command.
 m6-auth-server answers `POST /check` 401 for a deleted user, so a JWT issued to that user is refused at once, before its `exp`.
 
 `user passwd` revokes every refresh token of that user after the password changes, so a believed stolen session ends with the password change.
+
+`user passkey-enrol` prints one 256-bit code once, stores only its SHA-256 hash, and the code expires after 900 seconds by default, or after `--ttl-secs`. The operator hands the code to the user out of band, and the user redeems it in the register-begin route to register one passkey.
 `user unlock` clears a login lock the service set after too many consecutive failures, and resets the failure count, so the user can log in again without waiting for the lock to expire.
 Both commands also write one audit line to stdout, naming the username and never the password, which [`m6-auth.md`](m6-auth.md) section 11.3 lists with the service's other log events.
 
