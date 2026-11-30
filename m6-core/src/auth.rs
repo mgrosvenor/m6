@@ -35,28 +35,37 @@ pub struct Identity {
 pub enum Require<'a> {
     Role(&'a str),
     Group(&'a str),
+    /// `"password-change"`: any identified user may change their password.
+    /// The authority answers an identity only for a credential it accepted,
+    /// and it applies the must-change-password gate before the edge sees this.
+    PasswordChange,
 }
 
 impl<'a> Require<'a> {
-    /// Parse `"role:<name>"` or `"group:<name>"`. `None` for any other form.
+    /// Parse `"role:<name>"`, `"group:<name>"` or `"password-change"`. `None`
+    /// for any other form.
     pub fn parse(require: &'a str) -> Option<Self> {
         if let Some(group) = require.strip_prefix("group:") {
             return Some(Self::Group(group));
         }
-        require.strip_prefix("role:").map(Self::Role)
+        if let Some(role) = require.strip_prefix("role:") {
+            return Some(Self::Role(role));
+        }
+        (require == "password-change").then_some(Self::PasswordChange)
     }
 }
 
 /// Whether an identity satisfies the `require` string.
 ///
-/// Format: `group:<name>` or `role:<name>`. Any other form denies.
+/// Format: `group:<name>`, `role:<name>` or `password-change`. Any other form
+/// denies.
 pub fn check_require(identity: &Identity, require: &str) -> bool {
-    let (list, name) = match Require::parse(require) {
-        Some(Require::Group(group)) => (&identity.groups, group),
-        Some(Require::Role(role)) => (&identity.roles, role),
-        None => return false,
-    };
-    list.iter().any(|value| value == name)
+    match Require::parse(require) {
+        Some(Require::Group(group)) => identity.groups.iter().any(|value| value == group),
+        Some(Require::Role(role)) => identity.roles.iter().any(|value| value == role),
+        Some(Require::PasswordChange) => true,
+        None => false,
+    }
 }
 
 /// What a `/check` answer said, before the route's `require` is applied.
@@ -66,6 +75,10 @@ pub enum Answer {
     Identified(Identity),
     /// A 401: the authority judged the credential and refused it.
     Refused,
+    /// A 403 naming `password_change_required`: the credential verified, but
+    /// the user must change their password before anything but the change
+    /// page.
+    PasswordChangeRequired,
     /// No decision: any other status, or a 200 that does not parse. The edge
     /// answers 503 for this, never a 401.
     NoDecision,
@@ -75,9 +88,9 @@ impl Answer {
     /// Apply one route's `require` to this answer.
     ///
     /// `Identified` that satisfies the requirement is `Allow`, one that does
-    /// not is `Deny`, `Refused` is `NoCredential`, and `NoDecision` stays
-    /// `NoDecision` so the caller answers 503 rather than logging a valid user
-    /// out with a 401.
+    /// not is `Deny`, `Refused` is `NoCredential`, `PasswordChangeRequired`
+    /// is `PasswordChangeRequired`, and `NoDecision` stays `NoDecision` so the
+    /// caller answers 503 rather than logging a valid user out with a 401.
     pub fn decide(self, require: &str) -> Decision {
         match self {
             Answer::Identified(identity) if check_require(&identity, require) => {
@@ -85,6 +98,7 @@ impl Answer {
             }
             Answer::Identified(_) => Decision::Deny,
             Answer::Refused => Decision::NoCredential,
+            Answer::PasswordChangeRequired => Decision::PasswordChangeRequired,
             Answer::NoDecision => Decision::NoDecision,
         }
     }
@@ -93,18 +107,34 @@ impl Answer {
 /// Parse a `/check` answer.
 ///
 /// The rule is total. A 200 with the four identity fields is `Identified`, a
-/// 401 is `Refused`, and every other status and every unparsable 200 is
-/// `NoDecision`. A 403 is `NoDecision`: the authority answers 401 for a
-/// credential it judged, and a 403 from it would be a route decision this edge
-/// has not made.
+/// 401 is `Refused`, a 403 whose body names `password_change_required` is
+/// `PasswordChangeRequired`, and every other status and every unparsable 200
+/// is `NoDecision`. A 403 with any other body is `NoDecision`: the authority
+/// answers 401 for a credential it judged, and a 403 from it would otherwise
+/// be a route decision this edge has not made.
 pub fn parse_check(status: u16, body: &[u8]) -> Answer {
     match status {
         200 => serde_json::from_slice::<Identity>(body)
             .map(Answer::Identified)
             .unwrap_or(Answer::NoDecision),
         401 => Answer::Refused,
+        403 if is_password_change_required(body) => Answer::PasswordChangeRequired,
         _ => Answer::NoDecision,
     }
+}
+
+/// Whether a `/check` 403 body is the distinguishable must-change refusal.
+fn is_password_change_required(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("error")
+                .and_then(|e| e.as_str())
+                .map(str::to_string)
+        })
+        .as_deref()
+        == Some("password_change_required")
 }
 
 /// What the one token check decided.
@@ -118,6 +148,10 @@ pub enum Decision {
     /// The credential identifies a user who lacks the required role or group.
     /// A 403.
     Deny,
+    /// The credential identifies a user who must change their password before
+    /// anything but the change page. A browser is sent there; an API client
+    /// gets 403.
+    PasswordChangeRequired,
     /// The authority could not decide. A 503, never a 401.
     NoDecision,
 }
@@ -135,6 +169,7 @@ impl Decision {
             Decision::Allow(_) | Decision::NoDecision => None,
             Decision::NoCredential => Some(crate::http::token_refusal(false)),
             Decision::Deny => Some(crate::http::token_refusal(true)),
+            Decision::PasswordChangeRequired => Some(crate::http::password_change_refusal()),
         }
     }
 }
@@ -222,6 +257,51 @@ mod tests {
     fn a_403_is_no_decision_and_not_a_credential_refusal() {
         assert_eq!(parse_check(403, b""), Answer::NoDecision);
         assert_ne!(parse_check(403, b""), Answer::Refused);
+        assert_eq!(
+            parse_check(403, br#"{"error":"forbidden"}"#),
+            Answer::NoDecision,
+            "a 403 whose body is not the must-change refusal is still no decision"
+        );
+    }
+
+    /// The must-change refusal is the one 403 the edge reads as a decision.
+    #[test]
+    fn a_password_change_required_answer_is_distinguished() {
+        assert_eq!(
+            parse_check(403, br#"{"error":"password_change_required"}"#),
+            Answer::PasswordChangeRequired
+        );
+        assert_eq!(
+            parse_check(403, br#"{"error":"password_change_required"}"#).decide("role:admin"),
+            Decision::PasswordChangeRequired,
+            "the require does not matter: the authority already gated it"
+        );
+        assert_eq!(
+            Decision::PasswordChangeRequired
+                .refusal()
+                .map(|refusal| refusal.0),
+            Some(403)
+        );
+    }
+
+    #[test]
+    fn the_password_change_require_parses_and_any_identity_satisfies_it() {
+        assert_eq!(
+            Require::parse("password-change"),
+            Some(Require::PasswordChange)
+        );
+        assert!(check_require(&identity(&[], &[]), "password-change"));
+        assert_eq!(
+            Answer::Identified(identity(&["user"], &[])).decide("password-change"),
+            Decision::Allow(identity(&["user"], &[]))
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_require_still_parses_as_none() {
+        assert_eq!(Require::parse("groupx"), None);
+        assert_eq!(Require::parse("password-change:"), None);
+        assert!(!check_require(&identity(&[], &[]), "password-change:"));
     }
 
     #[test]
@@ -267,6 +347,12 @@ mod tests {
             Some(401)
         );
         assert_eq!(Decision::Deny.refusal().map(|refusal| refusal.0), Some(403));
+        assert_eq!(
+            Decision::PasswordChangeRequired
+                .refusal()
+                .map(|refusal| refusal.0),
+            Some(403)
+        );
         assert_eq!(Decision::Allow(identity(&[], &[])).refusal(), None);
         assert_eq!(Decision::NoDecision.refusal(), None);
     }

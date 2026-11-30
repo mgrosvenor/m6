@@ -1881,7 +1881,10 @@ fn resolve_check(
     let slot = match launch_socket_upstream(
         state,
         registry,
-        UpstreamSend::Check { credential },
+        UpstreamSend::Check {
+            credential,
+            password_change: plan.require == "password-change",
+        },
         plan.client_ip,
         &plan.auth_backend,
         auth::CHECK_DEADLINE,
@@ -1941,16 +1944,29 @@ fn auth_backend_name(state: &ServerState) -> String {
         .unwrap_or_else(|| "[auth]".to_string())
 }
 
-/// The configured login page and refresh path a browser redirect names, or the
-/// defaults m6-auth-server ships when `[auth]` names none. Both paths are also
-/// defaults on the auth-server side, so the two stay in step by construction.
-fn auth_browser_paths(state: &ServerState) -> (String, String) {
+/// The configured login page, refresh path and change-password page a browser
+/// redirect names, or the defaults m6-auth-server ships when `[auth]` names
+/// none. All three are also defaults on the auth-server side, so the two stay
+/// in step by construction.
+fn auth_browser_paths(state: &ServerState) -> (String, String, String) {
     state
         .config
         .auth
         .as_ref()
-        .map(|auth| (auth.login_page.clone(), auth.refresh_path.clone()))
-        .unwrap_or_else(|| ("/login".to_string(), "/auth/refresh".to_string()))
+        .map(|auth| {
+            (
+                auth.login_page.clone(),
+                auth.refresh_path.clone(),
+                auth.change_password_page.clone(),
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                "/login".to_string(),
+                "/auth/refresh".to_string(),
+                "/change-password".to_string(),
+            )
+        })
 }
 
 /// Record whether the authority answered, with one log line per change.
@@ -1981,7 +1997,8 @@ fn note_check_reachability(state: &mut ServerState, answered: bool) {
 /// Finish a check: apply the route's `require` to the identity, then re-enter
 /// `handle_request` with the decision.
 ///
-/// A 200 with a complete identity is `Allow`, a 401 is `NoCredential`, and every
+/// A 200 with a complete identity is `Allow`, a 401 is `NoCredential`, a 403
+/// naming `password_change_required` is `PasswordChangeRequired`, and every
 /// other status, an unparsable 200, a timeout and a connect failure are
 /// `NoDecision`. The re-entry is `handle_request`, not `handle_request_inner`,
 /// because the Vary, Date, describedby and invalidation step runs only there
@@ -5208,7 +5225,13 @@ enum SocketLaunchError {
 #[derive(Clone, Copy)]
 enum UpstreamSend<'a> {
     Forward(&'a forward::HttpRequest),
-    Check { credential: &'a str },
+    Check {
+        credential: &'a str,
+        /// The route's requirement is `password-change`, so the checker may
+        /// answer an identity for a session whose user must change their
+        /// password first.
+        password_change: bool,
+    },
 }
 
 /// Encode the request into the slot's buffer, take the next pool member, start
@@ -5254,8 +5277,15 @@ fn launch_socket_upstream(
                     Some(&state.via),
                 )
             }
-            UpstreamSend::Check { credential } => {
-                auth::encode_check_request(entry.upstream.request_buf(), Some(credential));
+            UpstreamSend::Check {
+                credential,
+                password_change,
+            } => {
+                auth::encode_check_request(
+                    entry.upstream.request_buf(),
+                    Some(credential),
+                    password_change,
+                );
                 Ok(())
             }
         }
@@ -5787,50 +5817,72 @@ fn handle_request_inner(
                     from_internal,
                 );
             }
-            refusal @ (core_auth::Decision::NoCredential | core_auth::Decision::Deny) => {
+            refusal @ (core_auth::Decision::NoCredential
+            | core_auth::Decision::Deny
+            | core_auth::Decision::PasswordChangeRequired) => {
                 let accept_header = m6_core::headers::get(&req.headers[..], "accept");
                 if auth::is_browser_request(accept_header) {
-                    if matches!(refusal, core_auth::Decision::NoCredential) {
-                        warn!(path = %req.path, "auth: no token");
-                        let cookie_header_owned = auth::combined_cookie_header(&req.headers);
-                        let cookie_header = cookie_header_owned.as_deref();
-                        let refresh = auth::extract_refresh_cookie(cookie_header);
-                        // The configured login page and refresh path, so a
-                        // deployment that moves the auth routes keeps the
-                        // browser flow working end to end.
-                        let (login_page, refresh_path) = auth_browser_paths(state);
-                        let redirect_url = if refresh.is_some() {
-                            // The refresh route returns to `next`, so the
-                            // browser lands back on the page it asked for.
-                            format!("{refresh_path}?next={}", url_encode_path(&req.path))
-                        } else {
-                            format!("{login_page}?next={}", url_encode_path(&req.path))
-                        };
-                        let headers = vec![
-                            ("Location".to_string(), redirect_url),
-                            ("Content-Type".to_string(), "text/html".to_string()),
-                        ];
-                        return RequestOutcome::Ready(302, headers, vec![], "auth".to_string());
+                    match &refusal {
+                        core_auth::Decision::NoCredential => {
+                            warn!(path = %req.path, "auth: no token");
+                            let cookie_header_owned = auth::combined_cookie_header(&req.headers);
+                            let cookie_header = cookie_header_owned.as_deref();
+                            let refresh = auth::extract_refresh_cookie(cookie_header);
+                            // The configured login page and refresh path, so a
+                            // deployment that moves the auth routes keeps the
+                            // browser flow working end to end.
+                            let (login_page, refresh_path, _) = auth_browser_paths(state);
+                            let redirect_url = if refresh.is_some() {
+                                // The refresh route returns to `next`, so the
+                                // browser lands back on the page it asked for.
+                                format!("{refresh_path}?next={}", url_encode_path(&req.path))
+                            } else {
+                                format!("{login_page}?next={}", url_encode_path(&req.path))
+                            };
+                            let headers = vec![
+                                ("Location".to_string(), redirect_url),
+                                ("Content-Type".to_string(), "text/html".to_string()),
+                            ];
+                            return RequestOutcome::Ready(302, headers, vec![], "auth".to_string());
+                        }
+                        core_auth::Decision::PasswordChangeRequired => {
+                            // A browser with a session whose user must change
+                            // their password first is sent to the change page,
+                            // carrying `next` so the change can return here.
+                            warn!(path = %req.path, "auth: password change required");
+                            let (_, _, change_password_page) = auth_browser_paths(state);
+                            let redirect_url = format!(
+                                "{change_password_page}?next={}",
+                                url_encode_path(&req.path)
+                            );
+                            let headers = vec![
+                                ("Location".to_string(), redirect_url),
+                                ("Content-Type".to_string(), "text/html".to_string()),
+                            ];
+                            return RequestOutcome::Ready(302, headers, vec![], "auth".to_string());
+                        }
+                        _ => {
+                            warn!(
+                                path = %req.path,
+                                require = %require,
+                                "auth: insufficient claims"
+                            );
+                            let ctx = error::ErrorContext {
+                                route: Some(route.path.clone()),
+                                backend: Some(route.backend.clone()),
+                                detail: Some(format!("requires: {require}")),
+                            };
+                            return request_error(
+                                403,
+                                req,
+                                client_ip,
+                                state,
+                                Some(&ctx),
+                                registry,
+                                from_internal,
+                            );
+                        }
                     }
-                    warn!(
-                        path = %req.path,
-                        require = %require,
-                        "auth: insufficient claims"
-                    );
-                    let ctx = error::ErrorContext {
-                        route: Some(route.path.clone()),
-                        backend: Some(route.backend.clone()),
-                        detail: Some(format!("requires: {require}")),
-                    };
-                    return request_error(
-                        403,
-                        req,
-                        client_ip,
-                        state,
-                        Some(&ctx),
-                        registry,
-                        from_internal,
-                    );
                 }
                 warn!(path = %req.path, require = %require, "auth: refused");
                 let (code, headers, body) = refusal.refusal().expect("a refusal, by construction");
@@ -7838,7 +7890,7 @@ fn probe_check_member(member: &std::path::Path) -> std::io::Result<u16> {
     // timeouts to mean anything.
     stream.set_nonblocking(false)?;
     let mut request = Vec::with_capacity(128);
-    auth::encode_check_request(&mut request, None);
+    auth::encode_check_request(&mut request, None, false);
     // The read timeout is set before the write. macOS refuses `SO_RCVTIMEO`
     // on a Unix socket whose peer has already closed, with EINVAL, and a fast
     // checker can answer and close between the write and the first read.
