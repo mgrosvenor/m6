@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
@@ -98,6 +99,27 @@ impl TestEnv {
         cmd.output().expect("run binary")
     }
 
+    /// Run the binary with the given bytes on stdin, as a script piping a
+    /// password into `--password-stdin` would.
+    fn run_stdin(&self, args: &[&str], input: &str) -> Output {
+        let bin = m6_core::testkit::binary("m6-auth-cli");
+        let mut child = Command::new(&bin)
+            .arg(self.config())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn binary");
+        child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+        child.wait_with_output().expect("run binary")
+    }
+
     /// The database this test's config names, for a fixture that writes it
     /// through `m6_auth` rather than through the CLI.
     fn db_path(&self) -> std::path::PathBuf {
@@ -180,6 +202,87 @@ fn test_user_add_must_change_password() {
             .expect("alice exists")
             .must_change_password,
         "user add --must-change-password must set the flag"
+    );
+}
+
+// ── --password-stdin ─────────────────────────────────────────────────────────
+
+/// `user add --password-stdin` reads the password from stdin, so a script can
+/// create a user without the password reaching the process arguments, the
+/// shell history or `ps`. Stdin is a pipe here, never a TTY.
+#[test]
+fn test_user_add_password_stdin_creates_a_user_that_can_login() {
+    let env = TestEnv::new();
+    let out = env.run_stdin(
+        &["user", "add", "bob", "--role", "user", "--password-stdin"],
+        "s3cret-pass\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_verify_password("bob", "s3cret-pass")
+            .expect("verify")
+            .is_some(),
+        "the user must log in with the password read from stdin"
+    );
+}
+
+/// `user passwd --password-stdin` reads the new password from stdin, and the
+/// password never reaches stdout or stderr.
+#[test]
+fn test_user_passwd_password_stdin_sets_a_password_that_can_login() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let out = env.run_stdin(
+        &["user", "passwd", "alice", "--password-stdin"],
+        "new-pass\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("new-pass") && !stderr(&out).contains("new-pass"),
+        "the password read from stdin must not be echoed: stdout {:?} stderr {:?}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_verify_password("alice", "new-pass")
+            .expect("verify")
+            .is_some(),
+        "the new password read from stdin must log in"
+    );
+}
+
+/// A line that is empty after its trailing newline is refused.
+#[test]
+fn test_user_add_password_stdin_rejects_an_empty_password() {
+    let env = TestEnv::new();
+    let out = env.run_stdin(&["user", "add", "bob", "--password-stdin"], "\n");
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("empty"),
+        "expected an empty-password error, got: {}",
+        stderr(&out)
+    );
+}
+
+/// `--password` and `--password-stdin` name two sources for one password, so
+/// the command refuses both together before reading stdin.
+#[test]
+fn test_user_add_password_and_password_stdin_are_mutually_exclusive() {
+    let env = TestEnv::new();
+    let out = env.run_stdin(
+        &["user", "add", "bob", "--password", "x", "--password-stdin"],
+        "y\n",
+    );
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("mutually exclusive"),
+        "expected a mutual-exclusion error, got: {}",
+        stderr(&out)
     );
 }
 

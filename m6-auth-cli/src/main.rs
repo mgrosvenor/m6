@@ -101,19 +101,49 @@ fn load_config(config_path: &str) -> Result<ParsedConfig> {
 
 // ── Password prompting ────────────────────────────────────────────────────────
 
-fn get_password(pw_flag: Option<&str>, confirm: bool) -> Result<String> {
-    if let Some(pw) = pw_flag {
-        return Ok(pw.to_string());
-    }
-    let pw = rpassword::prompt_password("Password: ").context("reading password")?;
-    if confirm {
-        let pw2 = rpassword::prompt_password("Confirm password: ")
-            .context("reading password confirmation")?;
-        if pw != pw2 {
-            bail!("passwords do not match");
+/// One password, from exactly one source: `--password`, `--password-stdin`
+/// or an interactive prompt. The three are mutually exclusive.
+fn get_password(pw_flag: Option<&str>, stdin_flag: bool, confirm: bool) -> Result<String> {
+    match (pw_flag, stdin_flag) {
+        (Some(_), true) => {
+            bail!("--password and --password-stdin are mutually exclusive");
+        }
+        (Some(pw), false) => Ok(pw.to_string()),
+        (None, true) => read_password_stdin(),
+        (None, false) => {
+            let pw = rpassword::prompt_password("Password: ").context("reading password")?;
+            if confirm {
+                let pw2 = rpassword::prompt_password("Confirm password: ")
+                    .context("reading password confirmation")?;
+                if pw != pw2 {
+                    bail!("passwords do not match");
+                }
+            }
+            Ok(pw)
         }
     }
-    Ok(pw)
+}
+
+/// Read one password line from stdin, the way `docker login --password-stdin`
+/// does. The pipe carries the password and its trailing newline, so the
+/// newline is the pipe's terminator, not part of the password. Strip `\n`
+/// then an optional `\r` (CRLF input). An empty line is refused, and the
+/// bytes are never written to stdout, stderr or the log.
+fn read_password_stdin() -> Result<String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading password from stdin")?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    if line.is_empty() {
+        bail!("password from stdin is empty");
+    }
+    Ok(line)
 }
 
 // ── Output helpers ────────────────────────────────────────────────────────────
@@ -160,9 +190,9 @@ fn print_usage() {
     eprintln!();
     eprintln!("User commands:");
     eprintln!("  m6-auth-cli <config> user ls [--json]");
-    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>] [--must-change-password]");
+    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw> | --password-stdin] [--must-change-password]");
     eprintln!("  m6-auth-cli <config> user del <username>");
-    eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw>]");
+    eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw> | --password-stdin]");
     eprintln!("  m6-auth-cli <config> user unlock <username>");
     eprintln!("  m6-auth-cli <config> user roles <username> [--set <role>]... [--unset <role>]...");
     eprintln!();
@@ -240,12 +270,13 @@ fn cmd_user_ls(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_add(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user add <username> [--role <role>]... [--password <pw>] [--must-change-password]");
+        bail!("usage: user add <username> [--role <role>]... [--password <pw> | --password-stdin] [--must-change-password]");
     }
     let username = &args[0];
     let roles = collect_flag_values(args, "--role");
     let pw_flag = flag_value(args, "--password");
-    let password = get_password(pw_flag, true)?;
+    let pw_stdin = has_flag(args, "--password-stdin");
+    let password = get_password(pw_flag, pw_stdin, true)?;
     let must_change = has_flag(args, "--must-change-password");
 
     match db.user_create_with_must_change(username, &password, &roles, must_change) {
@@ -279,11 +310,12 @@ fn cmd_user_del(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user passwd <username> [--password <pw>]");
+        bail!("usage: user passwd <username> [--password <pw> | --password-stdin]");
     }
     let username = &args[0];
     let pw_flag = flag_value(args, "--password");
-    let password = get_password(pw_flag, true)?;
+    let pw_stdin = has_flag(args, "--password-stdin");
+    let password = get_password(pw_flag, pw_stdin, true)?;
 
     match db.user_set_password(username, &password) {
         Ok(()) => {
