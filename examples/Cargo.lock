@@ -1525,7 +1525,7 @@ dependencies = [
 
 [[package]]
 name = "m6-core"
-version = "1.18.1"
+version = "1.19.0-rc.2"
 dependencies = [
  "aho-corasick 1.1.4",
  "anyhow",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "m6-log"
-version = "1.18.1"
+version = "1.19.0-rc.2"
 dependencies = [
  "itoa",
  "m6-platform",
@@ -1571,7 +1571,7 @@ dependencies = [
 
 [[package]]
 name = "m6-platform"
-version = "1.18.1"
+version = "1.19.0-rc.2"
 dependencies = [
  "libc",
  "libproc",
