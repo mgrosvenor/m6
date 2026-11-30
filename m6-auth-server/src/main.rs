@@ -366,11 +366,7 @@ fn build_state(
             let challenges = ChallengeStore::new(cap, Duration::from_secs(passkey.challenge_ttl));
             (Some(webauthn), passkey.passwordless, challenges)
         }
-        None => (
-            None,
-            false,
-            ChallengeStore::new(0, Duration::ZERO),
-        ),
+        None => (None, false, ChallengeStore::new(0, Duration::ZERO)),
     };
 
     Ok((

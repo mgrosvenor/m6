@@ -19,9 +19,9 @@ use m6_auth::webauthn::{
     CreationChallengeResponse, RegisterPublicKeyCredential, RequestChallengeResponse,
 };
 use m6_core::testkit::{binary, read_response, Service, RESPONSE_BOUND};
+use webauthn_authenticator_rs::prelude::Url;
 use webauthn_authenticator_rs::softtoken::SoftToken;
 use webauthn_authenticator_rs::AuthenticatorBackend;
-use webauthn_authenticator_rs::prelude::Url;
 
 const RP_ID: &str = "example.com";
 const RP_ORIGIN: &str = "https://example.com";
@@ -50,7 +50,10 @@ struct TestEnv {
 
 /// The `[passkey]` block a test uses, chosen by the caller.
 fn default_passkey_block() -> String {
-    format!("[passkey]\nrp_id = \"{}\"\nrp_origin = \"{}\"\n", RP_ID, RP_ORIGIN)
+    format!(
+        "[passkey]\nrp_id = \"{}\"\nrp_origin = \"{}\"\n",
+        RP_ID, RP_ORIGIN
+    )
 }
 
 fn setup_test_env(id: &str, passkey: &str) -> TestEnv {
@@ -202,8 +205,7 @@ fn http_request(svc: &mut Service, socket_path: &Path, request: &str) -> String 
     let mut stream = UnixStream::connect(socket_path).unwrap();
     stream.write_all(request.as_bytes()).unwrap();
     let method = request.split(' ').next().unwrap_or("");
-    let resp = read_response(svc, stream, method, RESPONSE_BOUND)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let resp = read_response(svc, stream, method, RESPONSE_BOUND).unwrap_or_else(|e| panic!("{e}"));
     String::from_utf8_lossy(&resp).into_owned()
 }
 
@@ -235,9 +237,8 @@ fn parse_status(resp: &str) -> u16 {
 
 fn json_body(resp: &str) -> serde_json::Value {
     let at = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
-    serde_json::from_str(&resp[at..]).unwrap_or_else(|e| {
-        panic!("a JSON body was expected: {e}\n--- response ---\n{resp}")
-    })
+    serde_json::from_str(&resp[at..])
+        .unwrap_or_else(|e| panic!("a JSON body was expected: {e}\n--- response ---\n{resp}"))
 }
 
 /// Every value of one response header, so a response with two `Set-Cookie`
@@ -277,7 +278,10 @@ fn begin_register(
     );
     assert_eq!(parse_status(&resp), 200, "begin register failed\n{resp}");
     let parsed = json_body(&resp);
-    let challenge_id = parsed["challenge_id"].as_str().expect("challenge_id").to_string();
+    let challenge_id = parsed["challenge_id"]
+        .as_str()
+        .expect("challenge_id")
+        .to_string();
     let options: CreationChallengeResponse =
         serde_json::from_value(parsed["options"].clone()).expect("the creation options");
     (challenge_id, options)
@@ -322,7 +326,10 @@ fn begin_auth(
     );
     assert_eq!(parse_status(&resp), 200, "begin auth failed\n{resp}");
     let parsed = json_body(&resp);
-    let challenge_id = parsed["challenge_id"].as_str().expect("challenge_id").to_string();
+    let challenge_id = parsed["challenge_id"]
+        .as_str()
+        .expect("challenge_id")
+        .to_string();
     let options: RequestChallengeResponse =
         serde_json::from_value(parsed["options"].clone()).expect("the request options");
     (challenge_id, options)
@@ -371,8 +378,14 @@ fn register_with_an_enrolment_code_then_sign_in() {
     let resp = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg);
     assert_eq!(parse_status(&resp), 200, "finish register failed\n{resp}");
     let body = json_body(&resp);
-    assert!(body["id"].is_string(), "the answer names the credential id\n{body}");
-    assert_eq!(body["name"], "phone", "the answer names the passkey label\n{body}");
+    assert!(
+        body["id"].is_string(),
+        "the answer names the credential id\n{body}"
+    );
+    assert_eq!(
+        body["name"], "phone",
+        "the answer names the passkey label\n{body}"
+    );
 
     // Sign in.
     let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
@@ -383,7 +396,10 @@ fn register_with_an_enrolment_code_then_sign_in() {
     assert_eq!(parse_status(&resp), 200, "finish auth failed\n{resp}");
     let body = json_body(&resp);
     assert!(body["access_token"].is_string(), "no access token\n{body}");
-    assert!(body["refresh_token"].is_string(), "no refresh token\n{body}");
+    assert!(
+        body["refresh_token"].is_string(),
+        "no refresh token\n{body}"
+    );
     assert!(body["next"].is_string(), "no next target\n{body}");
 }
 
@@ -403,7 +419,12 @@ fn a_successful_sign_in_sets_the_session_and_refresh_cookies() {
         .perform_register(origin(), ccr.public_key, 60000)
         .expect("register");
     assert_eq!(
-        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        parse_status(&finish_register(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
         200
     );
 
@@ -447,7 +468,12 @@ fn a_replayed_challenge_is_refused() {
         .perform_register(origin(), ccr.public_key, 60000)
         .expect("register");
     assert_eq!(
-        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        parse_status(&finish_register(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
         200,
         "the first finish succeeds"
     );
@@ -474,7 +500,12 @@ fn an_authentication_with_a_wrong_origin_is_refused() {
         .perform_register(origin(), ccr.public_key, 60000)
         .expect("register");
     assert_eq!(
-        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        parse_status(&finish_register(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
         200
     );
 
@@ -521,7 +552,12 @@ fn a_cloned_authenticator_is_refused() {
         .perform_register(origin(), ccr.public_key, 60000)
         .expect("register");
     assert_eq!(
-        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        parse_status(&finish_register(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
         200
     );
 
@@ -536,7 +572,12 @@ fn a_cloned_authenticator_is_refused() {
         .perform_auth(origin(), rcr.public_key, 60000)
         .expect("assert with the original");
     assert_eq!(
-        parse_status(&finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred)),
+        parse_status(&finish_auth(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &cred
+        )),
         200,
         "the original signs in"
     );
@@ -593,7 +634,12 @@ fn a_reused_enrolment_code_is_refused() {
         .perform_register(origin(), ccr.public_key, 60000)
         .expect("register");
     assert_eq!(
-        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
+        parse_status(&finish_register(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
         200
     );
 
@@ -654,7 +700,10 @@ fn a_signed_in_user_lists_and_removes_a_passkey() {
         .expect("register");
     let register_resp = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg);
     assert_eq!(parse_status(&register_resp), 200);
-    let cred_id = json_body(&register_resp)["id"].as_str().unwrap().to_string();
+    let cred_id = json_body(&register_resp)["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     // Sign in to obtain the session cookie.
     let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
@@ -687,7 +736,11 @@ fn a_signed_in_user_lists_and_removes_a_passkey() {
         delete_body
     );
     let delete_resp = http_request(&mut guard, &env.socket_path, &delete_req);
-    assert_eq!(parse_status(&delete_resp), 200, "delete failed\n{delete_resp}");
+    assert_eq!(
+        parse_status(&delete_resp),
+        200,
+        "delete failed\n{delete_resp}"
+    );
 
     // The list is empty now.
     let list_req = format!(

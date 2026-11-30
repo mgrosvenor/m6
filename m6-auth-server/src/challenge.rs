@@ -91,8 +91,8 @@ mod tests {
     use m6_auth::webauthn::Webauthn;
 
     fn registration_state() -> ChallengeState {
-        let wauthn = Webauthn::new("example.com", "https://example.com", "example.com")
-            .expect("an engine");
+        let wauthn =
+            Webauthn::new("example.com", "https://example.com", "example.com").expect("an engine");
         let (_, state) = wauthn
             .begin_registration(
                 "00000000-0000-0000-0000-000000000000",
@@ -133,7 +133,10 @@ mod tests {
     fn a_full_store_refuses_a_new_challenge_but_admits_after_a_sweep() {
         let mut store = ChallengeStore::new(1, Duration::from_secs(300));
         let first = store.insert(registration_state()).expect("the first id");
-        assert!(store.insert(registration_state()).is_none(), "the cap holds");
+        assert!(
+            store.insert(registration_state()).is_none(),
+            "the cap holds"
+        );
         // Taking the first frees a slot.
         assert!(store.take(&first).is_some());
         assert!(store.insert(registration_state()).is_some(), "room again");

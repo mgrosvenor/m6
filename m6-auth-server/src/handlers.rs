@@ -1230,11 +1230,14 @@ fn handle_passkey_register_begin(
             }
         };
 
-    let challenge_id = match state.challenges.borrow_mut().insert(ChallengeState::Register {
-        state: reg_state,
-        user_id: user.id,
-        name,
-    }) {
+    let challenge_id = match state
+        .challenges
+        .borrow_mut()
+        .insert(ChallengeState::Register {
+            state: reg_state,
+            user_id: user.id,
+            name,
+        }) {
         Some(id) => id,
         None => {
             warn!("passkey challenge store full");
@@ -1279,15 +1282,14 @@ fn handle_passkey_register_finish(
         Err(_) => return Ok(bad_request()),
     };
 
-    let (reg_state, user_id, name) =
-        match state.challenges.borrow_mut().take(&body.challenge_id) {
-            Some(ChallengeState::Register {
-                state,
-                user_id,
-                name,
-            }) => (state, user_id, name),
-            _ => return Ok(invalid_challenge()),
-        };
+    let (reg_state, user_id, name) = match state.challenges.borrow_mut().take(&body.challenge_id) {
+        Some(ChallengeState::Register {
+            state,
+            user_id,
+            name,
+        }) => (state, user_id, name),
+        _ => return Ok(invalid_challenge()),
+    };
 
     let passkey = match webauthn.finish_registration(&body.credential, &reg_state) {
         Ok(passkey) => passkey,
@@ -1401,11 +1403,14 @@ fn handle_passkey_authenticate_begin(
         }
     };
 
-    let challenge_id = match state.challenges.borrow_mut().insert(ChallengeState::Authenticate {
-        state: auth_state,
-        user_id: user.id,
-        next,
-    }) {
+    let challenge_id = match state
+        .challenges
+        .borrow_mut()
+        .insert(ChallengeState::Authenticate {
+            state: auth_state,
+            user_id: user.id,
+            next,
+        }) {
         Some(id) => id,
         None => {
             warn!("passkey challenge store full");
@@ -1560,9 +1565,7 @@ fn handle_passkeys_list(req: &RawRequest, state: &AppState, db: &Db) -> RawRespo
     };
     let passkeys: Vec<serde_json::Value> = records
         .into_iter()
-        .map(|r| {
-            serde_json::json!({ "id": r.cred_id, "name": r.name, "created_at": r.created_at })
-        })
+        .map(|r| serde_json::json!({ "id": r.cred_id, "name": r.name, "created_at": r.created_at }))
         .collect();
     let body = serde_json::json!({ "passkeys": passkeys });
     RawResponse::new(200)
