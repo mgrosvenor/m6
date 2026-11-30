@@ -16,8 +16,8 @@
 use anyhow::{anyhow, Result};
 
 pub use webauthn_rs::prelude::{
-    AuthenticationResult, CreationChallengeResponse, CredentialID, Passkey,
-    PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
+    AuthenticationResult, CreationChallengeResponse, CredentialID, Passkey, PasskeyAuthentication,
+    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential,
     RequestChallengeResponse, Url, Uuid, WebauthnError,
 };
 
@@ -37,8 +37,8 @@ impl Webauthn {
     /// refuses a start that breaks the rule, so a wrong relying-party id is a
     /// start failure, exit 2, rather than a token that never verifies.
     pub fn new(rp_id: &str, rp_origin: &str, rp_name: &str) -> Result<Self> {
-        let origin = Url::parse(rp_origin)
-            .map_err(|e| anyhow!("[passkey] rp_origin is not a URL: {e}"))?;
+        let origin =
+            Url::parse(rp_origin).map_err(|e| anyhow!("[passkey] rp_origin is not a URL: {e}"))?;
         let inner = webauthn_rs::WebauthnBuilder::new(rp_id, &origin)
             .map_err(|e| {
                 anyhow!(

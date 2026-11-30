@@ -690,11 +690,7 @@ fn log_lines(output: &str, message: &str) -> Vec<serde_json::Value> {
 /// response is out. Polling here closes that race, and returns the lines the
 /// caller asserts on, or the lines so far after the bound, so the assertion
 /// still reports what was missing.
-fn wait_for_log_lines(
-    guard: &Service,
-    message: &str,
-    expected: usize,
-) -> Vec<serde_json::Value> {
+fn wait_for_log_lines(guard: &Service, message: &str, expected: usize) -> Vec<serde_json::Value> {
     let deadline = std::time::Instant::now() + m6_core::testkit::STARTUP_BOUND;
     loop {
         let lines = log_lines(&guard.output(), message);

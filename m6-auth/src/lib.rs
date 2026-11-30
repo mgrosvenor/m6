@@ -1073,10 +1073,9 @@ impl Db {
 
     /// Remove one passkey, returning whether a row was removed.
     pub fn passkey_delete(&self, cred_id: &str) -> Result<bool> {
-        let n = self.0.execute(
-            "DELETE FROM passkeys WHERE cred_id = ?1",
-            params![cred_id],
-        )?;
+        let n = self
+            .0
+            .execute("DELETE FROM passkeys WHERE cred_id = ?1", params![cred_id])?;
         Ok(n > 0)
     }
 
@@ -2089,12 +2088,16 @@ mod tests {
             .expect("issue");
 
         assert_eq!(
-            db.enrolment_code_redeem("hash-1").expect("redeem").as_deref(),
+            db.enrolment_code_redeem("hash-1")
+                .expect("redeem")
+                .as_deref(),
             Some(user.id.as_str()),
             "the first redemption names the account"
         );
         assert!(
-            db.enrolment_code_redeem("hash-1").expect("redeem").is_none(),
+            db.enrolment_code_redeem("hash-1")
+                .expect("redeem")
+                .is_none(),
             "the second redemption is refused"
         );
     }
@@ -2106,7 +2109,9 @@ mod tests {
         db.enrolment_code_issue(&user.id, "hash-1", 1)
             .expect("issue");
         assert!(
-            db.enrolment_code_redeem("hash-1").expect("redeem").is_none(),
+            db.enrolment_code_redeem("hash-1")
+                .expect("redeem")
+                .is_none(),
             "an expired code answers none"
         );
     }
@@ -2115,7 +2120,9 @@ mod tests {
     fn an_unknown_enrolment_code_is_refused() {
         let (db, _f) = tmp_db();
         assert!(
-            db.enrolment_code_redeem("absent").expect("redeem").is_none(),
+            db.enrolment_code_redeem("absent")
+                .expect("redeem")
+                .is_none(),
             "an unknown code answers none"
         );
     }
@@ -2135,12 +2142,9 @@ mod tests {
 
     #[test]
     fn the_webauthn_engine_accepts_a_valid_pair() {
-        let wauthn = crate::webauthn::Webauthn::new(
-            "example.com",
-            "https://example.com",
-            "example.com",
-        )
-        .expect("a valid rp id and origin");
+        let wauthn =
+            crate::webauthn::Webauthn::new("example.com", "https://example.com", "example.com")
+                .expect("a valid rp id and origin");
         let origins = wauthn.allowed_origins();
         assert_eq!(origins.len(), 1, "one allowed origin");
         assert_eq!(origins[0].as_str(), "https://example.com/");
