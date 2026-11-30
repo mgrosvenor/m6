@@ -195,6 +195,7 @@ fn print_usage() {
     eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw> | --password-stdin]");
     eprintln!("  m6-auth-cli <config> user unlock <username>");
     eprintln!("  m6-auth-cli <config> user roles <username> [--set <role>]... [--unset <role>]...");
+    eprintln!("  m6-auth-cli <config> user passkey-enrol <username> [--ttl-secs <n>]");
     eprintln!();
     eprintln!("Group commands:");
     eprintln!("  m6-auth-cli <config> group ls [--json]");
@@ -409,6 +410,48 @@ fn cmd_user_roles(db: &Db, args: &[String]) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// `user passkey-enrol` issues a single-use, short-lived enrolment code that
+/// lets the user register one passkey. The code is printed once and stored only
+/// as its SHA-256 hash, the same rule the token tables follow.
+fn cmd_user_passkey_enrol(db: &Db, args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: user passkey-enrol <username> [--ttl-secs <n>]");
+    }
+    let username = &args[0];
+    let ttl_secs: i64 = flag_value(args, "--ttl-secs")
+        .map(|v| v.parse::<i64>().context("--ttl-secs must be a number"))
+        .transpose()?
+        .unwrap_or(900);
+    if ttl_secs <= 0 {
+        bail!("--ttl-secs must be positive");
+    }
+
+    let user = match db.user_get(username)? {
+        Some(user) => user,
+        None => bail!("user '{}' not found", username),
+    };
+
+    // A 256-bit random code, hashed at rest. Its length is no burden: the
+    // operator pastes it to the user, who pastes it into the register form.
+    let code = m6_core::random::random_hex_token::<32>();
+    let code_hash = m6_auth::jwt::hash_token(&code);
+    let expires_at = m6_auth::jwt::now_secs() + ttl_secs;
+    db.enrolment_code_issue(&user.id, &code_hash, expires_at)?;
+
+    info!(
+        username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+        expires_in_s = ttl_secs,
+        "passkey enrolment code issued"
+    );
+    eprintln!(
+        "passkey enrolment code for '{}' (expires in {} seconds):",
+        username, ttl_secs
+    );
+    eprintln!("Save this code — it will not be shown again:");
+    println!("{}", code);
+    Ok(())
 }
 
 fn cmd_group_ls(db: &Db, args: &[String]) -> Result<()> {
@@ -692,6 +735,7 @@ fn run() -> Result<()> {
             "passwd" => cmd_user_passwd(&db, &rest)?,
             "unlock" => cmd_user_unlock(&db, &rest)?,
             "roles" => cmd_user_roles(&db, &rest)?,
+            "passkey-enrol" => cmd_user_passkey_enrol(&db, &rest)?,
             other => {
                 eprintln!("error: unknown user command: {}", other);
                 print_usage();

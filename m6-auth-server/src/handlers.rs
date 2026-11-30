@@ -1,5 +1,9 @@
 use std::cell::RefCell;
 
+use base64::Engine as _;
+use m6_auth::webauthn::{
+    Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn as WebauthnEngine,
+};
 use m6_auth::{AuthError, Db, LOG_USERNAME_MAX_CHARS};
 use m6_core::http::{RawRequest, RawResponse};
 // Form parsing, percent coding and cookie lookup are core's. This file had its
@@ -10,6 +14,7 @@ use m6_core::http::{RawRequest, RawResponse};
 use m6_core::log::{clean_log_field, info, warn};
 use m6_core::request::{cookie, parse_form_body, parse_query_string, url_encode_path};
 
+use crate::challenge::ChallengeState;
 use crate::jwt::{hash_token, now_secs, AccessClaims, RefreshClaims, TokenKind};
 use crate::keys::KeyMaterial;
 use crate::rate_limit::RateLimiter;
@@ -49,6 +54,13 @@ pub struct AppState {
     /// nothing, unlike the per-IP budget above.
     pub account_lock_max_attempts: u32,
     pub account_lock_secs: u64,
+    /// The WebAuthn ceremony engine, `None` when the config names no
+    /// `[passkey]` section, in which case the passkey routes answer 404.
+    pub webauthn: Option<WebauthnEngine>,
+    /// Outstanding ceremonies, single-use, expiring and capped.
+    pub challenges: RefCell<crate::challenge::ChallengeStore>,
+    /// `[passkey] passwordless`: refuse a password login when set.
+    pub passwordless: bool,
 }
 
 // The handlers are reached by route: `Site` matches the path and the method,
@@ -111,6 +123,54 @@ pub fn dispatch_password(
     handle_password(req, state, db, peer_ip)
 }
 
+pub fn dispatch_passkey_register_begin(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_passkey_register_begin(req, state, db, peer_ip)
+}
+
+pub fn dispatch_passkey_register_finish(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_passkey_register_finish(req, state, db, peer_ip)
+}
+
+pub fn dispatch_passkey_authenticate_begin(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_passkey_authenticate_begin(req, state, db, peer_ip)
+}
+
+pub fn dispatch_passkey_authenticate_finish(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_passkey_authenticate_finish(req, state, db, peer_ip)
+}
+
+pub fn dispatch_passkeys_list(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
+    handle_passkeys_list(req, state, db)
+}
+
+pub fn dispatch_passkeys_delete(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+) -> Result<RawResponse, Busy> {
+    handle_passkeys_delete(req, state, db)
+}
+
 // ─── POST /auth/login ─────────────────────────────────────────────────────────
 
 fn handle_login(
@@ -120,6 +180,11 @@ fn handle_login(
     peer_ip: &str,
     verified: Option<&m6_auth::User>,
 ) -> Result<RawResponse, Busy> {
+    // `[passkey] passwordless` removes the password route: the endpoint is then
+    // absent, so a password login is refused before any check runs.
+    if state.passwordless {
+        return Ok(RawResponse::new(404));
+    }
     let ct = req.content_type().unwrap_or("").to_ascii_lowercase();
     let is_form = ct.contains("application/x-www-form-urlencoded");
     let is_json = ct.contains("application/json");
@@ -956,6 +1021,606 @@ fn password_failure(state: &AppState, code: &str, next: &str) -> RawResponse {
     )
 }
 
+// ─── Passkeys ────────────────────────────────────────────────────────────────
+
+/// The base64url string form of a credential id, the `passkeys` row key.
+fn cred_id_string(cred_id: &m6_auth::webauthn::CredentialID) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(cred_id.as_ref())
+}
+
+/// 404 when the config names no `[passkey]` section.
+fn passkeys_not_configured() -> RawResponse {
+    RawResponse::new(404)
+        .content_type("application/json")
+        .body(r#"{"error":"not_configured"}"#)
+}
+
+/// A 400 for a body that does not parse.
+fn bad_request() -> RawResponse {
+    RawResponse::new(400)
+        .content_type("application/json")
+        .body(r#"{"error":"bad_request"}"#)
+}
+
+/// A 400 for an unknown, expired or replayed challenge id.
+fn invalid_challenge() -> RawResponse {
+    RawResponse::new(400)
+        .content_type("application/json")
+        .body(r#"{"error":"invalid_challenge"}"#)
+}
+
+/// A 400 for a registration the authenticator refused or the server could not
+/// verify.
+fn registration_failed() -> RawResponse {
+    RawResponse::new(400)
+        .content_type("application/json")
+        .body(r#"{"error":"registration_failed"}"#)
+}
+
+/// A 400 for a credential id that is already registered, which the WebAuthn
+/// specification requires the server to refuse.
+fn duplicate_credential() -> RawResponse {
+    RawResponse::new(400)
+        .content_type("application/json")
+        .body(r#"{"error":"duplicate_credential"}"#)
+}
+
+/// A 401 for an assertion the server could not verify.
+fn authentication_failed() -> RawResponse {
+    RawResponse::new(401)
+        .content_type("application/json")
+        .body(r#"{"error":"authentication_failed"}"#)
+}
+
+/// The signed-in user from the session cookie or a bearer session token, or
+/// `None` when there is no valid session. An API token is not a session, so it
+/// cannot manage passkeys.
+fn session_user(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+) -> Result<Option<m6_auth::User>, Busy> {
+    let token = req
+        .header("cookie")
+        .and_then(|h| cookie(h, "session"))
+        .map(|v| v.to_string())
+        .or_else(|| bearer_token(req).map(|v| v.to_string()));
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let (kind, data) = match state.keys.jwt.decode_access(&token) {
+        Ok(decoded) => decoded,
+        Err(_) => return Ok(None),
+    };
+    if kind != TokenKind::Access {
+        return Ok(None);
+    }
+    match db.user_get_by_id(&data.claims.sub) {
+        Ok(Some(user)) => Ok(Some(user)),
+        Ok(None) => Ok(None),
+        Err(e) if e.is_busy() => Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error loading the session user");
+            Ok(None)
+        }
+    }
+}
+
+/// The `enrolment_code` and `name` fields of a register begin request, read
+/// from a form or a JSON body. A missing or malformed field is empty.
+fn parse_register_begin(req: &RawRequest) -> (String, String) {
+    let ct = req.content_type().unwrap_or("").to_ascii_lowercase();
+    if ct.contains("application/json") {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            enrolment_code: String,
+            #[serde(default)]
+            name: String,
+        }
+        match serde_json::from_slice::<Body>(&req.body) {
+            Ok(b) => (b.enrolment_code, b.name),
+            Err(_) => (String::new(), String::new()),
+        }
+    } else {
+        let fields = parse_form_body(&req.body);
+        (
+            form_field(&fields, "enrolment_code")
+                .unwrap_or("")
+                .to_string(),
+            form_field(&fields, "name").unwrap_or("").to_string(),
+        )
+    }
+}
+
+/// The `username` and `next` fields of an authenticate begin request.
+fn parse_auth_begin(req: &RawRequest) -> (String, String) {
+    let ct = req.content_type().unwrap_or("").to_ascii_lowercase();
+    if ct.contains("application/json") {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            username: String,
+            #[serde(default)]
+            next: String,
+        }
+        match serde_json::from_slice::<Body>(&req.body) {
+            Ok(b) => (b.username, b.next),
+            Err(_) => (String::new(), String::new()),
+        }
+    } else {
+        let fields = parse_form_body(&req.body);
+        (
+            form_field(&fields, "username").unwrap_or("").to_string(),
+            form_field(&fields, "next").unwrap_or("").to_string(),
+        )
+    }
+}
+
+/// POST {prefix}/passkey/register/begin: start a registration, authorised by
+/// an enrolment code or a signed-in session.
+fn handle_passkey_register_begin(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    let is_json = req
+        .content_type()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("application/json");
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on passkey registration");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(rate_limited_response(is_json, &retry_after));
+        }
+    }
+    let Some(webauthn) = &state.webauthn else {
+        return Ok(passkeys_not_configured());
+    };
+
+    let (code, name) = parse_register_begin(req);
+    let name = if name.is_empty() {
+        "passkey".to_string()
+    } else {
+        name
+    };
+
+    // The account: the enrolment code when one was sent, else the session.
+    let user = if !code.is_empty() {
+        let code_hash = hash_token(&code);
+        let user_id = match db.enrolment_code_redeem(&code_hash) {
+            Ok(Some(id)) => id,
+            Ok(None) => {
+                return Ok(RawResponse::new(401)
+                    .content_type("application/json")
+                    .body(r#"{"error":"invalid_enrolment_code"}"#));
+            }
+            Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+            Err(e) => {
+                warn!(error = %e, "db error redeeming an enrolment code");
+                return Ok(internal_error());
+            }
+        };
+        match db.user_get_by_id(&user_id) {
+            Ok(Some(user)) => user,
+            Ok(None) => return Ok(unauthorised()),
+            Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+            Err(e) => {
+                warn!(error = %e, "db error loading the enrolled user");
+                return Ok(internal_error());
+            }
+        }
+    } else {
+        match session_user(req, state, db)? {
+            Some(user) => user,
+            None => return Ok(unauthorised()),
+        }
+    };
+
+    let (ccr, reg_state) =
+        match webauthn.begin_registration(&user.id, &user.username, &user.username, None) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(error = %e, "failed to begin a registration");
+                return Ok(internal_error());
+            }
+        };
+
+    let challenge_id = match state.challenges.borrow_mut().insert(ChallengeState::Register {
+        state: reg_state,
+        user_id: user.id,
+        name,
+    }) {
+        Some(id) => id,
+        None => {
+            warn!("passkey challenge store full");
+            return Ok(unavailable());
+        }
+    };
+
+    let body = serde_json::json!({ "challenge_id": challenge_id, "options": ccr });
+    Ok(RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(body.to_string()))
+}
+
+/// POST {prefix}/passkey/register/finish: verify the authenticator's reply and
+/// store the credential.
+fn handle_passkey_register_finish(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on passkey registration");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(rate_limited_response(true, &retry_after));
+        }
+    }
+    let Some(webauthn) = &state.webauthn else {
+        return Ok(passkeys_not_configured());
+    };
+
+    #[derive(serde::Deserialize)]
+    struct FinishRegister {
+        challenge_id: String,
+        credential: RegisterPublicKeyCredential,
+    }
+    let body: FinishRegister = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => return Ok(bad_request()),
+    };
+
+    let (reg_state, user_id, name) =
+        match state.challenges.borrow_mut().take(&body.challenge_id) {
+            Some(ChallengeState::Register {
+                state,
+                user_id,
+                name,
+            }) => (state, user_id, name),
+            _ => return Ok(invalid_challenge()),
+        };
+
+    let passkey = match webauthn.finish_registration(&body.credential, &reg_state) {
+        Ok(passkey) => passkey,
+        Err(e) => {
+            warn!(error = %e, "registration failed");
+            return Ok(registration_failed());
+        }
+    };
+    let cred_id = cred_id_string(passkey.cred_id());
+
+    match db.passkey_cred_id_exists(&cred_id) {
+        Ok(false) => {}
+        Ok(true) => return Ok(duplicate_credential()),
+        Err(e) => {
+            warn!(error = %e, "db error checking the credential id");
+            return Ok(unavailable());
+        }
+    }
+
+    let credential = serde_json::to_string(&passkey).expect("a Passkey serialises");
+    match db.passkey_store(&cred_id, &user_id, &name, &credential) {
+        Ok(()) => {}
+        Err(e) => {
+            warn!(error = %e, "db error storing the passkey");
+            return Ok(unavailable());
+        }
+    }
+
+    info!(cred_id = %cred_id, "passkey registered");
+    let body = serde_json::json!({ "id": cred_id, "name": name });
+    Ok(RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(body.to_string()))
+}
+
+/// POST {prefix}/passkey/authenticate/begin: start a sign-in for a username.
+fn handle_passkey_authenticate_begin(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    let is_json = req
+        .content_type()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("application/json");
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on passkey sign-in");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(rate_limited_response(is_json, &retry_after));
+        }
+    }
+    let Some(webauthn) = &state.webauthn else {
+        return Ok(passkeys_not_configured());
+    };
+
+    let (username, next) = parse_auth_begin(req);
+    let username = username.trim();
+    if username.is_empty() {
+        return Ok(bad_request());
+    }
+    let next = validate_next(Some(&next));
+
+    let user = match db.user_get(username) {
+        Ok(Some(user)) => user,
+        Ok(None) => {
+            warn!(
+                username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+                known_user = false,
+                reason = "invalid_credentials",
+                "passkey sign-in failure"
+            );
+            return Ok(RawResponse::new(401)
+                .content_type("application/json")
+                .body(r#"{"error":"invalid_credentials"}"#));
+        }
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error loading the user");
+            return Ok(internal_error());
+        }
+    };
+
+    let records = match db.passkey_list(&user.id) {
+        Ok(records) => records,
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error listing passkeys");
+            return Ok(internal_error());
+        }
+    };
+    let mut passkeys = Vec::with_capacity(records.len());
+    for record in &records {
+        match serde_json::from_str::<Passkey>(&record.credential) {
+            Ok(passkey) => passkeys.push(passkey),
+            Err(e) => {
+                warn!(error = %e, cred_id = %record.cred_id, "a stored passkey is not valid");
+                return Ok(internal_error());
+            }
+        }
+    }
+    let (rcr, auth_state) = match webauthn.begin_authentication(&passkeys) {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(error = %e, "failed to begin an authentication");
+            return Ok(internal_error());
+        }
+    };
+
+    let challenge_id = match state.challenges.borrow_mut().insert(ChallengeState::Authenticate {
+        state: auth_state,
+        user_id: user.id,
+        next,
+    }) {
+        Some(id) => id,
+        None => {
+            warn!("passkey challenge store full");
+            return Ok(unavailable());
+        }
+    };
+
+    let body = serde_json::json!({ "challenge_id": challenge_id, "options": rcr });
+    Ok(RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(body.to_string()))
+}
+
+/// POST {prefix}/passkey/authenticate/finish: verify the assertion, advance the
+/// stored counter and issue the same session and refresh a password login does.
+fn handle_passkey_authenticate_finish(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on passkey sign-in");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(rate_limited_response(true, &retry_after));
+        }
+    }
+    let Some(webauthn) = &state.webauthn else {
+        return Ok(passkeys_not_configured());
+    };
+
+    #[derive(serde::Deserialize)]
+    struct FinishAuth {
+        challenge_id: String,
+        credential: PublicKeyCredential,
+    }
+    let body: FinishAuth = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => return Ok(bad_request()),
+    };
+
+    let (auth_state, user_id, next) = match state.challenges.borrow_mut().take(&body.challenge_id) {
+        Some(ChallengeState::Authenticate {
+            state,
+            user_id,
+            next,
+        }) => (state, user_id, next),
+        _ => return Ok(invalid_challenge()),
+    };
+
+    let result = match webauthn.finish_authentication(&body.credential, &auth_state) {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(error = %e, "passkey authentication failed");
+            note_login_failure(state, peer_ip);
+            return Ok(authentication_failed());
+        }
+    };
+
+    // Advance the stored counter and backup state of the credential that was
+    // used, when the assertion moved them.
+    let cred_id = cred_id_string(result.cred_id());
+    let records = match db.passkey_list(&user_id) {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(error = %e, "db error listing passkeys");
+            return Ok(unavailable());
+        }
+    };
+    let Some(record) = records.iter().find(|r| r.cred_id == cred_id) else {
+        warn!(cred_id = %cred_id, "the authenticated credential is not stored");
+        return Ok(unavailable());
+    };
+    let mut passkey: Passkey = match serde_json::from_str(&record.credential) {
+        Ok(passkey) => passkey,
+        Err(e) => {
+            warn!(error = %e, cred_id = %cred_id, "a stored passkey is not valid");
+            return Ok(unavailable());
+        }
+    };
+    if passkey.update_credential(&result) == Some(true) {
+        let credential = serde_json::to_string(&passkey).expect("a Passkey serialises");
+        match db.passkey_update_credential(&cred_id, &credential) {
+            Ok(()) => {}
+            Err(e) => {
+                warn!(error = %e, "db error advancing the credential counter");
+                return Ok(unavailable());
+            }
+        }
+    }
+
+    let user = match db.user_get_by_id(&user_id) {
+        Ok(Some(user)) => user,
+        Ok(None) => return Ok(unauthorised()),
+        Err(e) => {
+            warn!(error = %e, "db error loading the user");
+            return Ok(unavailable());
+        }
+    };
+
+    // The same finish as a password login: clear the failure counts, issue both
+    // tokens, store the refresh hash and log the success. A database lock here
+    // is answered 503, because the challenge is already consumed and a retry
+    // could not run the ceremony again.
+    let (access_jwt, refresh_jwt) = match finish_login(state, db, &user, peer_ip) {
+        Ok(pair) => pair,
+        Err(LoginFailure::Busy) => return Ok(unavailable()),
+        Err(LoginFailure::Response(resp)) => return Ok(resp),
+    };
+
+    let session_cookie = format!(
+        "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+        access_jwt, state.access_ttl
+    );
+    let refresh_cookie = format!(
+        "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age={}",
+        refresh_jwt, state.prefix, state.refresh_ttl
+    );
+    let body = serde_json::json!({
+        "access_token": access_jwt,
+        "refresh_token": refresh_jwt,
+        "expires_in": state.access_ttl,
+        "next": next,
+    });
+    Ok(RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .header("Set-Cookie", session_cookie)
+        .header("Set-Cookie", refresh_cookie)
+        .content_type("application/json")
+        .body(body.to_string()))
+}
+
+/// GET {prefix}/passkeys: list the signed-in user's passkeys.
+fn handle_passkeys_list(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
+    if state.webauthn.is_none() {
+        return passkeys_not_configured();
+    }
+    let user = match session_user(req, state, db) {
+        Ok(Some(user)) => user,
+        Ok(None) => return unauthorised(),
+        Err(_) => return unavailable(),
+    };
+    let records = match db.passkey_list(&user.id) {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(error = %e, "db error listing passkeys");
+            return unavailable();
+        }
+    };
+    let passkeys: Vec<serde_json::Value> = records
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({ "id": r.cred_id, "name": r.name, "created_at": r.created_at })
+        })
+        .collect();
+    let body = serde_json::json!({ "passkeys": passkeys });
+    RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(body.to_string())
+}
+
+/// POST {prefix}/passkeys/delete: remove one of the signed-in user's passkeys.
+fn handle_passkeys_delete(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+) -> Result<RawResponse, Busy> {
+    if state.webauthn.is_none() {
+        return Ok(passkeys_not_configured());
+    }
+    let user = match session_user(req, state, db)? {
+        Some(user) => user,
+        None => return Ok(unauthorised()),
+    };
+
+    #[derive(serde::Deserialize)]
+    struct DeleteBody {
+        id: String,
+    }
+    let body: DeleteBody = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => return Ok(bad_request()),
+    };
+
+    // Only a passkey the caller's own account holds is deleted.
+    let records = match db.passkey_list(&user.id) {
+        Ok(records) => records,
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error listing passkeys");
+            return Ok(unavailable());
+        }
+    };
+    if !records.iter().any(|r| r.cred_id == body.id) {
+        return Ok(unauthorised());
+    }
+    match db.passkey_delete(&body.id) {
+        Ok(_) => {}
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error deleting the passkey");
+            return Ok(unavailable());
+        }
+    }
+    info!(cred_id = %body.id, "passkey removed");
+    Ok(RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(r#"{"deleted":true}"#))
+}
+
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
 /// Why a login whose password was right has not answered.
@@ -1165,6 +1830,12 @@ mod tests {
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
             account_lock_max_attempts: 5,
             account_lock_secs: 86400,
+            webauthn: None,
+            challenges: RefCell::new(crate::challenge::ChallengeStore::new(
+                128,
+                std::time::Duration::from_secs(300),
+            )),
+            passwordless: false,
         };
         let req = RawRequest {
             method: "POST".to_string(),

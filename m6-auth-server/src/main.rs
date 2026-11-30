@@ -23,6 +23,7 @@
 
 #![deny(unsafe_code)]
 
+mod challenge;
 mod config;
 mod handlers;
 mod jwt;
@@ -47,6 +48,7 @@ use m6_core::signal::{Action, Lifecycle};
 use m6_core::site::{RouteMethod, GENID_PATH};
 use m6_core::{genid_failed, genid_ok};
 
+use challenge::ChallengeStore;
 use config::{AuthConfig, Routes};
 use handlers::{AppState, Busy};
 use keys::KeyMaterial;
@@ -110,6 +112,30 @@ fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
             pattern: leak_pattern(&routes.prefix, "/password"),
             method: RouteMethod::Post,
         },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkey/register/begin"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkey/register/finish"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkey/authenticate/begin"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkey/authenticate/finish"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkeys"),
+            method: RouteMethod::Get,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkeys/delete"),
+            method: RouteMethod::Post,
+        },
     ]
 }
 
@@ -154,12 +180,18 @@ impl Side {
 }
 
 /// The listener each index in the route table belongs to.
-const ROUTE_SIDE: [Side; 7] = [
+const ROUTE_SIDE: [Side; 13] = [
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Check,
+    Side::Login,
+    Side::Login,
+    Side::Login,
+    Side::Login,
+    Side::Login,
+    Side::Login,
     Side::Login,
     Side::Login,
 ];
@@ -279,7 +311,12 @@ fn load_config(site: &Site, bind: Bind) -> Result<(AuthConfig, KeyMaterial)> {
 /// Returns `Err` for `main` to print and exit 2. The database branches name the
 /// path they failed on: the directory that is missing, the database that
 /// cannot be opened and the connection that cannot stop waiting for a lock.
-fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppState, m6_auth::Db)> {
+fn build_state(
+    bind: Bind,
+    cfg: AuthConfig,
+    keys: KeyMaterial,
+    site: &Site,
+) -> Result<(AppState, m6_auth::Db)> {
     if let Some(parent) = cfg.db_path.parent() {
         if !parent.is_dir() {
             anyhow::bail!(
@@ -314,6 +351,28 @@ fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppSta
 
     m6_core::log::info!(issuer = %cfg.issuer, audience = %cfg.audience, "auth config loaded");
 
+    // The WebAuthn engine and the challenge store exist only when the config
+    // names a `[passkey]` section. A deployment without one keeps the password
+    // login and answers 404 on the passkey routes.
+    let (webauthn, passwordless, challenges) = match &cfg.passkey {
+        Some(passkey) => {
+            let webauthn = m6_auth::webauthn::Webauthn::new(
+                &passkey.rp_id,
+                &passkey.rp_origin,
+                &passkey.rp_name,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let cap = site.limits().get(&m6_core::limits::CHALLENGES).start();
+            let challenges = ChallengeStore::new(cap, Duration::from_secs(passkey.challenge_ttl));
+            (Some(webauthn), passkey.passwordless, challenges)
+        }
+        None => (
+            None,
+            false,
+            ChallengeStore::new(0, Duration::ZERO),
+        ),
+    };
+
     Ok((
         AppState {
             keys,
@@ -332,6 +391,9 @@ fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppSta
             )),
             account_lock_max_attempts: cfg.account_lock_max_attempts,
             account_lock_secs: cfg.account_lock_secs,
+            webauthn,
+            challenges: RefCell::new(challenges),
+            passwordless,
         },
         db,
     ))
@@ -386,7 +448,7 @@ fn main() -> Result<()> {
     m6_core::alloc::reserve(site.limits().get(&m6_core::limits::HEAP_RESERVE).start());
     let read_timeout = site.read_timeout();
     let (state, db) =
-        build_state(bind, cfg, keys).unwrap_or_else(|e| fail("building the auth state", e));
+        build_state(bind, cfg, keys, &site).unwrap_or_else(|e| fail("building the auth state", e));
     let ceiling = raise_fd_limit().unwrap_or_else(|e| fail("raising the open file limit", e));
     if ceiling == 0 {
         fail("the open file limit", "leaves no connection table");
@@ -1014,7 +1076,13 @@ fn run_route(
         4 => Ok(handlers::dispatch_check(req.raw(), state, db)),
         5 => handlers::dispatch_refresh_browser(req.raw(), state, db),
         6 => handlers::dispatch_password(req.raw(), state, db, &peer_ip(req)),
-        _ => unreachable!("the seven code routes are the only Handled::Code indexes"),
+        7 => handlers::dispatch_passkey_register_begin(req.raw(), state, db, &peer_ip(req)),
+        8 => handlers::dispatch_passkey_register_finish(req.raw(), state, db, &peer_ip(req)),
+        9 => handlers::dispatch_passkey_authenticate_begin(req.raw(), state, db, &peer_ip(req)),
+        10 => handlers::dispatch_passkey_authenticate_finish(req.raw(), state, db, &peer_ip(req)),
+        11 => Ok(handlers::dispatch_passkeys_list(req.raw(), state, db)),
+        12 => handlers::dispatch_passkeys_delete(req.raw(), state, db),
+        _ => unreachable!("the thirteen code routes are the only Handled::Code indexes"),
     }?;
     Ok(site.finish(req, response.into()))
 }

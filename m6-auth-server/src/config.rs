@@ -11,6 +11,7 @@ struct RawConfig {
     rate_limit: Option<RateLimitConfig>,
     routes: Option<RawRoutesConfig>,
     password: Option<PasswordConfig>,
+    passkey: Option<RawPasskeyConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +48,29 @@ struct RawRoutesConfig {
 struct PasswordConfig {
     min_password_length: Option<u32>,
 }
+
+/// `[passkey]` — the WebAuthn relying party and the ceremony bounds.
+#[derive(Debug, Deserialize)]
+struct RawPasskeyConfig {
+    rp_id: Option<String>,
+    rp_origin: Option<String>,
+    rp_name: Option<String>,
+    passwordless: Option<bool>,
+    challenge_ttl: Option<u64>,
+}
+
+/// The parsed passkey settings.
+#[derive(Debug, Clone)]
+pub struct PasskeyConfig {
+    pub rp_id: String,
+    pub rp_origin: String,
+    pub rp_name: String,
+    pub passwordless: bool,
+    pub challenge_ttl: u64,
+}
+
+/// The WebAuthn Level 3 recommended ceremony timeout: five minutes.
+pub const DEFAULT_CHALLENGE_TTL: u64 = 300;
 
 /// `[routes]` — the paths this service serves and the pages it redirects to.
 /// All have defaults, so an existing config keeps today's paths.
@@ -183,6 +207,10 @@ pub struct AuthConfig {
     /// The smallest number of characters a new password may have.
     pub min_password_length: u32,
     pub routes: Routes,
+    /// The WebAuthn relying party and the ceremony bounds, `None` when the
+    /// config names no `[passkey]` section, in which case the passkey routes
+    /// answer 404.
+    pub passkey: Option<PasskeyConfig>,
 }
 
 impl AuthConfig {
@@ -264,6 +292,8 @@ impl AuthConfig {
             .and_then(|p| p.min_password_length)
             .unwrap_or(DEFAULT_MIN_PASSWORD_LENGTH);
 
+        let passkey = parse_passkey(raw.passkey)?;
+
         Ok(AuthConfig {
             db_path,
             access_ttl,
@@ -278,8 +308,37 @@ impl AuthConfig {
             account_lock_secs,
             min_password_length,
             routes,
+            passkey,
         })
     }
+}
+
+/// Parse `[passkey]`, applying the defaults. `None` when the config names no
+/// `[passkey]` section, so a deployment that has not set passkeys up keeps the
+/// password login and no passkey route. The relying-party id and origin have
+/// no default: a passkey is bound to one site, and a default would mint
+/// passkeys for the wrong site. The id is checked against the origin when the
+/// ceremony engine is built, at start, not here.
+fn parse_passkey(raw: Option<RawPasskeyConfig>) -> Result<Option<PasskeyConfig>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let rp_id = raw
+        .rp_id
+        .ok_or_else(|| anyhow!("[passkey] rp_id is required: the relying-party id of the site"))?;
+    let rp_origin = raw.rp_origin.ok_or_else(|| {
+        anyhow!("[passkey] rp_origin is required: the origin the ceremony runs on")
+    })?;
+    if rp_id.is_empty() || rp_origin.is_empty() {
+        return Err(anyhow!("[passkey] rp_id and rp_origin must not be empty"));
+    }
+    Ok(Some(PasskeyConfig {
+        rp_name: raw.rp_name.unwrap_or_else(|| rp_id.clone()),
+        passwordless: raw.passwordless.unwrap_or(false),
+        challenge_ttl: raw.challenge_ttl.unwrap_or(DEFAULT_CHALLENGE_TTL),
+        rp_id,
+        rp_origin,
+    }))
 }
 
 fn try_issuer_from_site_toml(site_toml: &Path) -> Option<String> {
