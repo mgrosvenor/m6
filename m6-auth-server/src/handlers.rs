@@ -19,10 +19,6 @@ use crate::jwt::{hash_token, now_secs, AccessClaims, RefreshClaims, TokenKind};
 use crate::keys::KeyMaterial;
 use crate::rate_limit::RateLimiter;
 
-/// How long a change-password token lives: five minutes. Fixed, not a config
-/// key, because the token authorises one step and nothing longer is needed.
-pub const CHANGE_PASSWORD_TTL: u64 = 300;
-
 /// The signing keys, token lifetimes and login throttle the loop owns.
 pub struct AppState {
     pub keys: KeyMaterial,
@@ -39,12 +35,11 @@ pub struct AppState {
     /// redirect here.
     pub login_page: String,
     /// The `[routes] change_password_page`: a login whose account must change
-    /// its password first redirects here.
+    /// its password first redirects here, and a browser whose session must
+    /// change its password is sent here by the edge.
     pub change_password_page: String,
     /// The `[password] min_password_length`, in characters.
     pub min_password_length: u32,
-    /// How long a change-password token lives, in seconds.
-    pub change_password_ttl: u64,
     /// Borrowed only for the length of one call. The loop is one thread, and no
     /// borrow is held across a call that returns to it, so a borrow cannot fail
     /// at run time.
@@ -307,11 +302,10 @@ fn validate_next(next: Option<&str>) -> String {
 
 /// What the login sequence shared by the form and JSON handlers did.
 enum LoginOutcome {
-    /// The password was right and both tokens were issued.
-    Tokens(String, String),
-    /// The password was right but the account must change it first. The value
-    /// is the short change-password token.
-    MustChangePassword(String),
+    /// The password was right and both tokens were issued. The bool is the
+    /// user's `must_change_password` flag, so the form handler can send the
+    /// browser to the change page first.
+    Tokens(String, String, bool),
     /// No user has that password, or the username does not exist.
     InvalidCredentials,
     /// The database is locked. The user is the one the attempt verified, so the
@@ -390,16 +384,14 @@ fn verified_login(
         }
     };
 
-    if user.must_change_password {
-        return match finish_must_change_login(state, db, user, peer_ip) {
-            Ok(change_token) => LoginOutcome::MustChangePassword(change_token),
-            Err(LoginFailure::Busy) => LoginOutcome::Busy(verified_here),
-            Err(LoginFailure::Response(resp)) => LoginOutcome::Response(resp),
-        };
-    }
-
+    // A correct login always issues a normal session and refresh token, even
+    // when the account must change its password first. The flag is carried to
+    // the form handler, which sends a forced-change browser to the change page
+    // rather than to `next`, and `/check` gates every other protected route on
+    // it until the change clears the flag.
+    let must_change = user.must_change_password;
     match finish_login(state, db, user, peer_ip) {
-        Ok((access_jwt, refresh_jwt)) => LoginOutcome::Tokens(access_jwt, refresh_jwt),
+        Ok((access_jwt, refresh_jwt)) => LoginOutcome::Tokens(access_jwt, refresh_jwt, must_change),
         Err(LoginFailure::Busy) => LoginOutcome::Busy(verified_here),
         Err(LoginFailure::Response(resp)) => LoginOutcome::Response(resp),
     }
@@ -451,7 +443,7 @@ fn handle_login_form(
     let next = validate_next(next_raw);
 
     match verified_login(state, db, username, password, peer_ip, verified) {
-        LoginOutcome::Tokens(access_jwt, refresh_jwt) => {
+        LoginOutcome::Tokens(access_jwt, refresh_jwt, must_change) => {
             let session_cookie = format!(
                 "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
                 access_jwt, state.access_ttl
@@ -466,30 +458,24 @@ fn handle_login_form(
                 refresh_jwt, state.prefix, state.refresh_ttl
             );
 
-            // The success `Location` is encoded the same way the failure path
-            // encodes `next`, so neither writes a raw redirect target.
+            // A forced change sends the browser to the change page, with the
+            // original `next` carried so the change can return there. A normal
+            // login goes straight to `next`. Both are encoded the same way the
+            // failure path encodes `next`, so neither writes a raw redirect
+            // target.
+            let location = if must_change {
+                format!(
+                    "{}?next={}",
+                    state.change_password_page,
+                    url_encode_path(&next)
+                )
+            } else {
+                url_encode_path(&next)
+            };
             Ok(RawResponse::new(302)
-                .header("Location", url_encode_path(&next))
+                .header("Location", location)
                 .header("Set-Cookie", session_cookie)
                 .header("Set-Cookie", refresh_cookie))
-        }
-        LoginOutcome::MustChangePassword(change_token) => {
-            // The `session` cookie carries the change token, so `/check` refuses
-            // it and the browser cannot reach a protected page until the change.
-            let session_cookie = format!(
-                "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
-                change_token, state.change_password_ttl
-            );
-            Ok(RawResponse::new(302)
-                .header(
-                    "Location",
-                    format!(
-                        "{}?next={}",
-                        state.change_password_page,
-                        url_encode_path(&next)
-                    ),
-                )
-                .header("Set-Cookie", session_cookie))
         }
         LoginOutcome::InvalidCredentials => {
             let next_enc = url_encode_path(&next);
@@ -526,22 +512,16 @@ fn handle_login_json(
     };
 
     match verified_login(state, db, &body.username, &body.password, peer_ip, verified) {
-        LoginOutcome::Tokens(access_jwt, refresh_jwt) => {
+        LoginOutcome::Tokens(access_jwt, refresh_jwt, _) => {
+            // A forced change issues the normal tokens too: the flag shows up
+            // as a 403 `password_change_required` at `/check` on every route
+            // but the change page, so an API client reads it there.
             let resp_body = serde_json::json!({
                 "access_token":  access_jwt,
                 "refresh_token": refresh_jwt,
                 "expires_in":    state.access_ttl,
             });
 
-            Ok(RawResponse::new(200)
-                .content_type("application/json")
-                .body(resp_body.to_string()))
-        }
-        LoginOutcome::MustChangePassword(change_token) => {
-            let resp_body = serde_json::json!({
-                "change_password_token": change_token,
-                "expires_in":           state.change_password_ttl,
-            });
             Ok(RawResponse::new(200)
                 .content_type("application/json")
                 .body(resp_body.to_string()))
@@ -795,10 +775,27 @@ fn handle_check(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
     let Some(token) = bearer_token(req) else {
         return unauthorised();
     };
-    // Verifies the signature, the kind, the issuer, the audience and the expiry.
-    // Only `sub` is read from the claims; the identity itself is the database's.
-    let Ok((kind, data)) = state.keys.jwt.decode_access(token) else {
-        return unauthorised();
+    // The edge names a route whose requirement is exactly `password-change`
+    // with an `X-Require` header, and nowhere else. Only that route may be
+    // reached by a session whose user must change their password first, and
+    // only a session reaches it: an API token is not a session.
+    let is_password_change = req
+        .header("x-require")
+        .is_some_and(|value| value.eq_ignore_ascii_case("password-change"));
+
+    // Verifies the signature, the kind, the issuer, the audience and the
+    // expiry. Only `sub` is read from the claims; the identity itself is the
+    // database's.
+    let (kind, data) = if is_password_change {
+        let Ok(data) = state.keys.jwt.decode_session(token) else {
+            return unauthorised();
+        };
+        (TokenKind::Access, data)
+    } else {
+        let Ok((kind, data)) = state.keys.jwt.decode_access(token) else {
+            return unauthorised();
+        };
+        (kind, data)
     };
     // An API token is refused unless its hash still names a live row: a revoked
     // token has no row, so `token revoke` ends it at the next check. A session
@@ -818,6 +815,12 @@ fn handle_check(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
         Ok(None) => return unauthorised(),
         Err(e) => return db_failure(e),
     };
+    // The gate the forced change relies on: a user whose flag is still set is
+    // refused on every route but the change page, with a reason the edge can
+    // tell apart from a wrong or missing credential.
+    if user.must_change_password && !is_password_change {
+        return password_change_required();
+    }
     let groups = match db.user_groups(&user.username) {
         Ok(groups) => groups,
         Err(e) => return db_failure(e),
@@ -833,6 +836,14 @@ fn handle_check(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
         .header("Cache-Control", "no-store")
         .content_type("application/json")
         .body(body.to_string())
+}
+
+/// The distinguishable refusal for a valid session whose user must change
+/// their password first: 403, not 401, and a body the edge reads.
+fn password_change_required() -> RawResponse {
+    RawResponse::new(403)
+        .content_type("application/json")
+        .body(r#"{"error":"password_change_required"}"#)
 }
 
 /// The bearer token from `Authorization`, or `None`.
@@ -875,9 +886,9 @@ fn unavailable() -> RawResponse {
 /// one, sets it and issues a normal session and refresh token.
 ///
 /// The credential is the `session` cookie or a bearer token, and it must be a
-/// normal session token or a change-password token. A wrong current password is
-/// a login failure in every respect: it counts toward both limits and a locked
-/// account is refused before the verify.
+/// normal session token. A wrong current password is a login failure in every
+/// respect: it counts toward both limits and a locked account is refused before
+/// the verify.
 fn handle_password(
     req: &RawRequest,
     state: &AppState,
@@ -903,7 +914,9 @@ fn handle_password(
     let new_password_confirm = form_field(&fields, "new_password_confirm").unwrap_or("");
     let next = validate_next(form_field(&fields, "next"));
 
-    // The credential is the `session` cookie or a bearer token.
+    // The credential is the `session` cookie or a bearer token, and it must be
+    // a normal session token. An API token and a refresh token are refused at
+    // the login page.
     let token = req
         .header("cookie")
         .and_then(|h| cookie(h, "session"))
@@ -912,7 +925,7 @@ fn handle_password(
     let Some(token) = token else {
         return Ok(redirect_to_login(state));
     };
-    let claims = match state.keys.jwt.decode_access_or_change_password(&token) {
+    let claims = match state.keys.jwt.decode_session(&token) {
         Ok(data) => data.claims,
         Err(_) => return Ok(redirect_to_login(state)),
     };
@@ -1764,43 +1777,6 @@ fn issue_tokens(
     Ok((access_jwt, refresh_jwt))
 }
 
-/// Complete a login whose password was right but whose account must change its
-/// password first: clear the failure counts and issue the short change-password
-/// token. No session and no refresh token are issued, so the browser cannot
-/// reach a protected page until the change.
-fn finish_must_change_login(
-    state: &AppState,
-    db: &Db,
-    user: &m6_auth::User,
-    peer_ip: &str,
-) -> Result<String, LoginFailure> {
-    note_password_success(state, db, &user.username, peer_ip)?;
-
-    let change_token = issue_change_password_token(state, user).map_err(|e| {
-        warn!(error = %e, "failed to issue the change-password token");
-        LoginFailure::Response(internal_error())
-    })?;
-
-    info!(username = %user.username, ip = %peer_ip, "login requires a password change");
-    Ok(change_token)
-}
-
-fn issue_change_password_token(state: &AppState, user: &m6_auth::User) -> anyhow::Result<String> {
-    let now = now_secs();
-    let claims = AccessClaims {
-        iss: state.issuer.clone(),
-        aud: state.audience.clone(),
-        sub: user.id.clone(),
-        exp: now + state.change_password_ttl as i64,
-        iat: now,
-        jti: m6_auth::new_token_id(),
-        username: user.username.clone(),
-        groups: user.groups.clone(),
-        roles: user.roles.clone(),
-    };
-    state.keys.jwt.encode_change_password(&claims)
-}
-
 pub fn internal_error() -> RawResponse {
     RawResponse::new(500)
         .content_type("application/json")
@@ -1833,7 +1809,6 @@ mod tests {
             login_page: "/login".to_string(),
             change_password_page: "/change-password".to_string(),
             min_password_length: 12,
-            change_password_ttl: CHANGE_PASSWORD_TTL,
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
             account_lock_max_attempts: 5,
             account_lock_secs: 86400,

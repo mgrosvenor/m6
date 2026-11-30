@@ -173,6 +173,24 @@ pub fn token_refusal(forbidden: bool) -> TokenRefusal {
     }
 }
 
+/// The wire answer for a credential that verifies but whose user must change
+/// their password before anything else. 403, and the error code names the
+/// reason, so an API client can act on it instead of the plain `forbidden`.
+pub fn password_change_refusal() -> TokenRefusal {
+    (
+        403,
+        vec![
+            (
+                "Content-Type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            ),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+            ("X-Robots-Tag".to_string(), "noindex, nofollow".to_string()),
+        ],
+        br#"{"error":"password_change_required"}"#.to_vec(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +206,11 @@ mod tests {
         let (status, headers, body) = token_refusal(true);
         assert_eq!(status, 403);
         assert_eq!(body, br#"{"error":"forbidden"}"#);
+        assert!(!headers.iter().any(|(k, _)| k == "WWW-Authenticate"));
+
+        let (status, headers, body) = password_change_refusal();
+        assert_eq!(status, 403);
+        assert_eq!(body, br#"{"error":"password_change_required"}"#);
         assert!(!headers.iter().any(|(k, _)| k == "WWW-Authenticate"));
     }
 

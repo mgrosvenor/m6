@@ -84,9 +84,17 @@ pub fn extract_token<'a>(
 /// Hand-built: a check is one small request on the socket-backend dispatch, so
 /// it costs no `HttpRequest` and no allocation once `buf` has capacity. No
 /// credential sends no `Authorization`, which is the start probe's request.
-pub fn encode_check_request(buf: &mut Vec<u8>, credential: Option<&str>) {
+///
+/// `password_change` names the route whose requirement is `password-change`:
+/// the checker answers an identity for a session whose user must change their
+/// password first there, and nowhere else. The edge sets it from the route's
+/// own `require`, so a client cannot.
+pub fn encode_check_request(buf: &mut Vec<u8>, credential: Option<&str>, password_change: bool) {
     buf.clear();
     buf.extend_from_slice(b"POST /check HTTP/1.1\r\nHost: localhost\r\n");
+    if password_change {
+        buf.extend_from_slice(b"X-Require: password-change\r\n");
+    }
     // The one second line of defence: `extract_token` already refuses an
     // unsafe credential, and this is the place every caller passes through.
     // An unsafe one writes no `Authorization`, so the checker answers 401 and
@@ -221,15 +229,34 @@ mod tests {
     #[test]
     fn an_unsafe_credential_writes_no_authorization_line() {
         let mut buf = Vec::new();
-        encode_check_request(&mut buf, Some("a\r\nX-Injected: yes"));
+        encode_check_request(&mut buf, Some("a\r\nX-Injected: yes"), false);
         let text = String::from_utf8_lossy(&buf);
         assert!(!text.contains("Authorization"), "{text}");
         assert!(!text.contains("X-Injected"), "{text}");
 
-        encode_check_request(&mut buf, Some("safe-token"));
+        encode_check_request(&mut buf, Some("safe-token"), false);
         let text = String::from_utf8_lossy(&buf);
         assert_eq!(
             text.matches("Authorization: Bearer safe-token").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_password_change_requirement_names_the_header_only_for_that_route() {
+        let mut buf = Vec::new();
+        encode_check_request(&mut buf, Some("token"), false);
+        let text = String::from_utf8_lossy(&buf);
+        assert!(
+            !text.contains("X-Require"),
+            "a normal check must not name the password-change requirement: {text}"
+        );
+
+        encode_check_request(&mut buf, Some("token"), true);
+        let text = String::from_utf8_lossy(&buf);
+        assert_eq!(
+            text.matches("X-Require: password-change").count(),
             1,
             "{text}"
         );

@@ -111,7 +111,7 @@ Take from it that `add` sets the roles at creation and `roles` reads and changes
 
 `user add` fails with exit 1 when the username is taken, and its message names that user.
 
-`user add --must-change-password` sets the `must_change_password` flag, so the user's first login issues a short change-password token instead of a session and sends them to the change page, where `POST /auth/password` completes the change.
+`user add --must-change-password` sets the `must_change_password` flag, so the user's first login issues a normal session and sends them to the change page, where `POST /auth/password` completes the change. Until then the session is refused everywhere but the change page.
 [`m6-auth.md`](m6-auth.md) section 5.6 owns the password route.
 
 `user add` and `user passwd` take the password from one of three sources, and the three are mutually exclusive.
