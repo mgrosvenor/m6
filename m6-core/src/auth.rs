@@ -127,14 +127,9 @@ pub fn parse_check(status: u16, body: &[u8]) -> Answer {
 fn is_password_change_required(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|e| e.as_str())
-                .map(str::to_string)
+        .is_some_and(|value| {
+            value.get("error").and_then(|e| e.as_str()) == Some("password_change_required")
         })
-        .as_deref()
-        == Some("password_change_required")
 }
 
 /// What the one token check decided.
