@@ -1360,6 +1360,10 @@ fn handle_passkey_authenticate_begin(
     let user = match db.user_get(username) {
         Ok(Some(user)) => user,
         Ok(None) => {
+            // The same failure a missing user costs the password login: the
+            // per-address budget counts it, so a begin cannot enumerate
+            // usernames without meeting the throttle.
+            note_login_failure(state, peer_ip);
             warn!(
                 username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
                 known_user = false,
