@@ -462,7 +462,7 @@ If a route declares `require`, m6-http asks the authority before forwarding:
 4. A 401 is the authority refusing the credential, and the client gets 401.
    A 200 whose identity lacks the requirement is 403.
    A 403 whose body names `password_change_required` means the session's user must change their password first: a browser is redirected to `[auth] change_password_page` with `next`, and an API client gets the 403.
-5. A timeout, a connect failure, or an answer that is neither a 200 identity nor a 401 is 503 with `Retry-After: 1` (`parse_check` in `m6-core/src/auth.rs`).
+5. A timeout, a connect failure, or an answer that is not a 200 identity, a 401 or the distinguishable 403 is 503 with `Retry-After: 1` (`parse_check` in `m6-core/src/auth.rs`).
    The 503 carries no login redirect.
 
 An API request with no credential is answered 401 locally, and no check is sent.
