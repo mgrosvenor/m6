@@ -42,6 +42,20 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
+## Unreleased
+
+### Added
+
+- **Passkey login through WebAuthn and FIDO2.**
+  A user signs in with a passkey instead of a password, so the server stores only a public key.
+  `m6-auth` gains `passkeys` and `enrolment_codes` tables and a `webauthn` module that wraps the audited `webauthn-rs` registration and authentication ceremonies, with the account UUID as the WebAuthn user handle.
+  `m6-auth-server` adds six routes under the configured `[routes] prefix`: register begin and finish (authorised by an enrolment code or a session), authenticate begin and finish, and session-gated list and delete.
+  A successful sign-in runs the same token mint as a password login, so `m6-http`, `/check`, refresh and logout are unchanged, and a `must_change_password` flag is honoured through the same `/check` gate.
+  `m6-auth-cli user passkey-enrol` prints a single-use, short-lived enrolment code.
+  The `[passkey]` section takes `rp_id`, `rp_origin`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
+  Challenges are single-use, expire after `challenge_ttl` and are capped by a new `m6_core::limits` `challenges` count.
+  Verified by `m6-auth-server/tests/passkeys.rs`, which drives the real binary with the `webauthn-authenticator-rs` virtual authenticator and asserts a replayed challenge, a wrong origin and a wrong relying-party id are refused, a cloned authenticator is refused by counter regression, an expired or reused enrolment code is refused, and passwordless mode refuses a password login.
+
 ## 1.19.0-rc.3, 2026-11-30
 
 **A must-change login gets a normal session, with every protected route refused until the password changes, and every request-derived value is validated and escaped at each output.**
@@ -92,16 +106,6 @@ The released versions, newest first:
   A browser logout logs the user it revokes, and `m6-auth-cli user passwd` and `user unlock` each record one audit line.
   Passwords and tokens are never logged.
   Verified by `m6-core`'s `clean_log_field` unit tests and `m6-auth-server/tests/must_change_password.rs`, which assert the log fields for a hostile username, the lock, the refusal, the password-change failure and the logout user.
-
-- **Passkey login through WebAuthn and FIDO2.**
-  A user signs in with a passkey instead of a password, so the server stores only a public key.
-  `m6-auth` gains `passkeys` and `enrolment_codes` tables and a `webauthn` module that wraps the audited `webauthn-rs` registration and authentication ceremonies, with the account UUID as the WebAuthn user handle.
-  `m6-auth-server` adds six routes under the configured `[routes] prefix`: register begin and finish (authorised by an enrolment code or a session), authenticate begin and finish, and session-gated list and delete.
-  A successful sign-in runs the same token mint as a password login, so `m6-http`, `/check`, refresh and logout are unchanged.
-  `m6-auth-cli user passkey-enrol` prints a single-use, short-lived enrolment code.
-  The `[passkey]` section takes `rp_id`, `rp_origin`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
-  Challenges are single-use, expire after `challenge_ttl` and are capped by a new `m6_core::limits` `challenges` count.
-  Verified by `m6-auth-server/tests/passkeys.rs`, which drives the real binary with the `webauthn-authenticator-rs` virtual authenticator and asserts a replayed challenge, a wrong origin and a wrong relying-party id are refused, a cloned authenticator is refused by counter regression, an expired or reused enrolment code is refused, and passwordless mode refuses a password login.
 
 ### Security
 
