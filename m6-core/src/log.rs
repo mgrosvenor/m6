@@ -178,7 +178,7 @@ pub fn clean_log_field(value: &str, max_chars: usize) -> String {
 /// Clean one request-derived value for a log field, given as bytes.
 ///
 /// The value must round-trip: every byte a client sent can be recovered from
-/// the cleaned line. The standard library's [`str::utf8_chunks`] walks the
+/// the cleaned line. The standard library's [`<[u8]>::utf8_chunks`](slice::utf8_chunks) walks the
 /// bytes without a lossy conversion, so a valid UTF-8 run is handled as
 /// characters and an invalid byte is escaped individually instead of being
 /// turned into U+FFFD.
