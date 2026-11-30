@@ -817,6 +817,11 @@ pub struct AuthConfig {
     /// `[routes] prefix` + `/refresh` has.
     #[serde(default = "default_refresh_path")]
     pub refresh_path: String,
+    /// The change-password page a browser whose session must change its
+    /// password first is redirected to. Defaults to `/change-password`, the
+    /// same default m6-auth-server's `[routes] change_password_page` has.
+    #[serde(default = "default_change_password_page")]
+    pub change_password_page: String,
 }
 
 fn default_login_page() -> String {
@@ -825,6 +830,10 @@ fn default_login_page() -> String {
 
 fn default_refresh_path() -> String {
     "/auth/refresh".to_string()
+}
+
+fn default_change_password_page() -> String {
+    "/change-password".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

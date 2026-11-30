@@ -64,9 +64,11 @@ The released versions, newest first:
 
 - **A first login can be made to change the password.**
   `m6-auth-cli user add --must-change-password` sets the `must_change_password` flag.
-  A login with the flag issues a short five-minute change-password token instead of a session, redirects to `[routes] change_password_page` (default `/change-password`), and the token is refused at `/check`.
-  `POST /auth/password` accepts the change token or a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
-  Verified by `m6-auth-server/tests/must_change_password.rs`, which drives the flag-set login, the token refusal at `/check`, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
+  A login with the flag issues a normal session and refresh token, and redirects a browser to `[routes] change_password_page` (default `/change-password`).
+  `POST /check` refuses that session with 403 `password_change_required` on every protected route except the one whose `require` is `password-change`, so the browser can reach only the change page until the password changes.
+  The edge sends a refused browser to `[auth] change_password_page`, and an API client gets the 403.
+  `POST /auth/password` takes a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
+  Verified by `m6-auth-server/tests/must_change_password.rs` and `m6-http/tests/auth_password_change.rs`, which drive the flag-set login, the refusal and the `password-change` allow at `/check`, the browser redirect to the change page and the 403 for an API client, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
 
 - **The auth audit log follows the OWASP Logging Cheat Sheet.**
   A login or password-change failure now logs the username (cleaned by m6-core's `clean_log_field`: control characters escaped and the value cut to 64 characters) and `known_user`, whether the username names a real account, without changing the answer.

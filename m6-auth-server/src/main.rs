@@ -325,7 +325,6 @@ fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppSta
             login_page: cfg.routes.login_page.clone(),
             change_password_page: cfg.routes.change_password_page.clone(),
             min_password_length: cfg.min_password_length,
-            change_password_ttl: handlers::CHANGE_PASSWORD_TTL,
             rate_limiter: RefCell::new(RateLimiter::with_limits(
                 cfg.rate_limit_max_attempts,
                 cfg.rate_limit_window_secs,

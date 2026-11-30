@@ -1,12 +1,12 @@
 //! The forced password change, asserted at the wire.
 //!
-//! When a user's `must_change_password` flag is set, a correct login issues no
-//! normal session and no refresh token. It issues a short change-password token
-//! and sends the browser to the configured change page. The token is refused at
-//! `POST /check`, so the browser cannot reach a protected page until the
-//! password changes through `POST /auth/password`, which accepts the
-//! change-password token or a normal session and then issues the normal
-//! session and refresh tokens.
+//! When a user's `must_change_password` flag is set, a correct login issues a
+//! normal session and refresh token, and sends the browser to the configured
+//! change page. `POST /check` refuses that session with the distinguishable
+//! `password_change_required` on every route except the one whose requirement
+//! is `password-change`, so the browser cannot reach a protected page until
+//! the password changes through `POST /auth/password`, which accepts the
+//! normal session and then issues fresh session and refresh tokens.
 
 #![allow(
     clippy::disallowed_methods,
@@ -198,13 +198,25 @@ fn http_request(svc: &mut Service, socket_path: &Path, request: &str) -> String 
 
 /// POST to `/check` on the check socket with the given bearer token.
 fn check(env: &TestEnv, token: &str) -> String {
+    check_with_require(env, token, "")
+}
+
+/// POST to `/check` carrying the route's `require` in `X-Require`, the way the
+/// edge names a route. An empty `require` sends no header, as an ordinary
+/// protected route does.
+fn check_with_require(env: &TestEnv, token: &str, require: &str) -> String {
     let mut stream = UnixStream::connect(&env.check_socket_path)
         .unwrap_or_else(|e| panic!("connect {:?}: {}", env.check_socket_path, e));
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    let require_line = if require.is_empty() {
+        String::new()
+    } else {
+        format!("X-Require: {require}\r\n")
+    };
     let req = format!(
-        "POST /check HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+        "POST /check HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n{require_line}Content-Length: 0\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).unwrap();
     let resp = m6_core::testkit::read_one(&mut stream, "POST").unwrap_or_else(|e| panic!("{e}"));
@@ -267,14 +279,9 @@ fn cookie_value<'a>(resp: &'a str, name: &str) -> &'a str {
     ""
 }
 
-/// The form login for a user whose flag is set: 302 to the change page and the
-/// change token in the `session` cookie.
-fn login_for_change_token(
-    svc: &mut Service,
-    env: &TestEnv,
-    username: &str,
-    password: &str,
-) -> String {
+/// The form login for a user whose flag is set: 302 to the change page and a
+/// normal session in the `session` cookie.
+fn login_for_session(svc: &mut Service, env: &TestEnv, username: &str, password: &str) -> String {
     let body = format!("username={username}&password={password}&next=/members");
     let resp = form_request(svc, &env.socket_path, "/auth/login", "", &body);
     assert_eq!(
@@ -282,20 +289,21 @@ fn login_for_change_token(
         302,
         "the flag-set login should redirect\n{resp}"
     );
-    let token = cookie_value(&resp, "session");
+    let session = cookie_value(&resp, "session");
     assert!(
-        !token.is_empty(),
-        "the flag-set login should set a session cookie holding the change token\n{resp}"
+        !session.is_empty(),
+        "the flag-set login should set a normal session cookie\n{resp}"
     );
-    token.to_string()
+    session.to_string()
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 /// A correct password with the flag set answers 302 to the change page and
-/// issues no normal session and no refresh token.
+/// issues a normal session and refresh token, so the browser can reach the
+/// change page and the change route itself.
 #[test]
-fn a_flag_set_login_redirects_to_the_change_page_and_issues_no_session() {
+fn a_flag_set_login_redirects_to_the_change_page_and_issues_a_session() {
     let env = setup_test_env("mc-redirect", "");
     seed_must_change_user(&env, "alice", "correct_pass");
     let mut guard = spawn_server(&env);
@@ -317,32 +325,47 @@ fn a_flag_set_login_redirects_to_the_change_page_and_issues_no_session() {
         .iter()
         .any(|c| c.to_ascii_lowercase().starts_with("refresh="));
     assert!(
-        !has_refresh,
-        "a flag-set login must not issue a refresh token\n{cookies:?}"
+        has_refresh,
+        "a flag-set login must still issue a refresh token\n{cookies:?}"
     );
 }
 
-/// The change token travels in the `session` cookie, and `POST /check` refuses
-/// it, so the browser cannot reach a protected page before the change.
+/// The session a flag-set login issues is refused at `/check` on an ordinary
+/// route with the distinguishable `password_change_required`, and accepted
+/// when the route's requirement is `password-change`.
 #[test]
-fn the_change_token_is_refused_at_check() {
+fn a_flag_set_session_is_refused_except_on_the_change_page() {
     let env = setup_test_env("mc-check", "");
     seed_must_change_user(&env, "alice", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let token = login_for_change_token(&mut guard, &env, "alice", "correct_pass");
-    let resp = check(&env, &token);
+    let session = login_for_session(&mut guard, &env, "alice", "correct_pass");
+
+    let refused = check(&env, &session);
     assert_eq!(
-        parse_status(&resp),
-        401,
-        "the change token must be refused at /check\n{resp}"
+        parse_status(&refused),
+        403,
+        "the flag-set session must be refused on an ordinary route\n{refused}"
+    );
+    let start = refused
+        .find("\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(refused.len());
+    let body: serde_json::Value = serde_json::from_str(&refused[start..]).expect("valid JSON");
+    assert_eq!(body["error"], "password_change_required", "{refused}");
+
+    let allowed = check_with_require(&env, &session, "password-change");
+    assert_eq!(
+        parse_status(&allowed),
+        200,
+        "the flag-set session must reach the change page\n{allowed}"
     );
 }
 
-/// A JSON login with the flag set answers 200 with a change-password token and
-/// no access or refresh token.
+/// A JSON login with the flag set answers 200 with the normal access and
+/// refresh tokens, and no change-password token exists anymore.
 #[test]
-fn a_flag_set_json_login_returns_a_change_password_token() {
+fn a_flag_set_json_login_returns_normal_tokens() {
     let env = setup_test_env("mc-json", "");
     seed_must_change_user(&env, "bob", "pass123");
     let mut guard = spawn_server(&env);
@@ -356,13 +379,12 @@ fn a_flag_set_json_login_returns_a_change_password_token() {
     let start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
     let body: serde_json::Value = serde_json::from_str(&resp[start..]).expect("valid JSON");
     assert!(
-        body["change_password_token"].is_string(),
-        "missing change_password_token: {body}"
+        body["access_token"].is_string() && body["refresh_token"].is_string(),
+        "a flag-set JSON login must return the normal tokens: {body}"
     );
-    assert_eq!(body["expires_in"], 300, "wrong expires_in: {body}");
     assert!(
-        body.get("access_token").is_none() && body.get("refresh_token").is_none(),
-        "a flag-set login must not return session tokens: {body}"
+        body.get("change_password_token").is_none(),
+        "the change-password token is gone: {body}"
     );
 }
 
@@ -374,14 +396,14 @@ fn a_good_password_change_issues_a_normal_session_and_clears_the_flag() {
     seed_must_change_user(&env, "carol", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let change_token = login_for_change_token(&mut guard, &env, "carol", "correct_pass");
+    let session = login_for_session(&mut guard, &env, "carol", "correct_pass");
     let body =
         "current_password=correct_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
     let resp = form_request(
         &mut guard,
         &env.socket_path,
         "/auth/password",
-        &format!("session={change_token}"),
+        &format!("session={session}"),
         body,
     );
 
@@ -422,8 +444,8 @@ fn a_good_password_change_issues_a_normal_session_and_clears_the_flag() {
     );
 }
 
-/// A normal session can also change the password: the route accepts either the
-/// change token or a session access token.
+/// A normal session can change the password: the route takes a session access
+/// token.
 #[test]
 fn a_normal_session_can_change_the_password() {
     let env = setup_test_env("mc-session", "");
@@ -461,7 +483,7 @@ fn a_wrong_current_password_is_refused_and_counts_toward_the_lock() {
     seed_must_change_user(&env, "erin", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let change_token = login_for_change_token(&mut guard, &env, "erin", "correct_pass");
+    let session = login_for_session(&mut guard, &env, "erin", "correct_pass");
 
     let body =
         "current_password=wrong_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
@@ -469,7 +491,7 @@ fn a_wrong_current_password_is_refused_and_counts_toward_the_lock() {
         &mut guard,
         &env.socket_path,
         "/auth/password",
-        &format!("session={change_token}"),
+        &format!("session={session}"),
         body,
     );
     assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
@@ -499,7 +521,7 @@ fn a_blocked_address_gets_429_on_the_password_route() {
     seed_must_change_user(&env, "ivan", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let change_token = login_for_change_token(&mut guard, &env, "ivan", "correct_pass");
+    let session = login_for_session(&mut guard, &env, "ivan", "correct_pass");
     let body =
         "current_password=wrong_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
     for _ in 0..5 {
@@ -507,7 +529,7 @@ fn a_blocked_address_gets_429_on_the_password_route() {
             &mut guard,
             &env.socket_path,
             "/auth/password",
-            &format!("session={change_token}"),
+            &format!("session={session}"),
             body,
         );
         assert_eq!(
@@ -520,7 +542,7 @@ fn a_blocked_address_gets_429_on_the_password_route() {
         &mut guard,
         &env.socket_path,
         "/auth/password",
-        &format!("session={change_token}"),
+        &format!("session={session}"),
         body,
     );
     assert_eq!(
@@ -538,7 +560,7 @@ fn a_mismatched_too_short_or_same_as_current_new_password_is_refused() {
     seed_must_change_user(&env, "frank", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let change_token = login_for_change_token(&mut guard, &env, "frank", "correct_pass");
+    let session = login_for_session(&mut guard, &env, "frank", "correct_pass");
 
     let cases = [
         ("mismatch", "current_password=correct_pass&new_password=aaaaaaaaaaaa&new_password_confirm=bbbbbbbbbbbb&next=/members"),
@@ -550,7 +572,7 @@ fn a_mismatched_too_short_or_same_as_current_new_password_is_refused() {
             &mut guard,
             &env.socket_path,
             "/auth/password",
-            &format!("session={change_token}"),
+            &format!("session={session}"),
             body,
         );
         assert_eq!(parse_status(&resp), 302, "expected 302 for {code}\n{resp}");
@@ -600,15 +622,15 @@ fn configured_change_page_and_min_length_are_used() {
         "expected the configured change page, got: {location}"
     );
 
-    let change_token = cookie_value(&resp, "session");
-    assert!(!change_token.is_empty(), "no session cookie\n{resp}");
+    let session = cookie_value(&resp, "session");
+    assert!(!session.is_empty(), "no session cookie\n{resp}");
     let body =
         "current_password=correct_pass&new_password=wxyz&new_password_confirm=wxyz&next=/members";
     let resp = form_request(
         &mut guard,
         &env.socket_path,
         "/auth/password",
-        &format!("session={change_token}"),
+        &format!("session={session}"),
         body,
     );
     assert_eq!(parse_status(&resp), 302, "expected 302\n{resp}");
@@ -802,12 +824,12 @@ fn a_password_change_failure_log_names_the_username() {
     seed_must_change_user(&env, "carol", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let change_token = login_for_change_token(&mut guard, &env, "carol", "correct_pass");
+    let session = login_for_session(&mut guard, &env, "carol", "correct_pass");
     let resp = form_request(
         &mut guard,
         &env.socket_path,
         "/auth/password",
-        &format!("session={change_token}"),
+        &format!("session={session}"),
         "current_password=wrong&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/",
     );
     assert_eq!(parse_status(&resp), 302, "{resp}");

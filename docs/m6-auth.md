@@ -40,7 +40,7 @@ Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the
 
 | method | path | listener | what it does | success |
 |---|---|---|---|---|
-| `POST` | `/auth/login` | primary | checks a password and issues a session, or a change-password token when the flag is set | 302 with cookies for a form client, 200 with JSON for a JSON client |
+| `POST` | `/auth/login` | primary | checks a password and issues a session and refresh token | 302 with cookies for a form client, 200 with JSON for a JSON client |
 | `POST` | `/auth/refresh` | primary | issues a new access token from a refresh token | 200 with JSON for a bearer client |
 | `GET` | `/auth/refresh` | primary | the browser refresh: issues a new session cookie and returns to `next` | 302 with a session cookie |
 | `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens | 302 for the browser path, 204 for the bearer path |
@@ -299,10 +299,10 @@ Take from it that each outcome has its own status and error code.
 A correct password clears the address's failure count and the account's failure count, and stores the refresh token's SHA-256 hash with an expiry of `now + refresh_ttl`.
 The access token carries the user's groups and roles as they are at login.
 
-When the user's `must_change_password` flag is set, a correct login issues no session and no refresh token.
-The form login answers 302 to `<change_password_page>?next=<encoded next>` and sets one `session` cookie whose value is the change-password token, with `Path=/` and `Max-Age=300`.
-The JSON login answers 200 with `{"change_password_token": "...", "expires_in": 300}`.
-The change-password token is refused at `POST /check`, so the browser cannot reach a protected page until section 5.6 changes the password.
+When the user's `must_change_password` flag is set, a correct login still issues a normal session and refresh token.
+The form login answers 302 to `<change_password_page>?next=<encoded next>` with the normal session and refresh cookies.
+The JSON login answers 200 with the normal `access_token`, `refresh_token` and `expires_in`.
+The flag shows up at `POST /check`: the service refuses the session on every route except the one the edge names `password-change` (section 5.5), so the browser can reach only the change page until section 5.6 changes the password.
 `m6-auth-cli user add --must-change-password` sets the flag, and a password change clears it.
 
 ### 5.2. Refresh
@@ -360,11 +360,15 @@ A user who is absent from the database, including a deleted user, is the same 40
 A locked database is 503 `{"error":"unavailable"}` at once, because m6-http's 50 ms deadline is shorter than this service's one-second deferral.
 The 401 refuses this request, and the 503 reports a database the service could not read.
 
+When the user's `must_change_password` flag is set, the service refuses the session with 403 `{"error":"password_change_required"}` on every route except the one the edge named `password-change` with its `X-Require: password-change` header.
+The edge sets that header only for a route whose own `require` is `password-change`, so a client cannot.
+A browser whose session is refused this way is sent to `[auth] change_password_page`; an API client gets the 403.
+
 ### 5.6. Password change
 
 `POST /auth/password` changes the password for the identity named by the credential.
 It reads a form body with `current_password`, `new_password`, `new_password_confirm` and an optional `next`.
-The credential is the `session` cookie or an `Authorization: Bearer` token, and it must be a normal session token or a change-password token.
+The credential is the `session` cookie or an `Authorization: Bearer` token, and it must be a normal session token.
 A missing credential, a token of any other kind and a token for a deleted user answer 302 to the configured `login_page`.
 
 The route takes the current password first.
@@ -380,9 +384,9 @@ Section 6 gives the token contents these routes produce, and section 7 gives the
 
 ## 6. Tokens
 
-The service issues three kinds of *JWT* (JSON Web Token): an access token for a request, a refresh token for a new access token, and a change-password token for the forced password change.
-`m6-auth-cli token create` mints a fourth kind, an API token.
-Every token names its kind in the header `typ`: `at+jwt` for an access token, `m6-api+jwt` for an API token, `m6-refresh+jwt` for a refresh token and `m6-change-password+jwt` for a change-password token.
+The service issues two kinds of *JWT* (JSON Web Token): an access token for a request and a refresh token for a new access token.
+`m6-auth-cli token create` mints a third kind, an API token.
+Every token names its kind in the header `typ`: `at+jwt` for an access token, `m6-api+jwt` for an API token and `m6-refresh+jwt` for a refresh token.
 A token with no `typ`, or any other value including the library's default `JWT`, is refused.
 Table 7 gives the claims.
 Take from it that the access token carries the identity, groups and roles, and the refresh token carries the user id and name.
@@ -403,8 +407,7 @@ Take from it that the access token carries the identity, groups and roles, and t
 **Table 7: the claims in each token.**
 
 The `type` claim marks a refresh token for a reader that ignores the header.
-`POST /check` checks the `typ` header, accepts `at+jwt` and `m6-api+jwt`, and refuses `m6-refresh+jwt` and `m6-change-password+jwt` before it reads the claims.
-The change-password token carries the same claims as an access token, lives five minutes, and only the password route accepts it.
+`POST /check` checks the `typ` header, accepts `at+jwt` and `m6-api+jwt`, and refuses `m6-refresh+jwt` before it reads the claims.
 The `jti` is new at every mint, and the service stores nothing by it.
 
 The `alg` header follows the key: an EC P-256 key gives ES256, and an RSA key gives RS256.
@@ -456,12 +459,13 @@ The same login backend serves one process or two.
 The four `[[route]]` paths are the site's half of the auth prefix, and they match this service's `[routes] prefix`.
 A deployment that changes the prefix changes these site paths to match, so m6-http forwards `<prefix>/login`, `<prefix>/logout`, `<prefix>/refresh` and `<prefix>/password` to the auth backend.
 The login page and the change-password page the service redirects to are site routes too, normally templates served by m6-html, and their paths are the `[routes] login_page` and `[routes] change_password_page` values.
-m6-http's browser 401 redirect names `[auth] login_page` and `[auth] refresh_path`, which default to `/login` and `/auth/refresh`, so a deployment that moves the paths sets the same values on both sides.
+The change-password page's route declares `require = "password-change"`, so the edge lets a must-change session reach it and nowhere else.
+m6-http's browser redirects name `[auth] login_page`, `[auth] refresh_path` and `[auth] change_password_page`, which default to `/login`, `/auth/refresh` and `/change-password`, so a deployment that moves the paths sets the same values on both sides.
 
 `[auth] backend` names the check backend.
 m6-http probes each member once at start: 401 or 503 passes, 404 stops the start, and a refused connection warns (`m6-http.md` startup step 8).
 A route with `require` sends one `POST /check` per protected request under a 50 ms deadline.
-No credential is 401 with no call, a 401 from this service is 401, an identity without the requirement is 403, and a check that cannot be made is 503 with `Retry-After: 1`.
+No credential is 401 with no call, a 401 from this service is 401, an identity without the requirement is 403, a 403 `password_change_required` sends a browser to `[auth] change_password_page` and an API client the 403, and a check that cannot be made is 503 with `Retry-After: 1`.
 
 The token sources, the `require` forms and the outcomes of a route with `require` are in [`m6-http.md`](m6-http.md) and [`m6-site-toml.md`](m6-site-toml.md).
 Section 8 shows what a backend receives.

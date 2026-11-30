@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 /// The kind of token, which the header's `typ` names.
 ///
-/// Every decoder requires the value, and the four kinds have four values, so a
-/// refresh token presented at the check route is refused before its claims are
-/// read. RFC 9068 gives the access token `at+jwt`. The other three are m6's own
-/// names, and a value outside these four, including the library's default
+/// Every decoder requires the value, and the three kinds have three values, so
+/// a refresh token presented at the check route is refused before its claims
+/// are read. RFC 9068 gives the access token `at+jwt`. The other two are m6's
+/// own names, and a value outside these three, including the library's default
 /// `JWT`, is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -17,8 +17,6 @@ pub enum TokenKind {
     Api,
     /// A refresh token: `m6-refresh+jwt`.
     Refresh,
-    /// A short token that only the password route accepts: `m6-change-password+jwt`.
-    ChangePassword,
 }
 
 impl TokenKind {
@@ -28,7 +26,6 @@ impl TokenKind {
             TokenKind::Access => "at+jwt",
             TokenKind::Api => "m6-api+jwt",
             TokenKind::Refresh => "m6-refresh+jwt",
-            TokenKind::ChangePassword => "m6-change-password+jwt",
         }
     }
 
@@ -37,7 +34,6 @@ impl TokenKind {
             Some("at+jwt") => Some(TokenKind::Access),
             Some("m6-api+jwt") => Some(TokenKind::Api),
             Some("m6-refresh+jwt") => Some(TokenKind::Refresh),
-            Some("m6-change-password+jwt") => Some(TokenKind::ChangePassword),
             _ => None,
         }
     }
@@ -220,19 +216,6 @@ impl JwtEngine {
             .map_err(|e| anyhow!("JWT encode error: {}", e))
     }
 
-    /// Encode a change-password token, whose `typ` is `m6-change-password+jwt`.
-    ///
-    /// The token reuses the access-token claims and is refused everywhere except
-    /// the password route: `decode_access` does not accept its kind.
-    pub fn encode_change_password(&self, claims: &AccessClaims) -> Result<String> {
-        jsonwebtoken::encode(
-            &self.header(TokenKind::ChangePassword),
-            claims,
-            self.encoding()?,
-        )
-        .map_err(|e| anyhow!("JWT encode error: {}", e))
-    }
-
     /// Verify an access or API token and say which of the two it is.
     ///
     /// The signature, the algorithm from the key, the issuer, the audience and
@@ -255,39 +238,19 @@ impl JwtEngine {
         Ok((kind, data))
     }
 
-    /// Verify a change-password token and nothing else.
+    /// Verify a normal session access token and nothing else.
     ///
-    /// The signature, the algorithm, the issuer, the audience and the expiry are
-    /// checked by the engine, and the `typ` is checked here. An access token, a
-    /// refresh token, an API token and a token with no `typ` or `typ: JWT` are
-    /// all `Err`, so a caller cannot read the claims of a token of the wrong
-    /// kind.
-    pub fn decode_change_password(&self, token: &str) -> Result<TokenData<AccessClaims>> {
+    /// The signature, the algorithm, the issuer, the audience and the expiry
+    /// are checked by the engine, and the `typ` is checked here. An API token,
+    /// a refresh token and a token with no `typ` or `typ: JWT` are all `Err`,
+    /// so the password route cannot be driven by a credential that was never
+    /// a session.
+    pub fn decode_session(&self, token: &str) -> Result<TokenData<AccessClaims>> {
         let data = jsonwebtoken::decode::<AccessClaims>(token, &self.decoding, &self.validation())
             .map_err(|e| anyhow!("JWT decode error: {}", e))?;
         match TokenKind::from_typ(data.header.typ.as_deref()) {
-            Some(TokenKind::ChangePassword) => Ok(data),
-            _ => Err(anyhow!(
-                "JWT typ {:?} is not m6-change-password+jwt",
-                data.header.typ
-            )),
-        }
-    }
-
-    /// Verify a token that authorises a password change: a normal session
-    /// access token or a change-password token.
-    ///
-    /// An API token, a refresh token and any other `typ` are refused, so the
-    /// password route cannot be driven by a credential that was never a session.
-    pub fn decode_access_or_change_password(&self, token: &str) -> Result<TokenData<AccessClaims>> {
-        let data = jsonwebtoken::decode::<AccessClaims>(token, &self.decoding, &self.validation())
-            .map_err(|e| anyhow!("JWT decode error: {}", e))?;
-        match TokenKind::from_typ(data.header.typ.as_deref()) {
-            Some(TokenKind::Access | TokenKind::ChangePassword) => Ok(data),
-            _ => Err(anyhow!(
-                "JWT typ {:?} is not at+jwt or m6-change-password+jwt",
-                data.header.typ
-            )),
+            Some(TokenKind::Access) => Ok(data),
+            _ => Err(anyhow!("JWT typ {:?} is not at+jwt", data.header.typ)),
         }
     }
 }
@@ -388,77 +351,34 @@ mod tests {
         let access = engine.encode_access(&access_claims()).expect("access");
         let api = engine.encode_api(&access_claims()).expect("api");
         let refresh = engine.encode_refresh(&refresh_claims()).expect("refresh");
-        let change = engine
-            .encode_change_password(&access_claims())
-            .expect("change");
 
         for (token, wanted) in [
             (&access, "at+jwt"),
             (&api, "m6-api+jwt"),
             (&refresh, "m6-refresh+jwt"),
-            (&change, "m6-change-password+jwt"),
         ] {
             let header = jsonwebtoken::decode_header(token).expect("a header");
             assert_eq!(header.typ.as_deref(), Some(wanted), "wrong typ header");
         }
     }
 
-    /// A change-password token decodes with its own decoder and is refused by
-    /// `decode_access`, so `/check` refuses it before the claims are read.
+    /// The password route takes a session access token alone: an API token and
+    /// a refresh token are refused, so the route cannot be driven by a
+    /// credential that was never a session.
     #[test]
-    fn a_change_password_token_is_only_accepted_by_its_own_decoder() {
-        let engine = engine();
-        let change = engine
-            .encode_change_password(&access_claims())
-            .expect("change");
-
-        let decoded = engine
-            .decode_change_password(&change)
-            .expect("change decodes");
-        assert_eq!(decoded.claims.username, "alice");
-        assert!(
-            engine.decode_access(&change).is_err(),
-            "a change-password token was accepted as an access token"
-        );
-    }
-
-    /// An access token and an API token are refused by the change-password-only
-    /// decoder, which takes the change token alone.
-    #[test]
-    fn the_change_decoder_refuses_access_and_api_tokens() {
+    fn the_password_route_accepts_only_a_session_token() {
         let engine = engine();
         let access = engine.encode_access(&access_claims()).expect("access");
-        let api = engine.encode_api(&access_claims()).expect("api");
-        assert!(
-            engine.decode_change_password(&access).is_err(),
-            "an access token was accepted as a change-password token"
-        );
-        assert!(
-            engine.decode_change_password(&api).is_err(),
-            "an API token was accepted as a change-password token"
-        );
-    }
-
-    /// The password route accepts a session access token and a change-password
-    /// token, and refuses the API and refresh kinds.
-    #[test]
-    fn the_password_decoder_accepts_only_access_and_change_kinds() {
-        let engine = engine();
-        let access = engine.encode_access(&access_claims()).expect("access");
-        let change = engine
-            .encode_change_password(&access_claims())
-            .expect("change");
         let api = engine.encode_api(&access_claims()).expect("api");
         let refresh = engine.encode_refresh(&refresh_claims()).expect("refresh");
 
-        assert!(engine.decode_access_or_change_password(&access).is_ok());
-        assert!(engine.decode_access_or_change_password(&change).is_ok());
+        assert!(engine.decode_session(&access).is_ok());
         assert!(
-            engine.decode_access_or_change_password(&api).is_err(),
+            engine.decode_session(&api).is_err(),
             "an API token was accepted for a password change"
         );
         assert!(
-            engine.decode_access_or_change_password(&refresh).is_err(),
+            engine.decode_session(&refresh).is_err(),
             "a refresh token was accepted for a password change"
         );
     }
