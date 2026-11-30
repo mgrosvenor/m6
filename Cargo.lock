@@ -2740,6 +2740,7 @@ name = "m6-auth-server"
 version = "1.19.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "hex",
  "jsonwebtoken",
  "m6-auth",
