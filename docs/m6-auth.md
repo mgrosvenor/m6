@@ -46,9 +46,17 @@ Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the
 | `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens | 302 for the browser path, 204 for the bearer path |
 | `POST` | `/auth/password` | primary | changes the password and issues a normal session | 302 with cookies |
 | `GET` | `/auth/public-key` | primary | returns the current public key | 200 with a PEM body |
+| `POST` | `/auth/passkey/register/begin` | primary | starts a passkey registration, authorised by an enrolment code or a session | 200 with the creation options |
+| `POST` | `/auth/passkey/register/finish` | primary | verifies the authenticator's reply and stores the credential | 200 with the credential id |
+| `POST` | `/auth/passkey/authenticate/begin` | primary | starts a passkey sign-in for a username | 200 with the request options |
+| `POST` | `/auth/passkey/authenticate/finish` | primary | verifies the assertion and issues the session and refresh tokens | 200 with the tokens |
+| `GET` | `/auth/passkeys` | primary | lists the signed-in user's passkeys | 200 with the list |
+| `POST` | `/auth/passkeys/delete` | primary | removes one of the signed-in user's passkeys | 200 |
 | `POST` | `/check` | check | reads the current identity for an access token from the database | 200 with identity JSON |
 
-**Table 1: the seven routes, the listener each answers on, what each does, and what success returns.**
+**Table 1: the routes, the listener each answers on, what each does, and what success returns.**
+
+The six passkey routes answer only when the config names a `[passkey]` section, and a request for one without that section answers 404.
 
 A `GET` on login or logout matches no route.
 
@@ -138,8 +146,15 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[routes]` | `login_page` | string | `/login` | the page a failed login and a failed browser refresh redirect to |
 | `[routes]` | `change_password_page` | string | `/change-password` | the page a forced password change and a failed change redirect to |
 | `[password]` | `min_password_length` | integer | `12` | the smallest number of characters a new password may have |
+| `[passkey]` | `rp_id` | string | required when the section is present | the relying-party id, an effective domain of `rp_origin` |
+| `[passkey]` | `rp_origin` | string | required when the section is present | the origin the ceremony runs on, a URL |
+| `[passkey]` | `rp_name` | string | `rp_id` | the name the authenticator shows |
+| `[passkey]` | `passwordless` | boolean | `false` | refuse a password login when true, so `POST {prefix}/login` answers 404 |
+| `[passkey]` | `challenge_ttl` | integer | `300` | the ceremony timeout in seconds, the WebAuthn Level 3 figure |
 
 **Table 3: the config keys and their defaults.**
+
+The `[passkey]` section is optional. Without it the service keeps the password login and the passkey routes answer 404. With it, `rp_id` and `rp_origin` are required, and the start stops with exit 2 when `rp_id` is not an effective domain of `rp_origin`.
 
 The `[storage]` and `[keys]` paths in this file are absolute.
 A relative filesystem path stops the service at startup with exit 2, and the error names the setting (`secret_path`, `m6-core/src/config.rs:553`).
@@ -602,14 +617,13 @@ Section 12 states what the service leaves out.
 
 ## 12. Limits
 
-The service covers password login, token refresh, logout, key publication and the identity check.
+The service covers password login, passkey login, token refresh, logout, key publication and the identity check.
 It does not implement these features:
 
 - OAuth 2.0 or OpenID Connect provider.
 - *SAML* (Security Assertion Markup Language).
 - Social login.
 - Multi-factor authentication.
-- Passkeys or WebAuthn.
 - Password reset by email, which a custom renderer can add with the *SMTP* (Simple Mail Transfer Protocol) support in core and the `m6-auth` library.
 
 A feature that builds on the existing tokens belongs in a renderer.

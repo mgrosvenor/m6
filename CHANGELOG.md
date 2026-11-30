@@ -109,12 +109,23 @@ The changes are the three release candidates below, read together: rc.1 added th
   Passwords and tokens are never logged.
   Verified by `m6-core`'s `clean_log_field` unit tests and `m6-auth-server/tests/must_change_password.rs`, which assert the log fields for a hostile username, the lock, the refusal, the password-change failure and the logout user.
 
+- **Passkey login through WebAuthn and FIDO2.**
+  A user signs in with a passkey instead of a password, so the server stores only a public key.
+  `m6-auth` gains `passkeys` and `enrolment_codes` tables and a `webauthn` module that wraps the audited `webauthn-rs` registration and authentication ceremonies, with the account UUID as the WebAuthn user handle.
+  `m6-auth-server` adds six routes under the configured `[routes] prefix`: register begin and finish (authorised by an enrolment code or a session), authenticate begin and finish, and session-gated list and delete.
+  A successful sign-in runs the same token mint as a password login, so `m6-http`, `/check`, refresh and logout are unchanged.
+  `m6-auth-cli user passkey-enrol` prints a single-use, short-lived enrolment code.
+  The `[passkey]` section takes `rp_id`, `rp_origin`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
+  Challenges are single-use, expire after `challenge_ttl` and are capped by a new `m6_core::limits` `challenges` count.
+  Verified by `m6-auth-server/tests/passkeys.rs`, which drives the real binary with the `webauthn-authenticator-rs` virtual authenticator and asserts a replayed challenge, a wrong origin and a wrong relying-party id are refused, a cloned authenticator is refused by counter regression, an expired or reused enrolment code is refused, and passwordless mode refuses a password login.
+
 ### Security
 
 - **Redirect targets are validated more strictly.** `is_same_origin_path` now refuses any byte below 0x21 and 0x7f, so a `next` value cannot smuggle a control character or a space that a browser strips into an off-site `Location`. The success `Location` is percent-encoded like the failure path, and the response writer refuses a header value carrying CR, LF or NUL.
 - **An API token ends at the next check after `token revoke`.** `POST /check` now reads the `api_tokens` table for an API token and refuses one whose row is gone, the same shape `refresh_token_verify` gives a refresh token.
 - **A browser logout ends the refresh token.** The refresh cookie's `Path` is now the configured prefix, so a browser sends it to logout and the handler revokes the row it names. `user passwd` also revokes every refresh token of that user after the password changes.
 - **A failed login is limited per account as well as per address.** Five consecutive failures on one username lock that account for 24 hours by default, whatever address each failure came from. A locked account answers like a wrong password, so the lock is not revealed. The lock lives in the auth database and survives a restart, and `m6-auth-cli user unlock <username>` clears it. The failure count and the lock length are `[rate_limit] account_max_attempts` and `account_lock_secs`.
+- **Log fields escape invisible format characters and stay lossless over bytes.** `clean_log_field` now escapes the Unicode `Cf` category (bidi controls, zero-width joiners, U+FEFF and friends), not only the control characters, so a log field cannot carry a Trojan Source character that spoofs how it reads. A new `clean_log_field_bytes` walks the bytes with `std::str::Utf8Chunks`: an invalid byte is written as `\xHH`, never turned into U+FFFD, and the backslash doubles, so every field round-trips to its original bytes. A test-only inverse drives the round-trip over all 256 byte values and several invalid sequences.
 
 ### Fixed
 
