@@ -1470,7 +1470,7 @@ fn instances_opening_an_empty_database_at_once_produce_one_schema() {
         );
     }
 
-    // One schema, whole: exactly the five tables the batch creates, in WAL.
+    // One schema, whole: exactly the seven tables the batch creates, in WAL.
     let conn =
         rusqlite::Connection::open(&db_path).expect("open the database for the schema check");
     let tables: rusqlite::Result<Vec<String>> = {
@@ -1484,7 +1484,7 @@ fn instances_opening_an_empty_database_at_once_produce_one_schema() {
     };
     assert_eq!(
         tables.expect("read the table names").join(","),
-        "account_locks,api_tokens,groups,memberships,refresh_tokens,users",
+        "account_locks,api_tokens,enrolment_codes,groups,memberships,passkeys,refresh_tokens,users",
         "the schema batch did not land once and whole"
     );
     let journal_mode: String = conn
