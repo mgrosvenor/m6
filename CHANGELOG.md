@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.19.0-rc.3, 2026-11-30](#1190-rc3-2026-11-30)
 - [1.19.0-rc.2, 2026-11-30](#1190-rc2-2026-11-30)
 - [1.19.0-rc.1, 2026-11-30](#1190-rc1-2026-11-30)
 - [1.18.1, 2026-11-29](#1181-2026-11-29)
@@ -41,6 +42,23 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
+## 1.19.0-rc.3, 2026-11-30
+
+**A must-change login gets a normal session, with every protected route refused until the password changes, and every request-derived value is validated and escaped at each output.**
+
+### Changed
+
+- **A must-change login issues a normal session, not a change-password token (#394).**
+  A login with the flag issues a normal session and refresh token, and redirects a browser to `[routes] change_password_page` (default `/change-password`).
+  `POST /check` refuses that session with 403 `password_change_required` on every protected route except the one whose `require` is `password-change`, so the browser can reach only the change page until the password changes.
+  The edge sends a refused browser to `[auth] change_password_page`, and an API client gets the 403.
+  `POST /auth/password` takes a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
+  Verified by `m6-auth-server/tests/must_change_password.rs` and `m6-http/tests/auth_password_change.rs`, which drive the flag-set login, the refusal and the `password-change` allow at `/check`, the browser redirect to the change page and the 403 for an API client, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
+
+### Security
+
+- **Every request-derived value is treated as untrusted at each output (#384).** `clean_log_field` escapes only control and invisible format characters, in `escape_debug` form with the backslash escaped and invalid UTF-8 bytes as `\xHH`, so a log value round-trips to the exact bytes. m6-redirect refuses control characters and spaces in redirect URLs, m6-log's JSON escaper escapes DEL, and m6-http uses the shared `url_encode_path`. Each has a hostile-input test.
+
 ## 1.19.0-rc.2, 2026-11-30
 
 **`m6-auth-cli` reads a password from standard input, so a deploy can create a user without a terminal.**
@@ -64,11 +82,9 @@ The released versions, newest first:
 
 - **A first login can be made to change the password.**
   `m6-auth-cli user add --must-change-password` sets the `must_change_password` flag.
-  A login with the flag issues a normal session and refresh token, and redirects a browser to `[routes] change_password_page` (default `/change-password`).
-  `POST /check` refuses that session with 403 `password_change_required` on every protected route except the one whose `require` is `password-change`, so the browser can reach only the change page until the password changes.
-  The edge sends a refused browser to `[auth] change_password_page`, and an API client gets the 403.
-  `POST /auth/password` takes a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
-  Verified by `m6-auth-server/tests/must_change_password.rs` and `m6-http/tests/auth_password_change.rs`, which drive the flag-set login, the refusal and the `password-change` allow at `/check`, the browser redirect to the change page and the 403 for an API client, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
+  A login with the flag issues a short five-minute change-password token instead of a session, redirects to `[routes] change_password_page` (default `/change-password`), and the token is refused at `/check`.
+  `POST /auth/password` accepts the change token or a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
+  Verified by `m6-auth-server/tests/must_change_password.rs`, which drives the flag-set login, the token refusal at `/check`, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
 
 - **The auth audit log follows the OWASP Logging Cheat Sheet.**
   A login or password-change failure now logs the username (cleaned by m6-core's `clean_log_field`: control characters escaped and the value cut to 64 characters) and `known_user`, whether the username names a real account, without changing the answer.
