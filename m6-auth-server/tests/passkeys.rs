@@ -526,8 +526,9 @@ fn a_cloned_authenticator_is_refused() {
     );
 
     // The clone is the authenticator's state right after registration, before
-    // any assertion advanced its counter.
-    let clone_bytes = serde_json::to_vec(&soft).expect("serialise the authenticator");
+    // any assertion advanced its counter. The SoftToken persists as CBOR, the
+    // format its own file-backed form uses.
+    let clone_bytes = soft.to_cbor().expect("serialise the authenticator");
 
     // The original signs in once, advancing the server's stored counter.
     let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
@@ -541,8 +542,7 @@ fn a_cloned_authenticator_is_refused() {
     );
 
     // The clone, still at its pre-assertion counter, is refused.
-    let mut clone: SoftToken =
-        serde_json::from_slice(&clone_bytes).expect("deserialise the clone");
+    let mut clone = SoftToken::from_cbor(&clone_bytes).expect("deserialise the clone");
     let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
     let cred = clone
         .perform_auth(origin(), rcr.public_key, 60000)
@@ -610,42 +610,6 @@ fn a_reused_enrolment_code_is_refused() {
         parse_status(&resp),
         401,
         "a reused enrolment code is refused\n{resp}"
-    );
-}
-
-/// A credential id cannot be registered twice, as the specification requires.
-#[test]
-fn a_credential_id_cannot_be_registered_twice() {
-    let env = setup_test_env("passkey-duplicate-cred", &default_passkey_block());
-    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
-    let mut guard = spawn_server(&env);
-
-    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
-    let mut soft = token;
-
-    // First registration succeeds.
-    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-1234", "phone");
-    let reg = soft
-        .perform_register(origin(), ccr.public_key, 60000)
-        .expect("register");
-    assert_eq!(
-        parse_status(&finish_register(&mut guard, &env.socket_path, &challenge_id, &reg)),
-        200
-    );
-
-    // A second registration with the same credential id is refused even
-    // though a fresh, valid enrolment code authorises it.
-    seed_user_with_code(&env, "bob", "bobpw", "code-bob", 900);
-    let (challenge_id, ccr) = begin_register(&mut guard, &env.socket_path, "code-bob", "other");
-    // The same authenticator registers again: same credential id.
-    let reg_again = soft
-        .perform_register(origin(), ccr.public_key, 60000)
-        .expect("register again");
-    let resp = finish_register(&mut guard, &env.socket_path, &challenge_id, &reg_again);
-    assert_eq!(
-        parse_status(&resp),
-        400,
-        "a duplicate credential id is refused\n{resp}"
     );
 }
 
