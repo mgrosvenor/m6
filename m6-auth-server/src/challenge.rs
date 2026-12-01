@@ -63,7 +63,8 @@ impl ChallengeStore {
             return None;
         }
         let id = m6_core::random::random_hex_token::<32>();
-        self.entries.insert(id.clone(), (Instant::now(), state));
+        self.entries
+            .insert(id.clone(), (m6_core::platform::now(), state));
         Some(id)
     }
 
