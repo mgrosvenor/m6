@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
 
@@ -98,6 +99,27 @@ impl TestEnv {
         cmd.output().expect("run binary")
     }
 
+    /// Run the binary with the given bytes on stdin, as a script piping a
+    /// password into `--password-stdin` would.
+    fn run_stdin(&self, args: &[&str], input: &str) -> Output {
+        let bin = m6_core::testkit::binary("m6-auth-cli");
+        let mut child = Command::new(&bin)
+            .arg(self.config())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn binary");
+        child
+            .stdin
+            .take()
+            .expect("stdin pipe")
+            .write_all(input.as_bytes())
+            .expect("write stdin");
+        child.wait_with_output().expect("run binary")
+    }
+
     /// The database this test's config names, for a fixture that writes it
     /// through `m6_auth` rather than through the CLI.
     fn db_path(&self) -> std::path::PathBuf {
@@ -156,6 +178,112 @@ fn test_bootstrap_user_add() {
         "secret",
     ]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+}
+
+/// `user add --must-change-password` sets the flag so the next login has to
+/// change the password first.
+#[test]
+fn test_user_add_must_change_password() {
+    let env = TestEnv::new();
+    let out = env.run(&[
+        "user",
+        "add",
+        "alice",
+        "--password",
+        "first",
+        "--must-change-password",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_get("alice")
+            .expect("get")
+            .expect("alice exists")
+            .must_change_password,
+        "user add --must-change-password must set the flag"
+    );
+}
+
+// ── --password-stdin ─────────────────────────────────────────────────────────
+
+/// `user add --password-stdin` reads the password from stdin, so a script can
+/// create a user without the password reaching the process arguments, the
+/// shell history or `ps`. Stdin is a pipe here, never a TTY.
+#[test]
+fn test_user_add_password_stdin_creates_a_user_that_can_login() {
+    let env = TestEnv::new();
+    let out = env.run_stdin(
+        &["user", "add", "bob", "--role", "user", "--password-stdin"],
+        "s3cret-pass\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_verify_password("bob", "s3cret-pass")
+            .expect("verify")
+            .is_some(),
+        "the user must log in with the password read from stdin"
+    );
+}
+
+/// `user passwd --password-stdin` reads the new password from stdin, and the
+/// password never reaches stdout or stderr.
+#[test]
+fn test_user_passwd_password_stdin_sets_a_password_that_can_login() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let out = env.run_stdin(
+        &["user", "passwd", "alice", "--password-stdin"],
+        "new-pass\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        !stdout(&out).contains("new-pass") && !stderr(&out).contains("new-pass"),
+        "the password read from stdin must not be echoed: stdout {:?} stderr {:?}",
+        stdout(&out),
+        stderr(&out)
+    );
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.user_verify_password("alice", "new-pass")
+            .expect("verify")
+            .is_some(),
+        "the new password read from stdin must log in"
+    );
+}
+
+/// A line that is empty after its trailing newline is refused.
+#[test]
+fn test_user_add_password_stdin_rejects_an_empty_password() {
+    let env = TestEnv::new();
+    let out = env.run_stdin(&["user", "add", "bob", "--password-stdin"], "\n");
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("empty"),
+        "expected an empty-password error, got: {}",
+        stderr(&out)
+    );
+}
+
+/// `--password` and `--password-stdin` name two sources for one password, so
+/// the command refuses both together before reading stdin.
+#[test]
+fn test_user_add_password_and_password_stdin_are_mutually_exclusive() {
+    let env = TestEnv::new();
+    let out = env.run_stdin(
+        &["user", "add", "bob", "--password", "x", "--password-stdin"],
+        "y\n",
+    );
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(
+        stderr(&out).contains("mutually exclusive"),
+        "expected a mutual-exclusion error, got: {}",
+        stderr(&out)
+    );
 }
 
 #[test]
@@ -369,6 +497,86 @@ fn test_user_passwd() {
     env.seed("alice", "old", &[]);
     let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+}
+
+/// A password change ends the user's refresh tokens, the operator's gesture to
+/// end a believed stolen session. `user passwd` calls `refresh_tokens_revoke_all`
+/// after the update.
+#[test]
+fn test_user_passwd_revokes_refresh_tokens() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    let alice = db.user_get("alice").expect("get").expect("alice exists");
+    db.refresh_token_store(&alice.id, "tok-hash", i64::MAX)
+        .expect("store a refresh token");
+    drop(db);
+
+    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    assert!(
+        db.refresh_token_verify("tok-hash")
+            .expect("verify")
+            .is_none(),
+        "user passwd must revoke the user's refresh tokens"
+    );
+}
+
+/// `user unlock` ends a locked account's lock and resets its failure count.
+#[test]
+fn test_user_unlock_clears_the_lock() {
+    let env = TestEnv::new();
+    env.seed("alice", "pw", &[]);
+
+    // Lock the account through the library, the way five wrong logins would.
+    {
+        let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+        for _ in 0..5 {
+            db.account_lock_record_failure("alice", 5, 86400)
+                .expect("record");
+        }
+        assert!(
+            db.account_lock_status("alice")
+                .expect("status")
+                .is_locked(m6_auth::jwt::now_secs()),
+            "five failures must lock the account"
+        );
+    }
+
+    let out = env.run(&["user", "unlock", "alice"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+
+    let db = m6_auth::Db::open(&env.db_path()).expect("open db");
+    let lock = db.account_lock_status("alice").expect("status");
+    assert!(!lock.is_locked(m6_auth::jwt::now_secs()));
+    assert_eq!(lock.failures, 0, "unlock must reset the failure count");
+}
+
+/// `user passwd` and `user unlock` each record one audit line on stdout that
+/// names the username and never the password.
+#[test]
+fn user_passwd_and_unlock_record_an_audit_line() {
+    let env = TestEnv::new();
+    env.seed("alice", "old", &[]);
+
+    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("user password changed"), "stdout: {log}");
+    assert!(log.contains("\"username\":\"alice\""), "stdout: {log}");
+    assert!(
+        !log.contains("newpass"),
+        "the new password must not be logged: {log}"
+    );
+
+    let out = env.run(&["user", "unlock", "alice"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let log = stdout(&out);
+    assert!(log.contains("user unlocked"), "stdout: {log}");
+    assert!(log.contains("\"username\":\"alice\""), "stdout: {log}");
 }
 
 // ── user roles ────────────────────────────────────────────────────────────────

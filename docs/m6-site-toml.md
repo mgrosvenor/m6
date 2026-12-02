@@ -535,7 +535,7 @@ Table 10 gives the keys.
 |---|---|---|---|
 | `path` | string | yes | A literal path, or a pattern with `{param}` or `{*rest}` |
 | `backend` | string | yes | The name of a declared `[[backend]]` |
-| `require` | string | no | `"group:<name>"` or `"role:<name>"`. The checker's identity must satisfy it |
+| `require` | string | no | `"group:<name>"`, `"role:<name>"` or `"password-change"`. `password-change` accepts any valid session, for the change-password page |
 | `methods` | array of strings | no | The methods the route answers, such as `["POST"]`. Absent adds no restriction |
 | `cache` | string | no | A `Cache-Control` value, such as `"no-store"`, that replaces the one the backend set on every reply this route gets. Absent leaves the backend's header alone. A reply that already carries `no-store` or `private` keeps that field |
 

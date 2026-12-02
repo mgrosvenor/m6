@@ -572,3 +572,61 @@ fn the_check_answer_keeps_the_v0_shape() {
         "the check answer gained or lost a member: {body}"
     );
 }
+
+// ─── API tokens ──────────────────────────────────────────────────────────────
+
+/// Revoking an API token ends it at the next check. The check route reads the
+/// `api_tokens` table for an API token, so a deleted row is a 401 rather than
+/// a token that stays valid until its expiry.
+#[test]
+fn a_revoked_api_token_is_401() {
+    let env = setup_test_env("check-api-revoke");
+    seed_user(&env, "alice", "correct_pass");
+    let _guard = spawn_server(&env);
+
+    let alice_id = {
+        let db = m6_auth::Db::open(&env.db_path).expect("open db");
+        db.user_get("alice").expect("get").expect("alice exists").id
+    };
+
+    // Mint an API token and store its hash the way `token create` does.
+    let token = signed_with_typ(
+        &env,
+        Some("m6-api+jwt"),
+        &claims(ISSUER, AUDIENCE, &alice_id),
+    );
+    let token_hash = m6_auth::jwt::hash_token(&token);
+    let stored = {
+        let db = m6_auth::Db::open(&env.db_path).expect("open db");
+        db.api_token_create(
+            &alice_id,
+            "alice",
+            "publisher",
+            &token_hash,
+            now_secs() + 900,
+        )
+        .expect("store the API token")
+    };
+
+    // The positive control: a live API token verifies.
+    let resp = check(&env, &token);
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "a live API token was refused before the revoke\n{resp}"
+    );
+
+    // Revoke, then the same token is refused.
+    {
+        let db = m6_auth::Db::open(&env.db_path).expect("open db");
+        db.api_token_revoke(&stored.id)
+            .expect("revoke the API token");
+    }
+    let resp = check(&env, &token);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a revoked API token must be refused at the check\n{resp}"
+    );
+    assert_eq!(json_body(&resp)["error"], "unauthorised");
+}

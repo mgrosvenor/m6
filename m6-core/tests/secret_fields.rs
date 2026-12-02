@@ -268,6 +268,8 @@ fn the_name_rule_names_credentials_and_not_their_paths() {
         "private_key_path",
         "password_file",
         "public_key",
+        "min_password_length",
+        "change_password_page",
         "host",
         "username",
         "tls_key",

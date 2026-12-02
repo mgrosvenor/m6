@@ -173,6 +173,24 @@ pub fn token_refusal(forbidden: bool) -> TokenRefusal {
     }
 }
 
+/// The wire answer for a credential that verifies but whose user must change
+/// their password before anything else. 403, and the error code names the
+/// reason, so an API client can act on it instead of the plain `forbidden`.
+pub fn password_change_refusal() -> TokenRefusal {
+    (
+        403,
+        vec![
+            (
+                "Content-Type".to_string(),
+                "application/json; charset=utf-8".to_string(),
+            ),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+            ("X-Robots-Tag".to_string(), "noindex, nofollow".to_string()),
+        ],
+        br#"{"error":"password_change_required"}"#.to_vec(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +206,11 @@ mod tests {
         let (status, headers, body) = token_refusal(true);
         assert_eq!(status, 403);
         assert_eq!(body, br#"{"error":"forbidden"}"#);
+        assert!(!headers.iter().any(|(k, _)| k == "WWW-Authenticate"));
+
+        let (status, headers, body) = password_change_refusal();
+        assert_eq!(status, 403);
+        assert_eq!(body, br#"{"error":"password_change_required"}"#);
         assert!(!headers.iter().any(|(k, _)| k == "WWW-Authenticate"));
     }
 
@@ -251,6 +274,14 @@ pub fn is_same_origin_path(candidate: &str) -> bool {
     if b.first() != Some(&b'/') {
         return false;
     }
+    // Any byte below 0x21 (the controls and SP) or 0x7f (DEL) is refused.
+    // A browser strips some of these before it resolves a URL, so `\t` in
+    // `/\t/evil.example.com` becomes `//evil.example.com`, and a CR or LF in
+    // a `Location` would split the header block. No such byte belongs in a
+    // path on this origin.
+    if b.iter().any(|&byte| byte < 0x21 || byte == 0x7f) {
+        return false;
+    }
     !matches!(b.get(1), Some(b'/') | Some(b'\\'))
 }
 
@@ -278,6 +309,18 @@ mod redirect_tests {
         assert!(!is_same_origin_path("https://evil.example.com"));
         assert!(!is_same_origin_path("evil.example.com"));
         assert!(!is_same_origin_path(""));
+    }
+
+    /// A browser deletes a tab before resolving the URL, so `/\t/evil` becomes
+    /// `//evil`. The same goes for other control bytes it strips or a browser
+    /// that forwards verbatim. None of them is a same-origin path.
+    #[test]
+    fn rejects_tab_crlf_space_and_del() {
+        assert!(!is_same_origin_path("/\t/evil.example.com"));
+        assert!(!is_same_origin_path("/\r\n/evil.example.com"));
+        assert!(!is_same_origin_path("/ /evil.example.com"));
+        assert!(!is_same_origin_path("/\u{7f}/evil.example.com"));
+        assert!(!is_same_origin_path("/a b"));
     }
 }
 

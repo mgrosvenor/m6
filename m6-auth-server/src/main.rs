@@ -1,17 +1,19 @@
 //! The authentication service: one process and one event loop.
 //!
-//! The loop serves five routes, all literal paths, over one SQLite connection
-//! opened at start and kept for the life of the process. The signing keys, the
-//! token lifetimes and the rate limiter are plain fields the loop owns. A login
-//! holds the process for its password verify, which is CPU work with no
-//! descriptor to wait on.
+//! The loop serves seven routes over one SQLite connection opened at start and
+//! kept for the life of the process. Six of the routes answer under the
+//! configured `[routes] prefix` (login, refresh as POST and as GET, logout,
+//! the public key and the password change), and the seventh is `/check`. The
+//! signing keys, the token lifetimes and the rate limiter are plain fields the
+//! loop owns. A login holds the process for its password verify, which is CPU
+//! work with no descriptor to wait on.
 //!
 //! **The connection model.** Connections beyond what the process can serve wait
 //! in the kernel's listen queue. The login rate limit is per process and in
 //! memory, keyed on the address the proxy forwarded.
 //!
 //! **Two listeners do not make two loops.** `/check` gets its own Unix socket
-//! and the other four routes keep the primary one, but both sockets feed this
+//! and the other six routes keep the primary one, but both sockets feed this
 //! one loop and this one connection table. A `/check` that arrives during a
 //! login waits for that login's bcrypt verify, so the second listener alone
 //! isolates nothing. Only a second process removes that tail: `--login-only`
@@ -45,13 +47,13 @@ use m6_core::signal::{Action, Lifecycle};
 use m6_core::site::{RouteMethod, GENID_PATH};
 use m6_core::{genid_failed, genid_ok};
 
-use config::AuthConfig;
+use config::{AuthConfig, Routes};
 use handlers::{AppState, Busy};
 use keys::KeyMaterial;
 use rate_limit::RateLimiter;
 
-/// The login listener, on the primary socket. `/auth/login`,
-/// `/auth/refresh`, `/auth/logout` and `/auth/public-key` answer here.
+/// The login listener, on the primary socket. The five login routes, under
+/// the configured `[routes] prefix`, answer here.
 const LOGIN_LISTENER: Token = Token(usize::MAX);
 const SIGNALS: Token = Token(usize::MAX - 1);
 /// The operational log's stdout, registered while it holds bytes a full
@@ -72,29 +74,54 @@ const BUSY_RETRY: Duration = Duration::from_millis(5);
 /// for a long time.
 const BUSY_GIVE_UP: Duration = Duration::from_secs(1);
 
-/// The five routes, in the order `Handled::Code` indexes them.
-const ROUTES: [CodeRoute; 5] = [
-    CodeRoute {
-        pattern: "/auth/login",
-        method: RouteMethod::Post,
-    },
-    CodeRoute {
-        pattern: "/auth/refresh",
-        method: RouteMethod::Post,
-    },
-    CodeRoute {
-        pattern: "/auth/logout",
-        method: RouteMethod::Post,
-    },
-    CodeRoute {
-        pattern: "/auth/public-key",
-        method: RouteMethod::Get,
-    },
-    CodeRoute {
-        pattern: "/check",
-        method: RouteMethod::Post,
-    },
-];
+/// The seven routes, in the order `Handled::Code` indexes them, built from the
+/// configured prefix. The check route is fixed: it is what `[auth] backend`
+/// names, and a protected request's identity check always reaches it.
+///
+/// The refresh path appears twice: a bearer refresh is a POST, and the browser
+/// refresh the edge redirects to is a GET.
+fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
+    vec![
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/login"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/refresh"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/logout"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/public-key"),
+            method: RouteMethod::Get,
+        },
+        CodeRoute {
+            pattern: "/check",
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/refresh"),
+            method: RouteMethod::Get,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/password"),
+            method: RouteMethod::Post,
+        },
+    ]
+}
+
+/// A route pattern that lives for the life of the process.
+///
+/// `CodeRoute.pattern` is `&'static str` so a service can declare its routes in
+/// a `const`. This service's routes come from the config, so each pattern is
+/// leaked: the process never frees memory anyway (`never_return`), and five
+/// strings live as long as the const they replace.
+fn leak_pattern(prefix: &str, suffix: &str) -> &'static str {
+    Box::leak(format!("{prefix}{suffix}").into_boxed_str())
+}
 
 /// The listener a route is served on.
 ///
@@ -126,13 +153,15 @@ impl Side {
     }
 }
 
-/// The listener each index in `ROUTES` belongs to.
-const ROUTE_SIDE: [Side; 5] = [
+/// The listener each index in the route table belongs to.
+const ROUTE_SIDE: [Side; 7] = [
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Check,
+    Side::Login,
+    Side::Login,
 ];
 
 /// Which listeners this process binds.
@@ -145,7 +174,7 @@ struct Bind {
 /// Read `--login-only` and `--check-only`, which select the listeners.
 ///
 /// Neither flag binds both, which is the upgrade path: the primary socket and
-/// the four routes it serves are unchanged. The flags are mutually exclusive
+/// the five routes it serves are unchanged. The flags are mutually exclusive
 /// because a process with neither socket has nothing to serve.
 fn bind_from_args() -> Bind {
     let args: Vec<String> = std::env::args().collect();
@@ -161,6 +190,21 @@ fn bind_from_args() -> Bind {
         login: !check_only,
         check: !login_only,
     }
+}
+
+/// The config path, the second positional argument, read before `Site::load`.
+/// The route table needs `[routes]` from that file first, and `Site` resolves
+/// the path only inside `load`.
+fn config_path_from_args() -> PathBuf {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 {
+        eprintln!(
+            "Usage: {} <site-dir> <config-path> [--log-level LEVEL] [--dump-config] [--version] [--version-full]",
+            args[0]
+        );
+        std::process::exit(2);
+    }
+    PathBuf::from(&args[2])
 }
 
 /// The check listener's socket: `<parent>/check-<file name>` beside the primary.
@@ -184,7 +228,7 @@ fn check_socket_path(primary: &Path) -> PathBuf {
 /// A request whose handler met a database lock: the route and the request are
 /// kept until the loop tries again.
 struct Retry {
-    /// The index into `ROUTES` the request matched.
+    /// The index into the route table the request matched.
     route: usize,
     req: Request,
     /// When the request first met the lock, for the one-second limit.
@@ -277,10 +321,16 @@ fn build_state(bind: Bind, cfg: AuthConfig, keys: KeyMaterial) -> Result<(AppSta
             refresh_ttl: cfg.refresh_ttl,
             issuer: cfg.issuer.clone(),
             audience: cfg.audience.clone(),
+            prefix: cfg.routes.prefix.clone(),
+            login_page: cfg.routes.login_page.clone(),
+            change_password_page: cfg.routes.change_password_page.clone(),
+            min_password_length: cfg.min_password_length,
             rate_limiter: RefCell::new(RateLimiter::with_limits(
                 cfg.rate_limit_max_attempts,
                 cfg.rate_limit_window_secs,
             )),
+            account_lock_max_attempts: cfg.account_lock_max_attempts,
+            account_lock_secs: cfg.account_lock_secs,
         },
         db,
     ))
@@ -318,7 +368,10 @@ fn main() -> Result<()> {
     // verify-only key load and the read-only database open, so a check-only
     // process starts without the private key it never uses.
     let bind = bind_from_args();
-    let mut site = Site::load_deferring_dump("m6-auth-server", &ROUTES, &[], &NoTemplates);
+    let routes =
+        Routes::load(&config_path_from_args()).unwrap_or_else(|e| fail("reading [routes]", e));
+    let code = build_routes(&routes);
+    let mut site = Site::load_deferring_dump("m6-auth-server", &code, &[], &NoTemplates);
     let (cfg, keys) =
         load_config(&site, bind).unwrap_or_else(|e| fail("building the auth state", e));
 
@@ -326,7 +379,7 @@ fn main() -> Result<()> {
     // start reads and before the database is opened or either socket is
     // bound. One config path, so the dump cannot accept what the start refuses.
     if site.dump_requested() {
-        std::process::exit(site.dump(&ROUTES, &[]));
+        std::process::exit(site.dump(&code, &[]));
     }
 
     m6_core::alloc::reserve(site.limits().get(&m6_core::limits::HEAP_RESERVE).start());
@@ -618,7 +671,15 @@ fn main() -> Result<()> {
                     }
                     let conn = conns.get_mut(k);
                     let was = conn.interest();
-                    match turn(conn, &mut retries[k], &mut site, &state, &db, conn_sides[k]) {
+                    match turn(
+                        conn,
+                        &mut retries[k],
+                        &mut site,
+                        &state,
+                        &db,
+                        conn_sides[k],
+                        &code,
+                    ) {
                         Ok(true) => {
                             touch_retry(&mut busy_timeouts, &retries, k);
                             after_turn(
@@ -687,7 +748,7 @@ fn main() -> Result<()> {
                 }
                 Err(_) => {
                     m6_core::log::warn!(
-                        route = ROUTES[retry.route].pattern,
+                        route = code[retry.route].pattern,
                         "database still locked after a second"
                     );
                     busy_response()
@@ -698,7 +759,15 @@ fn main() -> Result<()> {
             // makes it writable: a partial flush must re-register the interest.
             let was = conn.interest();
             conn.respond_response(response);
-            match turn(conn, &mut retries[k], &mut site, &state, &db, conn_sides[k]) {
+            match turn(
+                conn,
+                &mut retries[k],
+                &mut site,
+                &state,
+                &db,
+                conn_sides[k],
+                &code,
+            ) {
                 Ok(true) => {
                     touch_retry(&mut busy_timeouts, &retries, k);
                     after_turn(&poll, &mut conns, &mut deadlines, read_timeout, k, was, now)?;
@@ -815,6 +884,7 @@ fn turn(
     state: &AppState,
     db: &m6_auth::Db,
     side: Side,
+    code: &[CodeRoute],
 ) -> io::Result<bool> {
     loop {
         // Write what is owed before reading anything. A read here would let
@@ -838,7 +908,7 @@ fn turn(
             Read::Request(head) => {
                 // The reserved path is answered by `Site` before routing, so
                 // the side test in `run_route` never sees it. It belongs to
-                // the login side like the four login routes, and a check-only
+                // the login side like the five login routes, and a check-only
                 // process serves `/check` and nothing else: without this, a
                 // peer of the check socket can post `/genid` and make the
                 // process run its start path again.
@@ -849,8 +919,8 @@ fn turn(
                 };
                 let response = match handled {
                     Handled::Done(response) => response,
-                    // This service's four routes, by the index they were given
-                    // to `Site::load` in.
+                    // This service's seven routes, by the index they were
+                    // given to `Site::load` in.
                     Handled::Code(index, req) => {
                         match run_route(index, &req, None, site, state, db, side) {
                             Ok(response) => response,
@@ -871,7 +941,7 @@ fn turn(
                     // the new Site in the loop's own binding, or keep serving
                     // the old one and answer the cause.
                     Handled::Reload(reload) => {
-                        let response = match site.reload(&ROUTES, &[], &NoTemplates) {
+                        let response = match site.reload(code, &[], &NoTemplates) {
                             Ok(next) => {
                                 *site = next;
                                 genid_ok()
@@ -941,7 +1011,9 @@ fn run_route(
         2 => handlers::dispatch_logout(req.raw(), state, db),
         3 => Ok(handlers::dispatch_public_key(state)),
         4 => Ok(handlers::dispatch_check(req.raw(), state, db)),
-        _ => unreachable!("ROUTES has five routes and Handled::Code carries one of their indexes"),
+        5 => handlers::dispatch_refresh_browser(req.raw(), state, db),
+        6 => handlers::dispatch_password(req.raw(), state, db, &peer_ip(req)),
+        _ => unreachable!("the seven code routes are the only Handled::Code indexes"),
     }?;
     Ok(site.finish(req, response.into()))
 }

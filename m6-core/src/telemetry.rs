@@ -841,7 +841,7 @@ pub const USER_AGENT_MAX_CHARS: usize = 160;
 /// and a cut path would read as the path the client sent. The user-agent sample
 /// uses it at [`USER_AGENT_MAX_CHARS`], and `m6-http`'s traffic window uses this
 /// same value for a path or user agent it cut, so the two marks cannot drift.
-pub const USER_AGENT_TRUNCATED: &str = "...";
+pub const USER_AGENT_TRUNCATED: &str = crate::log::TRUNCATED;
 
 /// Counts by key, busiest first, ties by key, at most `keep` of them, with
 /// each kept key copied once.
@@ -884,24 +884,7 @@ fn sample_user_agents<'a>(uas: impl IntoIterator<Item = &'a str>) -> Vec<String>
 /// writes these strings a line at a time. Unescaped, one agent can forge
 /// report lines around itself or hide the lines near it.
 fn reportable_user_agent(ua: &str) -> String {
-    // Measured in the characters a reader will see, so an escape counts as
-    // the several characters it prints and not as the one it came from.
-    let mut shown: Vec<char> = Vec::new();
-    for c in ua.chars() {
-        if c.is_control() {
-            shown.extend(c.escape_debug());
-        } else {
-            shown.push(c);
-        }
-        // One character past the cap is enough to know it is over, and the
-        // rest cannot be shown. The length past here is the client's choice.
-        if shown.len() > USER_AGENT_MAX_CHARS {
-            shown.truncate(USER_AGENT_MAX_CHARS - USER_AGENT_TRUNCATED.chars().count());
-            shown.extend(USER_AGENT_TRUNCATED.chars());
-            break;
-        }
-    }
-    shown.into_iter().collect()
+    crate::log::clean_log_field(ua, USER_AGENT_MAX_CHARS)
 }
 
 impl TrafficSummary {

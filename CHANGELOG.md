@@ -13,6 +13,11 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.19.0, 2026-12-02](#1190-2026-12-02)
+- [1.19.0-rc.3, 2026-11-30](#1190-rc3-2026-11-30)
+- [1.19.0-rc.2, 2026-11-30](#1190-rc2-2026-11-30)
+- [1.19.0-rc.1, 2026-11-30](#1190-rc1-2026-11-30)
+- [1.18.1, 2026-11-29](#1181-2026-11-29)
 - [1.18.0, 2026-11-29](#1180-2026-11-29)
 - [1.17.0, 2026-11-24](#1170-2026-11-24)
 - [1.15.0, 2026-10-29](#1150-2026-10-29)
@@ -37,6 +42,97 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.19.0, 2026-12-02
+
+**1.19.0-rc.3 released unchanged: configurable auth paths, a forced password change at first login, per-account login limits, the browser refresh flow, password input on stdin for `m6-auth-cli`, and request-derived values validated and escaped at every output.**
+
+The changes are the three release candidates below, read together: rc.1 added the configurable `[routes]` paths, the must-change-password flag, the OWASP-shaped audit log, the per-account lock and the refresh route; rc.2 added `m6-auth-cli --password-stdin`; rc.3 made a must-change login a normal session refused everywhere but the change page, and escaped every request-derived value at each output.
+
+### Migration
+
+- A deployment that moves the auth routes sets `[routes] prefix` and `[routes] login_page` in m6-auth-server and the same values in m6-http's `[auth] login_page`, `refresh_path` and `change_password_page`. The defaults keep the old `/auth/*` and `/login` paths, so a deployment that sets nothing changes nothing.
+
+### Verified
+
+- The code is the rc.3 commit, unchanged. Each change carries the tests its candidate names, and the full CI set passed on the rc.3 pull request.
+- A website ran rc.3 on a three-node staging fleet (an origin, a cache node and a monitor) from 2026-11-30 to 2026-12-02: deploys from scratch ended with every check passing, including signed-in admin pages through the configured auth prefix, the forced password change, sign-out and the refresh redirect.
+
+## 1.19.0-rc.3, 2026-11-30
+
+**A must-change login gets a normal session, with every protected route refused until the password changes, and every request-derived value is validated and escaped at each output.**
+
+### Changed
+
+- **A must-change login issues a normal session, not a change-password token (#394).**
+  A login with the flag issues a normal session and refresh token, and redirects a browser to `[routes] change_password_page` (default `/change-password`).
+  `POST /check` refuses that session with 403 `password_change_required` on every protected route except the one whose `require` is `password-change`, so the browser can reach only the change page until the password changes.
+  The edge sends a refused browser to `[auth] change_password_page`, and an API client gets the 403.
+  `POST /auth/password` takes a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
+  Verified by `m6-auth-server/tests/must_change_password.rs` and `m6-http/tests/auth_password_change.rs`, which drive the flag-set login, the refusal and the `password-change` allow at `/check`, the browser redirect to the change page and the 403 for an API client, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
+
+### Security
+
+- **Every request-derived value is treated as untrusted at each output (#384).** `clean_log_field` escapes only control and invisible format characters, in `escape_debug` form with the backslash escaped and invalid UTF-8 bytes as `\xHH`, so a log value round-trips to the exact bytes. m6-redirect refuses control characters and spaces in redirect URLs, m6-log's JSON escaper escapes DEL, and m6-http uses the shared `url_encode_path`. Each has a hostile-input test.
+
+## 1.19.0-rc.2, 2026-11-30
+
+**`m6-auth-cli` reads a password from standard input, so a deploy can create a user without a terminal.**
+
+### Added
+
+- **`m6-auth-cli` reads a password from stdin with `--password-stdin`.** `user add` and `user passwd` take `--password-stdin`, which reads one line from standard input and strips the trailing newline, the way `docker login --password-stdin` does. The line is never echoed or logged, so a script pipes the password in without it reaching the process arguments, the shell history or `ps`. An empty line is refused, and the flag is mutually exclusive with `--password` and with the interactive prompt. Verified by `m6-auth-cli/tests/integration.rs`, which creates a user from a piped password and logs in with it, sets a password from stdin and logs in with it, refuses an empty line, and refuses `--password` combined with `--password-stdin`.
+
+## 1.19.0-rc.1, 2026-11-30
+
+**The auth server's paths are configurable, the login path is hardened, a flagged account must change its password at first login, and every auth event is audited with sanitised fields.**
+
+### Added
+
+- **`m6-auth-server` route paths and login page are configurable.**
+  The four login routes were fixed at `/auth/*`, and the login redirects were fixed at `/login`.
+  The config now takes `[routes] prefix` (default `/auth`) and `[routes] login_page` (default `/login`), and the routes, the login and refresh redirects and the refresh cookie `Path` follow them.
+  A website might want its login away from paths scanners probe, and the defaults keep the old paths.
+  A value that does not start with `/`, ends with `/`, or carries a `?`, `#` or control character stops the start with exit 2 and names the setting.
+  Verified by `m6-auth-server/tests/routes_config.rs`, which runs the service on a custom prefix and login page and asserts the configured paths answer, the old paths 404, the redirects and cookie name the configured values, and the invalid values stop the start.
+
+- **A first login can be made to change the password.**
+  `m6-auth-cli user add --must-change-password` sets the `must_change_password` flag.
+  A login with the flag issues a short five-minute change-password token instead of a session, redirects to `[routes] change_password_page` (default `/change-password`), and the token is refused at `/check`.
+  `POST /auth/password` accepts the change token or a normal session, checks the current password against both failure limits, checks the new password against `[password] min_password_length` (default 12), the confirm field and the current password, then sets it, revokes every refresh token and issues a normal session and refresh token.
+  Verified by `m6-auth-server/tests/must_change_password.rs`, which drives the flag-set login, the token refusal at `/check`, a good change, a wrong current password, invalid new passwords, a normal session and the configured values.
+
+- **The auth audit log follows the OWASP Logging Cheat Sheet.**
+  A login or password-change failure now logs the username (cleaned by m6-core's `clean_log_field`: control characters escaped and the value cut to 64 characters) and `known_user`, whether the username names a real account, without changing the answer.
+  The failure that reaches the maximum logs `account locked`, and every later attempt while locked logs `login refused, account locked`.
+  A browser logout logs the user it revokes, and `m6-auth-cli user passwd` and `user unlock` each record one audit line.
+  Passwords and tokens are never logged.
+  Verified by `m6-core`'s `clean_log_field` unit tests and `m6-auth-server/tests/must_change_password.rs`, which assert the log fields for a hostile username, the lock, the refusal, the password-change failure and the logout user.
+
+### Security
+
+- **Redirect targets are validated more strictly.** `is_same_origin_path` now refuses any byte below 0x21 and 0x7f, so a `next` value cannot smuggle a control character or a space that a browser strips into an off-site `Location`. The success `Location` is percent-encoded like the failure path, and the response writer refuses a header value carrying CR, LF or NUL.
+- **An API token ends at the next check after `token revoke`.** `POST /check` now reads the `api_tokens` table for an API token and refuses one whose row is gone, the same shape `refresh_token_verify` gives a refresh token.
+- **A browser logout ends the refresh token.** The refresh cookie's `Path` is now the configured prefix, so a browser sends it to logout and the handler revokes the row it names. `user passwd` also revokes every refresh token of that user after the password changes.
+- **A failed login is limited per account as well as per address.** Five consecutive failures on one username lock that account for 24 hours by default, whatever address each failure came from. A locked account answers like a wrong password, so the lock is not revealed. The lock lives in the auth database and survives a restart, and `m6-auth-cli user unlock <username>` clears it. The failure count and the lock length are `[rate_limit] account_max_attempts` and `account_lock_secs`.
+
+### Fixed
+
+- **The browser refresh flow works end to end.** `GET /auth/refresh` is now a route: the edge redirects a browser whose session expired to `refresh_path?next=<page>`, and the route sets a new session cookie and returns to `next`.
+- **m6-http's browser redirect honours the configured paths.** `[auth] login_page` and `[auth] refresh_path` (defaulting to `/login` and `/auth/refresh`) replace the hard-coded paths in the two 401 redirects.
+- **The auth-check test fixture answers on a worker that is already waiting.** The old fixture answered each check from a thread the test spawned for the request, which could miss m6-http's 50 ms `POST /check` deadline under a parallel workspace run and turn an expected 401 or redirect into a 503. The fixture now uses the warm `SharedCheck` test authority, and a new test pins that it answers before the first request.
+
+## 1.18.1, 2026-11-29
+
+**Example and test data no longer name a real deployment.**
+The example node names in the m6-http docs, its registration and purge tests, and the time-zone examples in m6-platform were a real deployment's. They are now generic names, and a repo-wide test fails on any tracked file that holds a deployment's node names or time-zone cities.
+
+### Fixed
+
+- **Example node names and time zones are generic.**
+  m6-http's docs and tests and m6-platform's time-zone examples use the generic edge names and a neutral time zone.
+- **A repo-wide gate keeps them generic.**
+  `m6-http/tests/no_site_names.rs` scans every tracked file for a deployment's node names and time-zone cities and fails on a match, so a specific name cannot come back in a later change.
 
 ## 1.18.0, 2026-11-29
 

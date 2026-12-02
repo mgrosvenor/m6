@@ -9,6 +9,8 @@ struct RawConfig {
     tokens: Option<TokensConfig>,
     keys: KeysConfig,
     rate_limit: Option<RateLimitConfig>,
+    routes: Option<RawRoutesConfig>,
+    password: Option<PasswordConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +35,102 @@ struct KeysConfig {
     public_key: String,
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct RawRoutesConfig {
+    prefix: Option<String>,
+    login_page: Option<String>,
+    change_password_page: Option<String>,
+}
+
+/// `[password]` — the only rule for a new password.
+#[derive(Debug, Deserialize)]
+struct PasswordConfig {
+    min_password_length: Option<u32>,
+}
+
+/// `[routes]` — the paths this service serves and the pages it redirects to.
+/// All have defaults, so an existing config keeps today's paths.
+#[derive(Debug, Clone)]
+pub struct Routes {
+    /// The prefix of the login routes: `{prefix}/login`, `{prefix}/refresh`,
+    /// `{prefix}/logout`, `{prefix}/password` and `{prefix}/public-key`. The
+    /// check route is not under it.
+    pub prefix: String,
+    /// The page a failed login and a failed browser refresh redirect to.
+    pub login_page: String,
+    /// The page a login whose account must change its password first, and a
+    /// failed password change, redirect to.
+    pub change_password_page: String,
+}
+
+impl Routes {
+    pub const DEFAULT_PREFIX: &str = "/auth";
+    pub const DEFAULT_LOGIN_PAGE: &str = "/login";
+    pub const DEFAULT_CHANGE_PASSWORD_PAGE: &str = "/change-password";
+
+    /// Read `[routes]` alone, before the full config load. The route table the
+    /// service serves is built from the prefix, and `Site::load_deferring_dump`
+    /// needs that table before the rest of the config is read.
+    pub fn load(config_path: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct RoutesFile {
+            routes: Option<RawRoutesConfig>,
+        }
+        let text = std::fs::read_to_string(config_path)
+            .with_context(|| format!("reading config: {}", config_path.display()))?;
+        let file: RoutesFile = toml::from_str(&text)
+            .with_context(|| format!("parsing TOML: {}", config_path.display()))?;
+        Self::from_raw(file.routes)
+    }
+
+    fn from_raw(raw: Option<RawRoutesConfig>) -> Result<Self> {
+        let raw = raw.unwrap_or_default();
+        Ok(Routes {
+            prefix: validate_route_path(
+                "[routes] prefix",
+                raw.prefix
+                    .unwrap_or_else(|| Self::DEFAULT_PREFIX.to_string()),
+            )?,
+            login_page: validate_route_path(
+                "[routes] login_page",
+                raw.login_page
+                    .unwrap_or_else(|| Self::DEFAULT_LOGIN_PAGE.to_string()),
+            )?,
+            change_password_page: validate_route_path(
+                "[routes] change_password_page",
+                raw.change_password_page
+                    .unwrap_or_else(|| Self::DEFAULT_CHANGE_PASSWORD_PAGE.to_string()),
+            )?,
+        })
+    }
+}
+
+/// A path a route or a redirect uses. It must start with `/`, not end with
+/// `/`, and carry no `?`, `#` or control character. A path that breaks these
+/// would not match what a browser sends, or could smuggle a query or a
+/// fragment into a redirect this service writes.
+fn validate_route_path(setting: &str, value: String) -> Result<String> {
+    if !value.starts_with('/') {
+        return Err(anyhow!("{setting}: must start with \"/\": got \"{value}\""));
+    }
+    if value.ends_with('/') {
+        return Err(anyhow!(
+            "{setting}: must not end with \"/\": got \"{value}\""
+        ));
+    }
+    if value.contains('?') || value.contains('#') {
+        return Err(anyhow!(
+            "{setting}: must not contain \"?\" or \"#\": got \"{value}\""
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(anyhow!(
+            "{setting}: must not contain a control character: got \"{value}\""
+        ));
+    }
+    Ok(value)
+}
+
 /// `[rate_limit]` — the login throttle, in the config rather than hard-coded.
 ///
 /// It was two `const`s in `rate_limit.rs`, which meant a deployment that needed
@@ -42,7 +140,19 @@ struct KeysConfig {
 struct RateLimitConfig {
     max_attempts: Option<u32>,
     window_secs: Option<u64>,
+    account_max_attempts: Option<u32>,
+    account_lock_secs: Option<u64>,
 }
+
+/// The account lock's two defaults: five consecutive failures lock the account
+/// for 24 hours. The lock lives in the auth database, so a restart forgets
+/// nothing, and it ends only when the time passes, a login succeeds after that,
+/// or `m6-auth-cli user unlock` clears it.
+pub const DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS: u32 = 5;
+pub const DEFAULT_ACCOUNT_LOCK_SECS: u64 = 86_400;
+/// The smallest number of characters a new password may have, per NIST
+/// 800-63B. No composition rule beyond length is applied.
+pub const DEFAULT_MIN_PASSWORD_LENGTH: u32 = 12;
 
 /// Parsed and validated auth server configuration.
 /// `[log]` is deliberately absent: `m6_core::site` resolves it for every
@@ -65,6 +175,14 @@ pub struct AuthConfig {
     /// Failed logins allowed per IP per `rate_limit_window_secs`.
     pub rate_limit_max_attempts: u32,
     pub rate_limit_window_secs: u64,
+    /// Consecutive failures that lock an account, and how long the lock lasts.
+    /// The lock is keyed by username and stored in the auth database, so it
+    /// survives a restart, unlike the per-IP budget.
+    pub account_lock_max_attempts: u32,
+    pub account_lock_secs: u64,
+    /// The smallest number of characters a new password may have.
+    pub min_password_length: u32,
+    pub routes: Routes,
 }
 
 impl AuthConfig {
@@ -125,6 +243,8 @@ impl AuthConfig {
         let rl = raw.rate_limit.unwrap_or(RateLimitConfig {
             max_attempts: None,
             window_secs: None,
+            account_max_attempts: None,
+            account_lock_secs: None,
         });
         let rate_limit_max_attempts = rl
             .max_attempts
@@ -132,6 +252,17 @@ impl AuthConfig {
         let rate_limit_window_secs = rl
             .window_secs
             .unwrap_or(crate::rate_limit::DEFAULT_WINDOW_SECS);
+        let account_lock_max_attempts = rl
+            .account_max_attempts
+            .unwrap_or(DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS);
+        let account_lock_secs = rl.account_lock_secs.unwrap_or(DEFAULT_ACCOUNT_LOCK_SECS);
+
+        let routes = Routes::from_raw(raw.routes)?;
+
+        let min_password_length = raw
+            .password
+            .and_then(|p| p.min_password_length)
+            .unwrap_or(DEFAULT_MIN_PASSWORD_LENGTH);
 
         Ok(AuthConfig {
             db_path,
@@ -143,6 +274,10 @@ impl AuthConfig {
             public_key_path,
             rate_limit_max_attempts,
             rate_limit_window_secs,
+            account_lock_max_attempts,
+            account_lock_secs,
+            min_password_length,
+            routes,
         })
     }
 }

@@ -4,10 +4,10 @@ use serde::{Deserialize, Serialize};
 
 /// The kind of token, which the header's `typ` names.
 ///
-/// Every decoder requires the value, and the three kinds have three values, so a
-/// refresh token presented at the check route is refused before its claims are
-/// read. RFC 9068 gives the access token `at+jwt`. The other two are m6's own
-/// names, and a value outside these three, including the library's default
+/// Every decoder requires the value, and the three kinds have three values, so
+/// a refresh token presented at the check route is refused before its claims
+/// are read. RFC 9068 gives the access token `at+jwt`. The other two are m6's
+/// own names, and a value outside these three, including the library's default
 /// `JWT`, is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -237,6 +237,22 @@ impl JwtEngine {
         };
         Ok((kind, data))
     }
+
+    /// Verify a normal session access token and nothing else.
+    ///
+    /// The signature, the algorithm, the issuer, the audience and the expiry
+    /// are checked by the engine, and the `typ` is checked here. An API token,
+    /// a refresh token and a token with no `typ` or `typ: JWT` are all `Err`,
+    /// so the password route cannot be driven by a credential that was never
+    /// a session.
+    pub fn decode_session(&self, token: &str) -> Result<TokenData<AccessClaims>> {
+        let data = jsonwebtoken::decode::<AccessClaims>(token, &self.decoding, &self.validation())
+            .map_err(|e| anyhow!("JWT decode error: {}", e))?;
+        match TokenKind::from_typ(data.header.typ.as_deref()) {
+            Some(TokenKind::Access) => Ok(data),
+            _ => Err(anyhow!("JWT typ {:?} is not at+jwt", data.header.typ)),
+        }
+    }
 }
 
 /// Hash a JWT string for storage.
@@ -344,6 +360,27 @@ mod tests {
             let header = jsonwebtoken::decode_header(token).expect("a header");
             assert_eq!(header.typ.as_deref(), Some(wanted), "wrong typ header");
         }
+    }
+
+    /// The password route takes a session access token alone: an API token and
+    /// a refresh token are refused, so the route cannot be driven by a
+    /// credential that was never a session.
+    #[test]
+    fn the_password_route_accepts_only_a_session_token() {
+        let engine = engine();
+        let access = engine.encode_access(&access_claims()).expect("access");
+        let api = engine.encode_api(&access_claims()).expect("api");
+        let refresh = engine.encode_refresh(&refresh_claims()).expect("refresh");
+
+        assert!(engine.decode_session(&access).is_ok());
+        assert!(
+            engine.decode_session(&api).is_err(),
+            "an API token was accepted for a password change"
+        );
+        assert!(
+            engine.decode_session(&refresh).is_err(),
+            "a refresh token was accepted for a password change"
+        );
     }
 
     /// An access token and an API token are the shapes the check route accepts,

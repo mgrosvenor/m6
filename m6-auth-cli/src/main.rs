@@ -1,8 +1,9 @@
 use anyhow::{bail, Context, Result};
 use m6_auth::{
     jwt::{hash_token, now_secs, AccessClaims, JwtEngine},
-    Db,
+    Db, LOG_USERNAME_MAX_CHARS,
 };
+use m6_core::log::{clean_log_field, info};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process;
@@ -100,19 +101,49 @@ fn load_config(config_path: &str) -> Result<ParsedConfig> {
 
 // ── Password prompting ────────────────────────────────────────────────────────
 
-fn get_password(pw_flag: Option<&str>, confirm: bool) -> Result<String> {
-    if let Some(pw) = pw_flag {
-        return Ok(pw.to_string());
-    }
-    let pw = rpassword::prompt_password("Password: ").context("reading password")?;
-    if confirm {
-        let pw2 = rpassword::prompt_password("Confirm password: ")
-            .context("reading password confirmation")?;
-        if pw != pw2 {
-            bail!("passwords do not match");
+/// One password, from exactly one source: `--password`, `--password-stdin`
+/// or an interactive prompt. The three are mutually exclusive.
+fn get_password(pw_flag: Option<&str>, stdin_flag: bool, confirm: bool) -> Result<String> {
+    match (pw_flag, stdin_flag) {
+        (Some(_), true) => {
+            bail!("--password and --password-stdin are mutually exclusive");
+        }
+        (Some(pw), false) => Ok(pw.to_string()),
+        (None, true) => read_password_stdin(),
+        (None, false) => {
+            let pw = rpassword::prompt_password("Password: ").context("reading password")?;
+            if confirm {
+                let pw2 = rpassword::prompt_password("Confirm password: ")
+                    .context("reading password confirmation")?;
+                if pw != pw2 {
+                    bail!("passwords do not match");
+                }
+            }
+            Ok(pw)
         }
     }
-    Ok(pw)
+}
+
+/// Read one password line from stdin, the way `docker login --password-stdin`
+/// does. The pipe carries the password and its trailing newline, so the
+/// newline is the pipe's terminator, not part of the password. Strip `\n`
+/// then an optional `\r` (CRLF input). An empty line is refused, and the
+/// bytes are never written to stdout, stderr or the log.
+fn read_password_stdin() -> Result<String> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("reading password from stdin")?;
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    if line.is_empty() {
+        bail!("password from stdin is empty");
+    }
+    Ok(line)
 }
 
 // ── Output helpers ────────────────────────────────────────────────────────────
@@ -159,9 +190,10 @@ fn print_usage() {
     eprintln!();
     eprintln!("User commands:");
     eprintln!("  m6-auth-cli <config> user ls [--json]");
-    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw>]");
+    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw> | --password-stdin] [--must-change-password]");
     eprintln!("  m6-auth-cli <config> user del <username>");
-    eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw>]");
+    eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw> | --password-stdin]");
+    eprintln!("  m6-auth-cli <config> user unlock <username>");
     eprintln!("  m6-auth-cli <config> user roles <username> [--set <role>]... [--unset <role>]...");
     eprintln!();
     eprintln!("Group commands:");
@@ -238,14 +270,16 @@ fn cmd_user_ls(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_add(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user add <username> [--role <role>]... [--password <pw>]");
+        bail!("usage: user add <username> [--role <role>]... [--password <pw> | --password-stdin] [--must-change-password]");
     }
     let username = &args[0];
     let roles = collect_flag_values(args, "--role");
     let pw_flag = flag_value(args, "--password");
-    let password = get_password(pw_flag, true)?;
+    let pw_stdin = has_flag(args, "--password-stdin");
+    let password = get_password(pw_flag, pw_stdin, true)?;
+    let must_change = has_flag(args, "--must-change-password");
 
-    match db.user_create(username, &password, &roles) {
+    match db.user_create_with_must_change(username, &password, &roles, must_change) {
         Ok(_) => {
             eprintln!("user '{}' created", username);
             Ok(())
@@ -276,14 +310,25 @@ fn cmd_user_del(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user passwd <username> [--password <pw>]");
+        bail!("usage: user passwd <username> [--password <pw> | --password-stdin]");
     }
     let username = &args[0];
     let pw_flag = flag_value(args, "--password");
-    let password = get_password(pw_flag, true)?;
+    let pw_stdin = has_flag(args, "--password-stdin");
+    let password = get_password(pw_flag, pw_stdin, true)?;
 
     match db.user_set_password(username, &password) {
         Ok(()) => {
+            // A password change is the operator's gesture to end a believed
+            // stolen session, so every refresh token of that user goes with it.
+            // The user's id is what the token store is keyed by.
+            if let Some(user) = db.user_get(username)? {
+                db.refresh_tokens_revoke_all(&user.id)?;
+            }
+            info!(
+                username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+                "user password changed"
+            );
             eprintln!("password updated for '{}'", username);
             Ok(())
         }
@@ -292,6 +337,27 @@ fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// `user unlock` ends an account's lock and resets its failure count, the
+/// operator's manual way back in without waiting for the lock to expire.
+fn cmd_user_unlock(db: &Db, args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: user unlock <username>");
+    }
+    let username = &args[0];
+    // Name the error when the user does not exist, rather than silently
+    // deleting nothing.
+    if db.user_get(username)?.is_none() {
+        bail!("user '{}' not found", username);
+    }
+    db.account_lock_unlock(username)?;
+    info!(
+        username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+        "user unlocked"
+    );
+    eprintln!("user '{}' unlocked", username);
+    Ok(())
 }
 
 fn cmd_user_roles(db: &Db, args: &[String]) -> Result<()> {
@@ -569,7 +635,7 @@ fn cmd_token_revoke(db: &Db, args: &[String]) -> Result<()> {
     match db.api_token_revoke(token_id) {
         Ok(()) => {
             eprintln!(
-                "token '{}' revoked (note: token remains valid until its expiry date)",
+                "token '{}' revoked: it is refused at the next check",
                 token_id
             );
             Ok(())
@@ -624,6 +690,7 @@ fn run() -> Result<()> {
             "add" => cmd_user_add(&db, &rest)?,
             "del" => cmd_user_del(&db, &rest)?,
             "passwd" => cmd_user_passwd(&db, &rest)?,
+            "unlock" => cmd_user_unlock(&db, &rest)?,
             "roles" => cmd_user_roles(&db, &rest)?,
             other => {
                 eprintln!("error: unknown user command: {}", other);
@@ -694,7 +761,17 @@ fn main() {
     // and the subcommand are required. The auth list includes m6-auth.
     m6_core::version_flags!(m6_auth::build_info::linked());
 
-    match run() {
+    // Open the structured log on stdout so a security-relevant command (user
+    // passwd, user unlock) records its audit line.
+    if let Err(e) = m6_core::log::init(m6_core::log::Level::Info) {
+        eprintln!("error: opening the log: {e}");
+        process::exit(1);
+    }
+
+    let result = run();
+    let _ = m6_core::log::stop();
+
+    match result {
         Ok(()) => {}
         Err(e) => {
             let msg = e.to_string();

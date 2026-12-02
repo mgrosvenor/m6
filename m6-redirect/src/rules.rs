@@ -151,12 +151,12 @@ fn validate_item(item: &Item, i: usize) -> Result<(), String> {
     }
     if header_unsafe(&item.source_url) {
         return Err(format!(
-            "items[{i}].source_url contains a control character"
+            "items[{i}].source_url contains a control character or space"
         ));
     }
     if header_unsafe(&item.target_url) {
         return Err(format!(
-            "items[{i}].target_url contains a control character"
+            "items[{i}].target_url contains a control character or space"
         ));
     }
     if !matches!(item.status_code, 301 | 302 | 307 | 308) {
@@ -172,11 +172,14 @@ fn validate_item(item: &Item, i: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// A `\r` or `\n` in either URL would escape the `Location` header this engine
-/// writes, so the two bytes that matter are refused. A control character in a
-/// list is a broken list, not something to sanitise silently.
+/// A control character or a space in either URL is refused. A CR or LF would
+/// escape the `Location` header this engine writes; the rest are refused
+/// because none of them belongs in a URL at all (a URL percent-encodes them),
+/// and the conservative rule is the same one `is_same_origin_path` applies:
+/// reject any byte below 0x21 and DEL. A list carrying one is a broken list,
+/// not something to sanitise silently.
 fn header_unsafe(s: &str) -> bool {
-    s.chars().any(|c| c == '\r' || c == '\n')
+    s.bytes().any(|b| b < 0x21 || b == 0x7f)
 }
 
 /// The lookup key of one `source_url`: lowercased host plus the path, with the
@@ -285,6 +288,39 @@ mod tests {
     fn a_crlf_in_a_target_url_is_refused() {
         let body =
             r#"{"items": [{"source_url": "e.com/r/x", "target_url": "https://e/\r\nX-Evil: 1"}]}"#;
+        assert!(Rules::parse(body.as_bytes()).is_err());
+    }
+
+    /// Every control character is refused, not only CR and LF, because any of
+    /// them is invalid in a URL and would be written into a `Location` header
+    /// value. A tab, NUL, DEL or ESC must be rejected the same way CR/LF is.
+    #[test]
+    fn a_tab_in_a_target_url_is_refused() {
+        let body = r#"{"items": [{"source_url": "e.com/r/x", "target_url": "https://e/\toops"}]}"#;
+        assert!(Rules::parse(body.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_nul_in_a_source_url_is_refused() {
+        let body = r#"{"items": [{"source_url": "e.com/r/\u0000x", "target_url": "https://e/"}]}"#;
+        assert!(Rules::parse(body.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_del_in_a_target_url_is_refused() {
+        let body = r#"{"items": [{"source_url": "e.com/r/x", "target_url": "https://e/\u007f"}]}"#;
+        assert!(Rules::parse(body.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn an_escape_in_a_source_url_is_refused() {
+        let body = r#"{"items": [{"source_url": "e.com/r/\u001bx", "target_url": "https://e/"}]}"#;
+        assert!(Rules::parse(body.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_space_in_a_target_url_is_refused() {
+        let body = r#"{"items": [{"source_url": "e.com/r/x", "target_url": "https://e/a b"}]}"#;
         assert!(Rules::parse(body.as_bytes()).is_err());
     }
 

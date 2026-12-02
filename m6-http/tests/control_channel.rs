@@ -68,7 +68,7 @@ fn start_cache(dir: &std::path::Path, origin_h2c: &str, origin_control: &str) ->
         dir.join("system.toml"),
         format!(
             "[server]\nbind = \"{tls}\"\ntls_cert = \"{cert_path}\"\ntls_key = \"{key_path}\"\n\n\
-             [node]\nname = \"lon\"\n\n[registration]\norigin = \"{control}\"\n",
+             [node]\nname = \"edge-a\"\n\n[registration]\norigin = \"{control}\"\n",
             tls = tls.addr(),
             control = origin_control,
             cert_path = dir.join("cert.pem").display(),
@@ -113,7 +113,7 @@ fn a_peer_in_internal_peers_registers_and_gets_the_counter() {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    stream.write_all(b"REGISTER lon 0\n").unwrap();
+    stream.write_all(b"REGISTER edge-a 0\n").unwrap();
     let mut buf = Vec::new();
     let _ = stream.read_to_end(&mut buf);
     let answer = String::from_utf8_lossy(&buf);
@@ -238,7 +238,7 @@ fn a_cache_node_whose_connection_closes_registers_again() {
     };
 
     let (mut first, line) = read_register(accept(&listener));
-    assert!(line.starts_with("REGISTER lon "), "got {line:?}");
+    assert!(line.starts_with("REGISTER edge-a "), "got {line:?}");
     first.write_all(b"COUNTER 0\n").unwrap();
 
     // The origin closes the connection. The cache sees the close, serves held
@@ -247,7 +247,7 @@ fn a_cache_node_whose_connection_closes_registers_again() {
     drop(first);
     let (_second, line) = read_register(accept(&listener));
     assert!(
-        line.starts_with("REGISTER lon "),
+        line.starts_with("REGISTER edge-a "),
         "the cache must register again after its connection closed, got {line:?}; log:\n{}",
         cache.output()
     );

@@ -33,25 +33,28 @@ Section 2 begins with what the service owns.
 
 ## 2. The service
 
-`m6-auth-server` owns five routes on two Unix sockets: login, refresh, logout and the public key on the primary socket, and check on the check socket.
-Table 1 gives them.
-Take from it that every route is a literal path, so the service has no route configuration.
+`m6-auth-server` owns seven routes on two Unix sockets: login, refresh (as POST and as GET), logout, the password change and the public key on the primary socket, and check on the check socket.
+Table 1 gives them with the default paths.
+The six primary paths begin with the configured `[routes] prefix`, which defaults to `/auth`, and `/check` is fixed. Refresh is one path served under two methods, POST and GET.
+Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the configured pages control.
 
 | method | path | listener | what it does | success |
 |---|---|---|---|---|
-| `POST` | `/auth/login` | primary | checks a password and issues an access token and a refresh token | 302 with cookies for a form client, 200 with JSON for a JSON client |
-| `POST` | `/auth/refresh` | primary | issues a new access token from a refresh token | 302 with a session cookie for a form client, 200 with JSON for a JSON client |
-| `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens on the bearer path | 302 for the browser path, 204 for the bearer path |
+| `POST` | `/auth/login` | primary | checks a password and issues a session and refresh token | 302 with cookies for a form client, 200 with JSON for a JSON client |
+| `POST` | `/auth/refresh` | primary | issues a new access token from a refresh token | 200 with JSON for a bearer client |
+| `GET` | `/auth/refresh` | primary | the browser refresh: issues a new session cookie and returns to `next` | 302 with a session cookie |
+| `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens | 302 for the browser path, 204 for the bearer path |
+| `POST` | `/auth/password` | primary | changes the password and issues a normal session | 302 with cookies |
 | `GET` | `/auth/public-key` | primary | returns the current public key | 200 with a PEM body |
 | `POST` | `/check` | check | reads the current identity for an access token from the database | 200 with identity JSON |
 
-**Table 1: the five routes, the listener each answers on, what each does, and what success returns.**
+**Table 1: the seven routes, the listener each answers on, what each does, and what success returns.**
 
-A `GET` on login, refresh or logout matches no route.
+A `GET` on login or logout matches no route.
 
 ### 2.1. The two listeners
 
-The primary socket serves the four login routes.
+The primary socket serves the six login routes.
 The check socket serves `/check`.
 A route requested on the other socket answers 404, and `POST /genid` on the check socket answers 404.
 
@@ -96,7 +99,7 @@ Take from it that the two positional arguments are required and every flag is op
 | `--dump-config` | prints the site directory, config paths, socket, server settings and routes, validates the auth tables and the key files, then exits |
 | `--version` or `-V` | prints the tag form, `v1.16.0-rc.1`, then exits |
 | `--version-full` | prints one `<crate> - <full SemVer>` line per m6 crate in the binary, starting with `m6-auth-server`, then exits |
-| `--login-only` | binds the primary socket and serves the four login routes |
+| `--login-only` | binds the primary socket and serves the six login routes |
 | `--check-only` | binds the check socket and serves `/check` |
 
 **Table 2: the two positional arguments and the flags.**
@@ -116,7 +119,7 @@ Section 11.3 lists the lines this service adds to core's lifecycle lines.
 
 The service's own configuration is one *TOML* (Tom's Obvious, Minimal Language) file.
 Table 3 gives its keys, including the two *PEM* (Privacy-Enhanced Mail) key paths.
-Take from it that `[storage]` and `[keys]` are the required sections, that the issuer must come from the config or from `[site] domain`, and that the lifetimes, audience and rate limit have defaults.
+Take from it that `[storage]` and `[keys]` are the required sections, that the issuer must come from the config or from `[site] domain`, and that the lifetimes, audience, rate limit and route paths have defaults.
 
 | section | key | type | default | notes |
 |---|---|---|---|---|
@@ -129,11 +132,21 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[keys]` | `public_key` | string | required | path to the PEM public key, absolute |
 | `[rate_limit]` | `max_attempts` | integer | `5` | failed logins allowed per address per window |
 | `[rate_limit]` | `window_secs` | integer | `900` | length of the failure window in seconds |
+| `[rate_limit]` | `account_max_attempts` | integer | `5` | consecutive failures that lock an account |
+| `[rate_limit]` | `account_lock_secs` | integer | `86400` | how long an account lock lasts, in seconds |
+| `[routes]` | `prefix` | string | `/auth` | the prefix of the six login routes, which answer at `<prefix>/login`, `<prefix>/refresh`, `<prefix>/logout`, `<prefix>/password` and `<prefix>/public-key` |
+| `[routes]` | `login_page` | string | `/login` | the page a failed login and a failed browser refresh redirect to |
+| `[routes]` | `change_password_page` | string | `/change-password` | the page a forced password change and a failed change redirect to |
+| `[password]` | `min_password_length` | integer | `12` | the smallest number of characters a new password may have |
 
 **Table 3: the config keys and their defaults.**
 
-Every path in this file is absolute.
-A relative path stops the service at startup with exit 2, and the error names the setting (`secret_path`, `m6-core/src/config.rs:553`).
+The `[storage]` and `[keys]` paths in this file are absolute.
+A relative filesystem path stops the service at startup with exit 2, and the error names the setting (`secret_path`, `m6-core/src/config.rs:553`).
+
+A `[routes]` value is a URL path, not a filesystem path.
+It must start with `/`, not end with `/`, and carry no `?`, `#` or control character.
+A value that breaks these stops the start with exit 2 and names the setting, `[routes] prefix`, `[routes] login_page` or `[routes] change_password_page`.
 
 The `issuer` falls back to `[site] domain` in the `site.toml` that the optional `site_toml` key names.
 When neither the config nor that file names one, the start stops with exit 2 and the error names `[tokens] issuer`.
@@ -165,6 +178,20 @@ public_key  = "/run/credentials/m6-auth-login.service/auth.pub"
 max_attempts = 5                  # failed logins per address
 window_secs  = 900                # 15 minutes
 ```
+
+The `[routes]` table is optional, and a deployment that keeps the default paths omits it.
+A website that wants its login away from paths scanners probe sets all three:
+
+```toml
+[routes]
+prefix              = "/members"
+login_page          = "/members/sign-in"
+change_password_page = "/members/change-password"
+```
+
+The prefix replaces `/auth` in the six login routes, and the login page replaces `/login` in the login and refresh redirects. The change-password page replaces `/change-password` in the forced-change and password-change redirects.
+`min_password_length` is the only rule a new password must satisfy, and it defaults to 12 characters.
+Section 7 gives the matching `[[route]]` entries the site config needs.
 
 `m6-user-guide.md` section 7.2 sets out the `LoadCredential` and `StateDirectory` lines that supply the keys and the database directory.
 The check unit's config at `/etc/m6/check/m6-auth.conf` is this file with `private_key` removed and the login unit name in `public_key` replaced by the check unit name.
@@ -224,7 +251,7 @@ Section 5 turns to the HTTP API, where these keys produce tokens.
 
 ## 5. HTTP API
 
-The service's *API* (application programming interface) is the five routes of Table 1 over *HTTP* (Hypertext Transfer Protocol).
+The service's *API* (application programming interface) is the seven routes of Table 1 over *HTTP* (Hypertext Transfer Protocol).
 The content type of a login or refresh request decides the response shape.
 This section gives each route's request and response, beginning with login.
 
@@ -242,16 +269,17 @@ Take from it that both credential outcomes are redirects and a blocked address g
 | condition | status | body or headers |
 |---|---|---|
 | valid credentials | 302 | `Location: <next>`, `Set-Cookie: session=...`, `Set-Cookie: refresh=...` |
-| wrong username or password | 302 | `Location: /login?error=invalid&next=<encoded next>` |
+| wrong username or password | 302 | `Location: <login_page>?error=invalid&next=<encoded next>` |
 | blocked address | 429 | `Retry-After: <seconds left in the window>`, body `Too Many Requests` |
 
 **Table 4: the three form login outcomes.**
 
 Both cookies carry `HttpOnly`, `Secure` and `SameSite=Lax`.
 The session cookie has `Path=/` and `Max-Age=<access_ttl>`.
-The refresh cookie has `Path=/auth/refresh` and `Max-Age=<refresh_ttl>`.
-A `next` value passes when it starts with `/` and its second byte is neither `/` nor `\` (`is_same_origin_path`, `m6-core/src/http.rs:249`).
-A passing value is the `Location`, and `/` is the `Location` when `next` is absent or fails.
+The refresh cookie has `Path=<prefix>` and `Max-Age=<refresh_ttl>`, where `<prefix>` is `[routes] prefix`, so a browser sends it to every route under the prefix, including logout.
+A `next` value passes when it starts with `/` and carries no control byte, no space and no `0x7f` (`is_same_origin_path`, `m6-core/src/http.rs`).
+A passing value is the `Location`, percent-encoded as a path, and `/` is the `Location` when `next` is absent or fails.
+An account that is locked answers exactly like a wrong password, so the lock is not revealed (section 10).
 
 A *JSON* (JavaScript Object Notation) login sends `{"username": "...", "password": "..."}`.
 On success it answers 200 with the tokens in the body and sets no cookies.
@@ -268,18 +296,24 @@ Take from it that each outcome has its own status and error code.
 **Table 5: the four JSON login outcomes.**
 
 `expires_in` is `access_ttl` in seconds.
-A correct password clears the address's failure count and stores the refresh token's SHA-256 hash with an expiry of `now + refresh_ttl`.
+A correct password clears the address's failure count and the account's failure count, and stores the refresh token's SHA-256 hash with an expiry of `now + refresh_ttl`.
 The access token carries the user's groups and roles as they are at login.
+
+When the user's `must_change_password` flag is set, a correct login still issues a normal session and refresh token.
+The form login answers 302 to `<change_password_page>?next=<encoded next>` with the normal session and refresh cookies.
+The JSON login answers 200 with the normal `access_token`, `refresh_token` and `expires_in`.
+The flag shows up at `POST /check`: the service refuses the session on every route except the one the edge names `password-change` (section 5.5), so the browser can reach only the change page until section 5.6 changes the password.
+`m6-auth-cli user add --must-change-password` sets the flag, and a password change clears it.
 
 ### 5.2. Refresh
 
-`POST /auth/refresh` issues a new access token from a refresh token and leaves the refresh token valid.
-A browser sends the `refresh` cookie, and a JSON client sends `{"refresh_token": "..."}`.
+`POST /auth/refresh` issues a new access token from a bearer client's `{"refresh_token": "..."}` and leaves the refresh token valid.
+The browser refresh is a `GET` on the same path: it reads the `refresh` cookie, and the edge sends it there with `?next=<page>`.
 
 A browser refresh answers 302.
-On success the `Location` is the `Referer` when that value passes the same two-byte check as `next`, and `/` otherwise.
+On success the `Location` is the `next` value when it passes the same predicate as a login `next`, and `/` otherwise.
 The response sets a new session cookie.
-A missing, invalid or expired refresh token answers 302 to `/login`.
+A missing, invalid or expired refresh token answers 302 to the configured `login_page`.
 
 Table 6 gives the JSON refresh responses.
 Take from it that a failed refresh is a 401 and a malformed body is a 400.
@@ -299,10 +333,10 @@ Section 6 gives both token shapes.
 
 ### 5.3. Logout
 
-`POST /auth/logout` clears the browser's cookies, and a bearer request revokes refresh tokens.
+`POST /auth/logout` clears the browser's cookies and revokes refresh tokens.
 The browser path needs no valid session and answers 302 to `/` with both cookies cleared.
-A browser sends no `refresh` cookie to this path because that cookie's `Path` is `/auth/refresh`, so a browser logout revokes no refresh row and the refresh token stays valid until its `exp`.
-A JSON client sends `Authorization: Bearer <access token>`.
+The refresh cookie's `Path` is `<prefix>`, so a browser sends it to this route, and the service revokes the refresh row it names.
+A bearer client sends `Authorization: Bearer <access token>`.
 The service decodes the access token, deletes every refresh token of that user and answers 204.
 An invalid bearer token also gets 204 and revokes nothing.
 
@@ -325,6 +359,26 @@ A missing, invalid or expired token is 401 `{"error":"unauthorised"}`.
 A user who is absent from the database, including a deleted user, is the same 401.
 A locked database is 503 `{"error":"unavailable"}` at once, because m6-http's 50 ms deadline is shorter than this service's one-second deferral.
 The 401 refuses this request, and the 503 reports a database the service could not read.
+
+When the user's `must_change_password` flag is set, the service refuses the session with 403 `{"error":"password_change_required"}` on every route except the one the edge named `password-change` with its `X-Require: password-change` header.
+The edge sets that header only for a route whose own `require` is `password-change`, so a client cannot.
+A browser whose session is refused this way is sent to `[auth] change_password_page`; an API client gets the 403.
+
+### 5.6. Password change
+
+`POST /auth/password` changes the password for the identity named by the credential.
+It reads a form body with `current_password`, `new_password`, `new_password_confirm` and an optional `next`.
+The credential is the `session` cookie or an `Authorization: Bearer` token, and it must be a normal session token.
+A missing credential, a token of any other kind and a token for a deleted user answer 302 to the configured `login_page`.
+
+The route takes the current password first.
+A wrong `current_password` counts toward the per-address budget and the account lock exactly like a login, and a locked account is refused the same way, before the verify.
+The new password must be at least `min_password_length` characters, must match `new_password_confirm`, and must differ from `current_password`.
+No composition rule beyond the length applies, per NIST 800-63B.
+
+On success the service sets the new password, which clears the `must_change_password` flag, revokes every refresh token of the user, and issues a normal session and a refresh token.
+The answer is 302 to `next`, validated the same way as a login `next`, with the session and refresh cookies.
+A failure answers 302 to `<change_password_page>?error=<code>&next=<encoded next>` with a stable code: `invalid_current` for a wrong current password or a locked account, `too_short` when the new password is shorter than `min_password_length`, `mismatch` when the two new passwords differ, and `same_as_current` when the new password equals the current one.
 
 Section 6 gives the token contents these routes produce, and section 7 gives the m6-http checks that consume them.
 
@@ -393,15 +447,25 @@ backend = "m6-auth"
 [[route]]
 path = "/auth/refresh"
 backend = "m6-auth"
+
+[[route]]
+path = "/auth/password"
+backend = "m6-auth"
 ```
 
 The login glob matches the primary socket only, because the check socket's name begins with `check-`.
 The same login backend serves one process or two.
 
+The four `[[route]]` paths are the site's half of the auth prefix, and they match this service's `[routes] prefix`.
+A deployment that changes the prefix changes these site paths to match, so m6-http forwards `<prefix>/login`, `<prefix>/logout`, `<prefix>/refresh` and `<prefix>/password` to the auth backend.
+The login page and the change-password page the service redirects to are site routes too, normally templates served by m6-html, and their paths are the `[routes] login_page` and `[routes] change_password_page` values.
+The change-password page's route declares `require = "password-change"`, so the edge lets a must-change session reach it and nowhere else.
+m6-http's browser redirects name `[auth] login_page`, `[auth] refresh_path` and `[auth] change_password_page`, which default to `/login`, `/auth/refresh` and `/change-password`, so a deployment that moves the paths sets the same values on both sides.
+
 `[auth] backend` names the check backend.
 m6-http probes each member once at start: 401 or 503 passes, 404 stops the start, and a refused connection warns (`m6-http.md` startup step 8).
 A route with `require` sends one `POST /check` per protected request under a 50 ms deadline.
-No credential is 401 with no call, a 401 from this service is 401, an identity without the requirement is 403, and a check that cannot be made is 503 with `Retry-After: 1`.
+No credential is 401 with no call, a 401 from this service is 401, an identity without the requirement is 403, a 403 `password_change_required` sends a browser to `[auth] change_password_page` and an API client the 403, and a check that cannot be made is 503 with `Retry-After: 1`.
 
 The token sources, the `require` forms and the outcomes of a route with `require` are in [`m6-http.md`](m6-http.md) and [`m6-site-toml.md`](m6-site-toml.md).
 Section 8 shows what a backend receives.
@@ -437,22 +501,28 @@ The database path is the absolute `[storage] path`.
 A missing parent directory stops the start with exit 2, and the error names the setting and the directory.
 `m6-auth-cli` and a custom renderer use the same library and the same file, so a user created by the CLI is visible at the next login.
 
-Section 10 covers the one piece of state the service keeps in memory.
+Section 10 covers the two limits the login route applies: one by address, in memory, and one by account, in the database.
 
 ## 10. Rate limiting
 
-The login route limits failed passwords by client address.
-Table 3 gives the two `[rate_limit]` keys, and the defaults are 5 failures in 900 seconds.
-Take from it that both keys are configuration and a restart clears the counts.
+The login route limits failed passwords by client address and by account.
+Table 3 gives the four `[rate_limit]` keys.
+The per-address budget defaults to 5 failures in 900 seconds, and the per-account lock defaults to 5 consecutive failures locking the account for 86400 seconds.
+The address budget lives in memory and a restart clears it; the account lock lives in the auth database and a restart forgets nothing.
 
-`window_secs = 0` makes every count expire at once, which turns the throttle off.
+`window_secs = 0` makes every address count expire at once, which turns the address throttle off.
 
 Only a failed credential check counts.
-A correct password clears the address's count.
+A correct password clears the address's count and the account's count.
 A blocked address gets 429 with `Retry-After: <seconds left in the window>` before the password is checked.
 The value is the whole seconds until the window ends, rounded up, so it is never below the true wait and never above `window_secs`.
 The window is measured from the most recent failure, so five failures each inside the window use up the budget however long the series takes.
 A block lifts after `window_secs` with no further failure.
+
+The account lock is a second, separate limit: five consecutive failures on one username lock that account for `account_lock_secs`, whatever address each failure came from.
+A locked account is refused before the password is checked, and the answer is exactly the wrong-password answer, so the lock is not revealed.
+The lock ends when the time passes, when a login succeeds after that, or when `m6-auth-cli user unlock <username>` clears it by hand.
+The count lives in `account_locks`, so a restart does not clear it.
 
 The login listener is a Unix socket, so the service keys the count on the value of `X-Forwarded-For`, then `X-Real-IP`.
 When neither is present, the address is the string `unix`.
@@ -508,12 +578,22 @@ Take from it that every login attempt is recorded with the address and every fai
 | event | level | fields |
 |---|---|---|
 | login success | info | `username`, `ip` |
-| login failure | warn | `ip`, `reason` |
+| login failure | warn | `username`, `known_user`, `ip`, `reason` |
+| login requires a password change | info | `username`, `ip` |
+| password changed | info | `username`, `ip` |
+| password change failure | warn | `username`, `known_user`, `ip`, `reason` |
+| account locked | warn | `username`, `ip`, `lock_secs` |
+| login refused, account locked | warn | `username`, `ip` |
 | rate limit exceeded | warn | `ip` |
 | token refresh | info | `user_id` |
-| logout | info | `user_id` on the bearer path, none on the browser path |
+| logout | info | `user_id` |
 
 **Table 10: the log events this service adds to the core lifecycle lines.**
+
+A `username` in the log is the request's username, cleaned by [`m6-core`](m6-core-reference.md)'s `clean_log_field`: control characters become their escaped form and the value is cut to 64 characters on a character boundary, so one request writes one line and cannot forge a field.
+`known_user` is true when the username names an existing account, and the answer to the client is the same either way.
+The `account locked` line is written on the failure that reaches the maximum, and `login refused, account locked` on each later attempt while the account stays locked.
+No HTML escaping is done on these values: a page that later shows the log escapes them at render time.
 
 The service logs no password, token or key material.
 Its start-up record writes `<redacted>` for `[keys] private_key`, because the record's name rule treats any key holding `private_key` as a credential, even when its value is a path ([`m6-log.md`](m6-log.md) §9).
@@ -538,7 +618,7 @@ Section 13 lists the documents that cover the rest.
 ## 13. Summary and further reading
 
 `m6-auth-server` turns a password into an access token and a refresh token, and answers the current identity on `POST /check` for a protected route.
-It has five routes, one or two listeners, one config file and one SQLite database.
+It has seven routes, one or two listeners, one config file and one SQLite database.
 
 Table 11 gives the documents that own what this page leaves out.
 Take from it that each topic this page leaves out has one owning document.
