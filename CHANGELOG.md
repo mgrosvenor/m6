@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.19.0, 2026-12-02](#1190-2026-12-02)
 - [1.19.0-rc.3, 2026-11-30](#1190-rc3-2026-11-30)
 - [1.19.0-rc.2, 2026-11-30](#1190-rc2-2026-11-30)
 - [1.19.0-rc.1, 2026-11-30](#1190-rc1-2026-11-30)
@@ -41,6 +42,21 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.19.0, 2026-12-02
+
+**1.19.0-rc.3 released unchanged: configurable auth paths, a forced password change at first login, per-account login limits, the browser refresh flow, password input on stdin for `m6-auth-cli`, and request-derived values validated and escaped at every output.**
+
+The changes are the three release candidates below, read together: rc.1 added the configurable `[routes]` paths, the must-change-password flag, the OWASP-shaped audit log, the per-account lock and the refresh route; rc.2 added `m6-auth-cli --password-stdin`; rc.3 made a must-change login a normal session refused everywhere but the change page, and escaped every request-derived value at each output.
+
+### Migration
+
+- A deployment that moves the auth routes sets `[routes] prefix` and `[routes] login_page` in m6-auth-server and the same values in m6-http's `[auth] login_page`, `refresh_path` and `change_password_page`. The defaults keep the old `/auth/*` and `/login` paths, so a deployment that sets nothing changes nothing.
+
+### Verified
+
+- The code is the rc.3 commit, unchanged. Each change carries the tests its candidate names, and the full CI set passed on the rc.3 pull request.
+- A website ran rc.3 on a three-node staging fleet (an origin, a cache node and a monitor) from 2026-11-30 to 2026-12-02: deploys from scratch ended with every check passing, including signed-in admin pages through the configured auth prefix, the forced password change, sign-out and the refresh redirect.
 
 ## 1.19.0-rc.3, 2026-11-30
 
