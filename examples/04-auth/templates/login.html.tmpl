@@ -99,6 +99,20 @@
       return response.json();
     }
 
+    function creationOptions(json) {
+      if (!window.PublicKeyCredential || !PublicKeyCredential.parseCreationOptionsFromJSON) {
+        throw new Error('This browser does not support passkeys');
+      }
+      return PublicKeyCredential.parseCreationOptionsFromJSON(json);
+    }
+
+    function requestOptions(json) {
+      if (!window.PublicKeyCredential || !PublicKeyCredential.parseRequestOptionsFromJSON) {
+        throw new Error('This browser does not support passkeys');
+      }
+      return PublicKeyCredential.parseRequestOptionsFromJSON(json);
+    }
+
     document.getElementById('pk-signin').addEventListener('click', async () => {
       const status = document.getElementById('pk-signin-status');
       status.textContent = '';
@@ -108,7 +122,7 @@
           username,
           next: nextFromQuery(),
         });
-        const cred = await navigator.credentials.get({ publicKey: begin.options.publicKey });
+        const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.options.publicKey) });
         const finish = await postJson('/auth/passkey/authenticate/finish', {
           challenge_id: begin.challenge_id,
           credential: assertionToJson(cred),
@@ -127,7 +141,7 @@
           enrolment_code: document.getElementById('pk-code').value,
           name: document.getElementById('pk-name').value,
         });
-        const cred = await navigator.credentials.create({ publicKey: begin.options.publicKey });
+        const cred = await navigator.credentials.create({ publicKey: creationOptions(begin.options.publicKey) });
         await postJson('/auth/passkey/enrol/finish', {
           challenge_id: begin.challenge_id,
           credential: attestationToJson(cred),

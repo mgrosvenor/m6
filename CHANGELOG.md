@@ -129,6 +129,10 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   A browser's login POST then worked over HTTP/2 and was answered 403 over HTTP/3 on a cache node, because the origin's cross-site check compared the backend's default-domain `Host` against the browser's `Origin`.
   All three ingress paths now fill `Host` from `:authority` through the one function, so h1, h2 and h3 present the same `Host` to the backend, with and without a cache hop.
   Verified by `the_backend_receives_the_clients_host_on_all_three_protocols` and `the_backend_receives_the_clients_host_through_one_cache_hop` in `m6-http/tests/host_consistency.rs`.
+- **The example passkey scripts decode the options with the standard WebAuthn API.**
+  The `04-auth` `members` and `login` templates handed the server's creation and request options straight to `navigator.credentials.create` and `get`, where the `challenge`, `user.id` and credential ids arrive as base64url strings, so a real browser refused them and the ceremony never started.
+  The scripts now pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON` and `parseRequestOptionsFromJSON`, and show "This browser does not support passkeys" where the browser lacks those decoders.
+  Verified by a headless-browser walk that a website runs on its deploy: register a passkey, refuse a wrong second factor, sign in with the passkey and remove it again.
 
 ## 1.19.0, 2026-12-02
 

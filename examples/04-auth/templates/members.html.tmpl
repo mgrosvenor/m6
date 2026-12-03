@@ -69,6 +69,13 @@
       return response.json();
     }
 
+    function creationOptions(json) {
+      if (!window.PublicKeyCredential || !PublicKeyCredential.parseCreationOptionsFromJSON) {
+        throw new Error('This browser does not support passkeys');
+      }
+      return PublicKeyCredential.parseCreationOptionsFromJSON(json);
+    }
+
     document.getElementById('pk-register').addEventListener('click', async () => {
       const status = document.getElementById('pk-register-status');
       status.textContent = '';
@@ -79,7 +86,7 @@
           name,
           current_password,
         });
-        const cred = await navigator.credentials.create({ publicKey: begin.options.publicKey });
+        const cred = await navigator.credentials.create({ publicKey: creationOptions(begin.options.publicKey) });
         await postJson('/auth/passkey/register/finish', {
           challenge_id: begin.challenge_id,
           credential: attestationToJson(cred),
