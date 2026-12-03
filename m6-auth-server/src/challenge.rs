@@ -132,8 +132,12 @@ mod tests {
     use m6_auth::webauthn::Webauthn;
 
     fn registration_state_for(user_id: &str) -> ChallengeState {
-        let wauthn =
-            Webauthn::new("example.com", "https://example.com", "example.com").expect("an engine");
+        let wauthn = Webauthn::new(
+            "example.com",
+            &["https://example.com".to_string()],
+            "example.com",
+        )
+        .expect("an engine");
         let (_, state) = wauthn
             .begin_registration(
                 "00000000-0000-0000-0000-000000000000",

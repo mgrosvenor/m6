@@ -25,17 +25,20 @@ use webauthn_authenticator_rs::AuthenticatorBackend;
 
 const RP_ID: &str = "example.com";
 const RP_ORIGIN: &str = "https://example.com";
+/// A second origin under the same relying-party id, used by the test that a
+/// list lets one passkey work on every host the fleet serves.
+const RP_ORIGIN_SECOND: &str = "https://sub.example.com";
 
 /// The origin the virtual authenticator signs for on the happy path.
 fn origin() -> Url {
     Url::parse(RP_ORIGIN).expect("a valid origin")
 }
 
-/// A wrong origin the server must refuse: a subdomain is a valid suffix of the
-/// relying-party id, so the virtual authenticator signs it, and the server then
-/// rejects it because it is not in its allowed origins.
+/// A subdomain the relying-party id admits: a valid suffix of it, so the virtual
+/// authenticator signs it, and the server then accepts or refuses it by whether
+/// the list names it.
 fn wrong_origin() -> Url {
-    Url::parse("https://sub.example.com").expect("a valid origin")
+    Url::parse(RP_ORIGIN_SECOND).expect("a valid origin")
 }
 
 // ─── Test fixtures ────────────────────────────────────────────────────────────
@@ -51,8 +54,17 @@ struct TestEnv {
 /// The `[passkey]` block a test uses, chosen by the caller.
 fn default_passkey_block() -> String {
     format!(
-        "[passkey]\nrp_id = \"{}\"\nrp_origin = \"{}\"\n",
+        "[passkey]\nrp_id = \"{}\"\nrp_origins = [\"{}\"]\n",
         RP_ID, RP_ORIGIN
+    )
+}
+
+/// A `[passkey]` block with two origins: the happy-path origin and a second host
+/// the site serves, so a passkey registered on one works on the other.
+fn two_origin_passkey_block() -> String {
+    format!(
+        "[passkey]\nrp_id = \"{}\"\nrp_origins = [\"{}\", \"{}\"]\n",
+        RP_ID, RP_ORIGIN, RP_ORIGIN_SECOND
     )
 }
 
@@ -570,6 +582,101 @@ fn a_replayed_challenge_is_refused() {
     );
 }
 
+/// Every origin the list names works: a passkey registered on one host of the
+/// fleet authenticates on the other, because the relying-party id is the shared
+/// parent domain and both origins are allowed.
+#[test]
+fn every_origin_in_the_list_authenticates() {
+    let env = setup_test_env("passkey-every-origin", &two_origin_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    // Register on the first origin.
+    let (challenge_id, ccr) = begin_enrol(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register on the first origin");
+    assert_eq!(
+        parse_status(&finish_enrol(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
+        200
+    );
+
+    // Authenticate on the second origin the list names.
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(wrong_origin(), rcr.public_key, 60000)
+        .expect("the virtual authenticator signs the second origin");
+    let resp = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "an origin the list names is accepted\n{resp}"
+    );
+}
+
+/// The single `rp_origin` key a config wrote before the list existed is still
+/// accepted and means the one-entry list.
+#[test]
+fn the_single_origin_key_still_works() {
+    let env = setup_test_env(
+        "passkey-single-origin",
+        "[passkey]\nrp_id = \"example.com\"\nrp_origin = \"https://example.com\"\n",
+    );
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+
+    let (challenge_id, ccr) = begin_enrol(&mut guard, &env.socket_path, "code-1234", "phone");
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    assert_eq!(
+        parse_status(&finish_enrol(
+            &mut guard,
+            &env.socket_path,
+            &challenge_id,
+            &reg
+        )),
+        200
+    );
+
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert");
+    let resp = finish_auth(&mut guard, &env.socket_path, &challenge_id, &cred);
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "the single origin key works as a one-entry list\n{resp}"
+    );
+}
+
+/// A config that names both the list and the single key is ambiguous and stops
+/// the start, exit 2, rather than guessing which one to trust.
+#[test]
+fn a_config_naming_both_origin_forms_stops_the_start() {
+    let env = setup_test_env(
+        "passkey-both-origin-forms",
+        "[passkey]\nrp_id = \"example.com\"\nrp_origins = [\"https://example.com\"]\nrp_origin = \"https://example.com\"\n",
+    );
+    let output = start_failure(&env, "both origin forms");
+    assert!(
+        output.contains("rp_origins") && output.contains("rp_origin"),
+        "the failure names both keys: {output}"
+    );
+}
+
 /// An assertion whose client data names a different origin is refused.
 #[test]
 fn an_authentication_with_a_wrong_origin_is_refused() {
@@ -612,7 +719,7 @@ fn an_authentication_with_a_wrong_origin_is_refused() {
 fn a_wrong_relying_party_id_stops_the_start() {
     let env = setup_test_env(
         "passkey-wrong-rp-id",
-        "[passkey]\nrp_id = \"evil.example.net\"\nrp_origin = \"https://example.com\"\n",
+        "[passkey]\nrp_id = \"evil.example.net\"\nrp_origins = [\"https://example.com\"]\n",
     );
     let output = start_failure(&env, "a wrong relying-party id");
     assert!(
@@ -839,7 +946,7 @@ fn an_account_with_no_passkey_is_indistinguishable_from_a_missing_user() {
 fn passwordless_mode_refuses_a_password_login() {
     let env = setup_test_env(
         "passkey-passwordless",
-        "[passkey]\nrp_id = \"example.com\"\nrp_origin = \"https://example.com\"\npasswordless = true\n",
+        "[passkey]\nrp_id = \"example.com\"\nrp_origins = [\"https://example.com\"]\npasswordless = true\n",
     );
     seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
     let mut guard = spawn_server(&env);

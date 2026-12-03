@@ -368,7 +368,7 @@ fn build_state(
         Some(passkey) => {
             let webauthn = m6_auth::webauthn::Webauthn::new(
                 &passkey.rp_id,
-                &passkey.rp_origin,
+                &passkey.rp_origins,
                 &passkey.rp_name,
             )
             .map_err(|e| anyhow::anyhow!("{e}"))?;

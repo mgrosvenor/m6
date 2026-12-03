@@ -57,6 +57,7 @@ struct PasswordConfig {
 #[derive(Debug, Deserialize)]
 struct RawPasskeyConfig {
     rp_id: Option<String>,
+    rp_origins: Option<Vec<String>>,
     rp_origin: Option<String>,
     rp_name: Option<String>,
     passwordless: Option<bool>,
@@ -67,7 +68,7 @@ struct RawPasskeyConfig {
 #[derive(Debug, Clone)]
 pub struct PasskeyConfig {
     pub rp_id: String,
-    pub rp_origin: String,
+    pub rp_origins: Vec<String>,
     pub rp_name: String,
     pub passwordless: bool,
     pub challenge_ttl: u64,
@@ -345,18 +346,32 @@ fn parse_passkey(raw: Option<RawPasskeyConfig>) -> Result<Option<PasskeyConfig>>
     let rp_id = raw
         .rp_id
         .ok_or_else(|| anyhow!("[passkey] rp_id is required: the relying-party id of the site"))?;
-    let rp_origin = raw.rp_origin.ok_or_else(|| {
-        anyhow!("[passkey] rp_origin is required: the origin the ceremony runs on")
-    })?;
-    if rp_id.is_empty() || rp_origin.is_empty() {
-        return Err(anyhow!("[passkey] rp_id and rp_origin must not be empty"));
+    // `rp_origins` is the list a site that serves one name on several hosts
+    // names. The single `rp_origin` is accepted for a config written before the
+    // list existed and means the one-entry list.
+    let rp_origins = match (raw.rp_origins, raw.rp_origin) {
+        (Some(origins), None) => origins,
+        (None, Some(origin)) => vec![origin],
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "[passkey] names both rp_origins and rp_origin; keep only rp_origins"
+            ))
+        }
+        (None, None) => {
+            return Err(anyhow!(
+                "[passkey] rp_origins is required: the origins the ceremony runs on"
+            ))
+        }
+    };
+    if rp_id.is_empty() || rp_origins.is_empty() || rp_origins.iter().any(|o| o.is_empty()) {
+        return Err(anyhow!("[passkey] rp_id and rp_origins must not be empty"));
     }
     Ok(Some(PasskeyConfig {
         rp_name: raw.rp_name.unwrap_or_else(|| rp_id.clone()),
         passwordless: raw.passwordless.unwrap_or(false),
         challenge_ttl: raw.challenge_ttl.unwrap_or(DEFAULT_CHALLENGE_TTL),
         rp_id,
-        rp_origin,
+        rp_origins,
     }))
 }
 

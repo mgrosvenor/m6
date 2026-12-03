@@ -31,20 +31,32 @@ pub struct Webauthn {
 }
 
 impl Webauthn {
-    /// Build the engine from the relying-party id, origin and name.
+    /// Build the engine from the relying-party id, the allowed origins and the
+    /// name.
     ///
-    /// `rp_id` must be an effective domain of `rp_origin`, and the builder
+    /// `rp_id` must be an effective domain of the first origin, and the builder
     /// refuses a start that breaks the rule, so a wrong relying-party id is a
-    /// start failure, exit 2, rather than a token that never verifies.
-    pub fn new(rp_id: &str, rp_origin: &str, rp_name: &str) -> Result<Self> {
-        let origin =
-            Url::parse(rp_origin).map_err(|e| anyhow!("[passkey] rp_origin is not a URL: {e}"))?;
-        let inner = webauthn_rs::WebauthnBuilder::new(rp_id, &origin)
-            .map_err(|e| {
-                anyhow!(
-                    "[passkey] rp_id {rp_id:?} is not an effective domain of rp_origin {rp_origin:?}: {e}"
-                )
-            })?
+    /// start failure, exit 2, rather than a token that never verifies. The
+    /// later origins are appended without that check, the way a native
+    /// application origin is, so a site that serves one name on several hosts
+    /// lists every host and a passkey registered on one works on all of them.
+    pub fn new(rp_id: &str, rp_origins: &[String], rp_name: &str) -> Result<Self> {
+        let (first, rest) = rp_origins
+            .split_first()
+            .ok_or_else(|| anyhow!("[passkey] rp_origins must name at least one origin"))?;
+        let first_origin =
+            Url::parse(first).map_err(|e| anyhow!("[passkey] rp_origins[0] is not a URL: {e}"))?;
+        let mut builder = webauthn_rs::WebauthnBuilder::new(rp_id, &first_origin).map_err(|e| {
+            anyhow!(
+                "[passkey] rp_id {rp_id:?} is not an effective domain of rp_origins[0] {first:?}: {e}"
+            )
+        })?;
+        for extra in rest {
+            let origin = Url::parse(extra)
+                .map_err(|e| anyhow!("[passkey] rp_origins entry {extra:?} is not a URL: {e}"))?;
+            builder = builder.append_allowed_origin(&origin);
+        }
+        let inner = builder
             .rp_name(rp_name)
             .build()
             .map_err(|e| anyhow!("building the WebAuthn engine: {e}"))?;

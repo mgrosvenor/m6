@@ -163,15 +163,15 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[routes]` | `login_page` | string | `/login` | the page a failed login and a failed browser refresh redirect to |
 | `[routes]` | `change_password_page` | string | `/change-password` | the page a forced password change and a failed change redirect to |
 | `[password]` | `min_password_length` | integer | `12` | the smallest number of characters a new password may have |
-| `[passkey]` | `rp_id` | string | required when the section is present | the relying-party id, an effective domain of `rp_origin` |
-| `[passkey]` | `rp_origin` | string | required when the section is present | the origin the ceremony runs on, a URL |
+| `[passkey]` | `rp_id` | string | required when the section is present | the relying-party id, an effective domain of every `rp_origins` entry |
+| `[passkey]` | `rp_origins` | array of strings | required when the section is present | the origins the ceremony runs on, URLs |
 | `[passkey]` | `rp_name` | string | `rp_id` | the name the authenticator shows |
 | `[passkey]` | `passwordless` | boolean | `false` | refuse a password login when true, so `POST {prefix}/login` answers 404 |
 | `[passkey]` | `challenge_ttl` | integer | `300` | the ceremony timeout in seconds, the WebAuthn Level 3 figure |
 
 **Table 3: the config keys and their defaults.**
 
-The `[passkey]` section is optional. Without it the service keeps the password login and the passkey routes answer 404. With it, `rp_id` and `rp_origin` are required, and the start stops with exit 2 when `rp_id` is not an effective domain of `rp_origin`.
+The `[passkey]` section is optional. Without it the service keeps the password login and the passkey routes answer 404. With it, `rp_id` and `rp_origins` are required, and the start stops with exit 2 when `rp_id` is not an effective domain of the first `rp_origins` entry. A site that serves one name on several hosts lists every host in `rp_origins`, so a passkey registered on one works on all of them. The single `rp_origin` key is accepted for a config written before the list existed and means the one-entry list.
 
 The `[storage]` and `[keys]` paths in this file are absolute.
 A relative filesystem path stops the service at startup with exit 2, and the error names the setting (`secret_path`, `m6-core/src/config.rs:553`).

@@ -2428,7 +2428,7 @@ mod tests {
     fn the_webauthn_engine_refuses_a_wrong_relying_party_id() {
         let err = crate::webauthn::Webauthn::new(
             "evil.example.net",
-            "https://example.com",
+            &["https://example.com".to_string()],
             "example.com",
         )
         .expect_err("the rp_id is not an effective domain of the origin");
@@ -2437,11 +2437,38 @@ mod tests {
 
     #[test]
     fn the_webauthn_engine_accepts_a_valid_pair() {
-        let wauthn =
-            crate::webauthn::Webauthn::new("example.com", "https://example.com", "example.com")
-                .expect("a valid rp id and origin");
+        let wauthn = crate::webauthn::Webauthn::new(
+            "example.com",
+            &["https://example.com".to_string()],
+            "example.com",
+        )
+        .expect("a valid rp id and origin");
         let origins = wauthn.allowed_origins();
         assert_eq!(origins.len(), 1, "one allowed origin");
         assert_eq!(origins[0].as_str(), "https://example.com/");
+    }
+
+    #[test]
+    fn the_webauthn_engine_accepts_every_origin_in_the_list() {
+        let wauthn = crate::webauthn::Webauthn::new(
+            "example.com",
+            &[
+                "https://example.com".to_string(),
+                "https://sub.example.com".to_string(),
+            ],
+            "example.com",
+        )
+        .expect("a valid rp id and a list of origins");
+        let origins = wauthn.allowed_origins();
+        assert_eq!(origins.len(), 2, "two allowed origins");
+        assert_eq!(origins[0].as_str(), "https://example.com/");
+        assert_eq!(origins[1].as_str(), "https://sub.example.com/");
+    }
+
+    #[test]
+    fn the_webauthn_engine_refuses_an_empty_origin_list() {
+        let err = crate::webauthn::Webauthn::new("example.com", &[], "example.com")
+            .expect_err("an empty origin list is refused");
+        assert!(err.to_string().contains("rp_origins"), "{err}");
     }
 }

@@ -54,7 +54,7 @@ The released versions, newest first:
   `m6-auth-server` adds eight routes under the configured `[routes] prefix`: session-authorized register begin and finish, enrolment-code enrol begin and finish (no session needed), authenticate begin and finish, and session-gated list and delete.
   A successful sign-in runs the same token mint as a password login, so `m6-http`, `/check`, refresh and logout are unchanged, and a `must_change_password` flag is honoured through the same `/check` gate.
   `m6-auth-cli user passkey-enrol` prints a single-use, short-lived enrolment code.
-  The `[passkey]` section takes `rp_id`, `rp_origin`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
+  The `[passkey]` section takes `rp_id`, `rp_origins`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
   Challenges are single-use, expire after `challenge_ttl` and are capped by a new `m6_core::limits` `challenges` count.
   Verified by `m6-auth-server/tests/passkeys.rs`, which drives the real binary with the `webauthn-authenticator-rs` virtual authenticator and asserts a replayed challenge, a wrong origin and a wrong relying-party id are refused, a cloned authenticator is refused by counter regression, an expired or reused enrolment code is refused, and passwordless mode refuses a password login.
 
@@ -115,6 +115,9 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
 
 ### Migration
 
+- `[passkey] rp_origin` becomes `rp_origins`, a list of origins.
+  A passkey bound to one name breaks on every other host a fleet serves, so the relying party takes an origin list and allows a ceremony on each of them.
+  The single `rp_origin` key is still accepted and means the one-entry list.
 - `[rate_limit] account_max_attempts` and `account_lock_secs` are replaced by `account_delay_initial_secs` (default 1) and `account_delay_max_secs` (default 900).
   The old keys are ignored, so a config that set them keeps the new defaults.
 - `m6-auth-cli` no longer accepts `--password <pw>`, because a password on the command line is visible in `ps` and shell history.
