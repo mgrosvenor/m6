@@ -6,4 +6,127 @@
   <form method="post" action="/auth/logout">
     <button type="submit">Logout</button>
   </form>
+
+  <hr>
+
+  <h2>Register a passkey</h2>
+  <p>Registering a passkey is a sensitive change, so it asks for the current
+     password again even though you are signed in.</p>
+  <label>Name
+    <input type="text" id="pk-name" value="passkey">
+  </label>
+  <label>Current password
+    <input type="password" id="pk-password" required>
+  </label>
+  <button type="button" id="pk-register">Register this passkey</button>
+  <p id="pk-register-status"></p>
+
+  <hr>
+
+  <h2>Your passkeys</h2>
+  <ul id="pk-list"></ul>
+  <p id="pk-list-status"></p>
+
+  <script>
+    // The browser-side of the WebAuthn ceremony, and the list and delete that
+    // manage the signed-in user's passkeys. A real deployment serves this as an
+    // external file under script-src 'self', or with a nonce, so the site's
+    // Content-Security-Policy holds. Every response value is written through a
+    // text node, never into markup.
+    function bytesToBase64Url(bytes) {
+      let bin = '';
+      for (const byte of new Uint8Array(bytes)) {
+        bin += String.fromCharCode(byte);
+      }
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function attestationToJson(cred) {
+      return {
+        id: cred.id,
+        rawId: bytesToBase64Url(cred.rawId),
+        type: cred.type,
+        response: {
+          clientDataJSON: bytesToBase64Url(cred.response.clientDataJSON),
+          attestationObject: bytesToBase64Url(cred.response.attestationObject),
+          transports: cred.response.getTransports ? cred.response.getTransports() : undefined,
+        },
+        clientExtensionResults: cred.getClientExtensionResults(),
+      };
+    }
+
+    async function postJson(path, body) {
+      const response = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error('the request failed: ' + text);
+      }
+      return response.json();
+    }
+
+    document.getElementById('pk-register').addEventListener('click', async () => {
+      const status = document.getElementById('pk-register-status');
+      status.textContent = '';
+      try {
+        const name = document.getElementById('pk-name').value;
+        const current_password = document.getElementById('pk-password').value;
+        const begin = await postJson('/auth/passkey/register/begin', {
+          name,
+          current_password,
+        });
+        const cred = await navigator.credentials.create({ publicKey: begin.options.publicKey });
+        await postJson('/auth/passkey/register/finish', {
+          challenge_id: begin.challenge_id,
+          credential: attestationToJson(cred),
+        });
+        status.textContent = 'passkey registered';
+        document.getElementById('pk-password').value = '';
+        listPasskeys();
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+
+    async function listPasskeys() {
+      const list = document.getElementById('pk-list');
+      const status = document.getElementById('pk-list-status');
+      list.textContent = '';
+      status.textContent = '';
+      const response = await fetch('/auth/passkeys', { credentials: 'same-origin' });
+      if (!response.ok) {
+        status.textContent = 'could not list passkeys';
+        return;
+      }
+      const data = await response.json();
+      for (const passkey of data.passkeys) {
+        const item = document.createElement('li');
+        const name = document.createTextNode(passkey.name);
+        item.appendChild(name);
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Remove';
+        remove.addEventListener('click', async () => {
+          const current_password = prompt('Confirm with your current password to remove this passkey');
+          if (current_password === null) {
+            return;
+          }
+          try {
+            await postJson('/auth/passkeys/delete', { id: passkey.id, current_password });
+            listPasskeys();
+          } catch (error) {
+            status.textContent = error.message;
+          }
+        });
+        item.appendChild(remove);
+        list.appendChild(item);
+      }
+    }
+
+    listPasskeys();
+  </script>
 {% endblock %}

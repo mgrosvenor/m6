@@ -164,8 +164,9 @@ pub fn dispatch_passkeys_delete(
     req: &RawRequest,
     state: &AppState,
     db: &Db,
+    peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
-    handle_passkeys_delete(req, state, db)
+    handle_passkeys_delete(req, state, db, peer_ip)
 }
 
 // ─── POST /auth/login ─────────────────────────────────────────────────────────
@@ -1198,6 +1199,225 @@ fn authentication_failed() -> RawResponse {
         .body(r#"{"error":"authentication_failed"}"#)
 }
 
+/// The 401 a failed second factor answers. One body for every failure, so a
+/// wrong password, a locked account and a failed assertion are
+/// indistinguishable to the caller.
+fn second_factor_failed() -> RawResponse {
+    RawResponse::new(401)
+        .content_type("application/json")
+        .body(r#"{"error":"invalid_second_factor"}"#)
+}
+
+/// The outcome of verifying a finished assertion and advancing the credential's
+/// stored counter. The sign-in path and the passkey second factor share this so
+/// the two cannot drift apart.
+enum AssertionOutcome {
+    /// The assertion verified: the credential's user id and the `next` target
+    /// the consumed challenge carried.
+    Verified { user_id: String, next: String },
+    /// The challenge id is unknown, expired or already used.
+    InvalidChallenge,
+    /// The assertion did not verify.
+    Failed,
+    /// The database or a stored credential was not usable. The challenge is
+    /// already consumed, so a retry could not run the ceremony again.
+    Unavailable,
+}
+
+/// Verify a finished assertion against its single-use challenge and advance the
+/// stored counter of the credential that produced it, when the assertion moved
+/// it.
+///
+/// `expected_user` is `None` for the sign-in path, which authenticates whoever
+/// the challenge names, and `Some(id)` for a second factor, which must be the
+/// session's own account.
+fn verify_assertion(
+    state: &AppState,
+    db: &Db,
+    challenge_id: &str,
+    credential: &PublicKeyCredential,
+    expected_user: Option<&str>,
+    peer_ip: &str,
+) -> AssertionOutcome {
+    let (auth_state, user_id, next) = match state.challenges.borrow_mut().take(challenge_id) {
+        Some(ChallengeState::Authenticate {
+            state,
+            user_id,
+            next,
+        }) => (state, user_id, next),
+        _ => return AssertionOutcome::InvalidChallenge,
+    };
+    if let Some(expected) = expected_user {
+        if user_id != expected {
+            // A challenge minted for another account proves nothing about this
+            // one. The challenge is consumed, so the failure is final.
+            return AssertionOutcome::Failed;
+        }
+    }
+    let webauthn = match &state.webauthn {
+        Some(webauthn) => webauthn,
+        None => return AssertionOutcome::InvalidChallenge,
+    };
+    let result = match webauthn.finish_authentication(credential, &auth_state) {
+        Ok(result) => result,
+        Err(e) => {
+            warn!(error = %e, "passkey authentication failed");
+            note_login_failure(state, peer_ip);
+            return AssertionOutcome::Failed;
+        }
+    };
+
+    // Advance the stored counter and backup state of the credential that was
+    // used, when the assertion moved them.
+    let cred_id = cred_id_string(result.cred_id());
+    let records = match db.passkey_list(&user_id) {
+        Ok(records) => records,
+        Err(e) => {
+            warn!(error = %e, "db error listing passkeys");
+            return AssertionOutcome::Unavailable;
+        }
+    };
+    let Some(record) = records.iter().find(|r| r.cred_id == cred_id) else {
+        warn!(cred_id = %cred_id, "the authenticated credential is not stored");
+        return AssertionOutcome::Unavailable;
+    };
+    let mut passkey: Passkey = match serde_json::from_str(&record.credential) {
+        Ok(passkey) => passkey,
+        Err(e) => {
+            warn!(error = %e, cred_id = %cred_id, "a stored passkey is not valid");
+            return AssertionOutcome::Unavailable;
+        }
+    };
+    if passkey.update_credential(&result) == Some(true) {
+        let credential = serde_json::to_string(&passkey).expect("a Passkey serialises");
+        if let Err(e) = db.passkey_update_credential(&cred_id, &credential) {
+            warn!(error = %e, "db error advancing the credential counter");
+            return AssertionOutcome::Unavailable;
+        }
+    }
+    AssertionOutcome::Verified { user_id, next }
+}
+
+/// Verify the current password of an account that stores one, the second factor
+/// a session-authorized passkey write demands. Mirrors the password-change
+/// route's check: the account lock is consulted before the verify, a wrong
+/// password counts toward both limits (the growing per-account delay included),
+/// and a correct password clears both. Returns the response to send on failure,
+/// `None` on success.
+fn verify_current_password(
+    state: &AppState,
+    db: &Db,
+    user: &m6_auth::User,
+    current_password: &str,
+    peer_ip: &str,
+) -> Result<Option<RawResponse>, Busy> {
+    match account_lock_check(db, &user.username, current_password, peer_ip) {
+        Ok(true) => return Ok(Some(second_factor_failed())),
+        Ok(false) => {}
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error checking the account lock");
+            return Ok(Some(internal_error()));
+        }
+    }
+    match db.user_verify_password(&user.username, current_password) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            // The account was already loaded, so only the password was wrong.
+            warn!(
+                ip = %peer_ip,
+                username = clean_log_field(&user.username, LOG_USERNAME_MAX_CHARS),
+                known_user = true,
+                reason = "invalid_current",
+                "passkey write failure"
+            );
+            match record_password_failure(state, db, &user.username, peer_ip) {
+                Ok(()) => {}
+                Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+                Err(e) => {
+                    warn!(error = %e, "db error recording the passkey write failure");
+                    return Ok(Some(internal_error()));
+                }
+            }
+            return Ok(Some(second_factor_failed()));
+        }
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error verifying the current password");
+            return Ok(Some(internal_error()));
+        }
+    }
+    match note_password_success(state, db, &user.username, peer_ip) {
+        Ok(()) => Ok(None),
+        Err(LoginFailure::Busy) => Err(Busy { verified: None }),
+        Err(LoginFailure::Response(resp)) => Ok(Some(resp)),
+    }
+}
+
+/// Verify an assertion from an already-registered passkey, the second factor an
+/// account with no password presents. The assertion rides the same authenticate
+/// ceremony as a sign-in: the request carries the challenge id from
+/// `authenticate/begin` and the finished credential.
+fn verify_passkey_second_factor(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    user: &m6_auth::User,
+    peer_ip: &str,
+) -> Option<RawResponse> {
+    #[derive(serde::Deserialize)]
+    struct SecondFactorAssertion {
+        #[serde(default)]
+        challenge_id: String,
+        #[serde(default)]
+        credential: Option<PublicKeyCredential>,
+    }
+    let body: SecondFactorAssertion = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(_) => return Some(second_factor_failed()),
+    };
+    let Some(credential) = body.credential else {
+        return Some(second_factor_failed());
+    };
+    match verify_assertion(
+        state,
+        db,
+        &body.challenge_id,
+        &credential,
+        Some(&user.id),
+        peer_ip,
+    ) {
+        AssertionOutcome::Verified { .. } => None,
+        AssertionOutcome::Unavailable => Some(unavailable()),
+        _ => Some(second_factor_failed()),
+    }
+}
+
+/// Verify the second factor a session-authorized passkey write demands: the
+/// account's current password, or, for an account that stores no password, an
+/// assertion from one of its already-registered passkeys. Returns the response
+/// to send on failure, `None` on success. The account is already loaded, so a
+/// failure reveals only that the second factor did not pass, never which check
+/// failed.
+fn verify_second_factor(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    user: &m6_auth::User,
+    current_password: &str,
+    peer_ip: &str,
+) -> Result<Option<RawResponse>, Busy> {
+    match db.user_has_password(&user.username) {
+        Ok(true) => verify_current_password(state, db, user, current_password, peer_ip),
+        Ok(false) => Ok(verify_passkey_second_factor(req, state, db, user, peer_ip)),
+        Err(e) if e.is_busy() => Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error checking whether the account has a password");
+            Ok(Some(internal_error()))
+        }
+    }
+}
+
 /// The signed-in user from the session cookie or a bearer session token, or
 /// `None` when there is no valid session. An API token is not a session, so it
 /// cannot manage passkeys.
@@ -1232,9 +1452,10 @@ fn session_user(
     }
 }
 
-/// The `enrolment_code` and `name` fields of a register begin request, read
-/// from a form or a JSON body. A missing or malformed field is empty.
-fn parse_register_begin(req: &RawRequest) -> (String, String) {
+/// The `enrolment_code`, `name` and `current_password` fields of a register
+/// begin request, read from a form or a JSON body. A missing or malformed field
+/// is empty.
+fn parse_register_begin(req: &RawRequest) -> (String, String, String) {
     let ct = req.content_type().unwrap_or("").to_ascii_lowercase();
     if ct.contains("application/json") {
         #[derive(serde::Deserialize)]
@@ -1243,10 +1464,12 @@ fn parse_register_begin(req: &RawRequest) -> (String, String) {
             enrolment_code: String,
             #[serde(default)]
             name: String,
+            #[serde(default)]
+            current_password: String,
         }
         match serde_json::from_slice::<Body>(&req.body) {
-            Ok(b) => (b.enrolment_code, b.name),
-            Err(_) => (String::new(), String::new()),
+            Ok(b) => (b.enrolment_code, b.name, b.current_password),
+            Err(_) => (String::new(), String::new(), String::new()),
         }
     } else {
         let fields = parse_form_body(&req.body);
@@ -1255,6 +1478,9 @@ fn parse_register_begin(req: &RawRequest) -> (String, String) {
                 .unwrap_or("")
                 .to_string(),
             form_field(&fields, "name").unwrap_or("").to_string(),
+            form_field(&fields, "current_password")
+                .unwrap_or("")
+                .to_string(),
         )
     }
 }
@@ -1284,7 +1510,9 @@ fn parse_auth_begin(req: &RawRequest) -> (String, String) {
 }
 
 /// POST {prefix}/passkey/register/begin: start a registration, authorised by
-/// an enrolment code or a signed-in session.
+/// an enrolment code or a signed-in session. A session-authorized registration
+/// also presents the account's second factor, because the session alone must
+/// not add an attacker's passkey.
 fn handle_passkey_register_begin(
     req: &RawRequest,
     state: &AppState,
@@ -1311,15 +1539,16 @@ fn handle_passkey_register_begin(
         return Ok(passkeys_not_configured());
     };
 
-    let (code, name) = parse_register_begin(req);
+    let (code, name, current_password) = parse_register_begin(req);
     let name = if name.is_empty() {
         "passkey".to_string()
     } else {
         name
     };
+    let via_session = code.is_empty();
 
     // The account: the enrolment code when one was sent, else the session.
-    let user = if !code.is_empty() {
+    let user = if !via_session {
         let code_hash = hash_token(&code);
         let user_id = match db.enrolment_code_redeem(&code_hash) {
             Ok(Some(id)) => id,
@@ -1349,6 +1578,18 @@ fn handle_passkey_register_begin(
             None => return Ok(unauthorised()),
         }
     };
+
+    // A session-authorized registration is a sensitive write: the session
+    // alone is not enough, and the second factor must pass before the ceremony
+    // starts. The enrolment code is already a single-use out-of-band secret, so
+    // it needs no second factor, and it is the only way a future passwordless
+    // account boots its first passkey.
+    if via_session {
+        if let Some(resp) = verify_second_factor(req, state, db, &user, &current_password, peer_ip)?
+        {
+            return Ok(resp);
+        }
+    }
 
     let (ccr, reg_state) =
         match webauthn.begin_registration(&user.id, &user.username, &user.username, None) {
@@ -1583,9 +1824,9 @@ fn handle_passkey_authenticate_finish(
             return Ok(rate_limited_response(true, &retry_after));
         }
     }
-    let Some(webauthn) = &state.webauthn else {
+    if state.webauthn.is_none() {
         return Ok(passkeys_not_configured());
-    };
+    }
 
     #[derive(serde::Deserialize)]
     struct FinishAuth {
@@ -1597,55 +1838,19 @@ fn handle_passkey_authenticate_finish(
         Err(_) => return Ok(bad_request()),
     };
 
-    let (auth_state, user_id, next) = match state.challenges.borrow_mut().take(&body.challenge_id) {
-        Some(ChallengeState::Authenticate {
-            state,
-            user_id,
-            next,
-        }) => (state, user_id, next),
-        _ => return Ok(invalid_challenge()),
+    let (user_id, next) = match verify_assertion(
+        state,
+        db,
+        &body.challenge_id,
+        &body.credential,
+        None,
+        peer_ip,
+    ) {
+        AssertionOutcome::Verified { user_id, next } => (user_id, next),
+        AssertionOutcome::InvalidChallenge => return Ok(invalid_challenge()),
+        AssertionOutcome::Failed => return Ok(authentication_failed()),
+        AssertionOutcome::Unavailable => return Ok(unavailable()),
     };
-
-    let result = match webauthn.finish_authentication(&body.credential, &auth_state) {
-        Ok(result) => result,
-        Err(e) => {
-            warn!(error = %e, "passkey authentication failed");
-            note_login_failure(state, peer_ip);
-            return Ok(authentication_failed());
-        }
-    };
-
-    // Advance the stored counter and backup state of the credential that was
-    // used, when the assertion moved them.
-    let cred_id = cred_id_string(result.cred_id());
-    let records = match db.passkey_list(&user_id) {
-        Ok(records) => records,
-        Err(e) => {
-            warn!(error = %e, "db error listing passkeys");
-            return Ok(unavailable());
-        }
-    };
-    let Some(record) = records.iter().find(|r| r.cred_id == cred_id) else {
-        warn!(cred_id = %cred_id, "the authenticated credential is not stored");
-        return Ok(unavailable());
-    };
-    let mut passkey: Passkey = match serde_json::from_str(&record.credential) {
-        Ok(passkey) => passkey,
-        Err(e) => {
-            warn!(error = %e, cred_id = %cred_id, "a stored passkey is not valid");
-            return Ok(unavailable());
-        }
-    };
-    if passkey.update_credential(&result) == Some(true) {
-        let credential = serde_json::to_string(&passkey).expect("a Passkey serialises");
-        match db.passkey_update_credential(&cred_id, &credential) {
-            Ok(()) => {}
-            Err(e) => {
-                warn!(error = %e, "db error advancing the credential counter");
-                return Ok(unavailable());
-            }
-        }
-    }
 
     let user = match db.user_get_by_id(&user_id) {
         Ok(Some(user)) => user,
@@ -1717,13 +1922,24 @@ fn handle_passkeys_list(req: &RawRequest, state: &AppState, db: &Db) -> RawRespo
 }
 
 /// POST {prefix}/passkeys/delete: remove one of the signed-in user's passkeys.
+/// The signed-in session alone is not enough: the account's second factor must
+/// pass first, so a stolen session cookie cannot remove a passkey.
 fn handle_passkeys_delete(
     req: &RawRequest,
     state: &AppState,
     db: &Db,
+    peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
     if is_cross_site(req) {
         return Ok(forbidden());
+    }
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on passkey delete");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(rate_limited_response(true, &retry_after));
+        }
     }
     if state.webauthn.is_none() {
         return Ok(passkeys_not_configured());
@@ -1736,11 +1952,19 @@ fn handle_passkeys_delete(
     #[derive(serde::Deserialize)]
     struct DeleteBody {
         id: String,
+        #[serde(default)]
+        current_password: String,
     }
     let body: DeleteBody = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
         Err(_) => return Ok(bad_request()),
     };
+
+    if let Some(resp) =
+        verify_second_factor(req, state, db, &user, &body.current_password, peer_ip)?
+    {
+        return Ok(resp);
+    }
 
     // Only a passkey the caller's own account holds is deleted.
     let records = match db.passkey_list(&user.id) {

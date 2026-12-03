@@ -1076,7 +1076,7 @@ fn run_route(
         9 => handlers::dispatch_passkey_authenticate_begin(req.raw(), state, db, &peer_ip(req)),
         10 => handlers::dispatch_passkey_authenticate_finish(req.raw(), state, db, &peer_ip(req)),
         11 => Ok(handlers::dispatch_passkeys_list(req.raw(), state, db)),
-        12 => handlers::dispatch_passkeys_delete(req.raw(), state, db),
+        12 => handlers::dispatch_passkeys_delete(req.raw(), state, db, &peer_ip(req)),
         _ => unreachable!("the thirteen code routes are the only Handled::Code indexes"),
     }?;
     Ok(site.finish(req, response.into()))

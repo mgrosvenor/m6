@@ -357,6 +357,58 @@ fn finish_auth(
     )
 }
 
+/// Sign in with a password and return the access token.
+fn password_login(svc: &mut Service, socket_path: &Path, username: &str, password: &str) -> String {
+    let body = serde_json::json!({ "username": username, "password": password }).to_string();
+    let resp = http_request_with_body(
+        svc,
+        socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        &body,
+    );
+    assert_eq!(parse_status(&resp), 200, "password login failed\n{resp}");
+    json_body(&resp)["access_token"]
+        .as_str()
+        .expect("the access token")
+        .to_string()
+}
+
+/// Start a registration with a session bearer token and a second factor.
+fn begin_register_with_session(
+    svc: &mut Service,
+    socket_path: &Path,
+    token: &str,
+    body: serde_json::Value,
+) -> String {
+    let body = body.to_string();
+    let req = format!(
+        "POST /auth/passkey/register/begin HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        token,
+        body.len(),
+        body
+    );
+    http_request(svc, socket_path, &req)
+}
+
+/// Register a passkey with an enrolment code and return its credential id.
+fn register_with_code(
+    svc: &mut Service,
+    socket_path: &Path,
+    soft: &mut SoftToken,
+    code: &str,
+    name: &str,
+) -> String {
+    let (challenge_id, ccr) = begin_register(svc, socket_path, code, name);
+    let reg = soft
+        .perform_register(origin(), ccr.public_key, 60000)
+        .expect("register");
+    let resp = finish_register(svc, socket_path, &challenge_id, &reg);
+    assert_eq!(parse_status(&resp), 200, "register failed\n{resp}");
+    json_body(&resp)["id"].as_str().unwrap().to_string()
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 /// The whole ceremony: register with an enrolment code, then sign in with the
@@ -768,8 +820,9 @@ fn a_signed_in_user_lists_and_removes_a_passkey() {
     assert_eq!(passkeys.len(), 1, "one passkey is listed\n{list}");
     assert_eq!(passkeys[0]["id"], cred_id, "the listed id matches\n{list}");
 
-    // Delete.
-    let delete_body = serde_json::json!({ "id": cred_id }).to_string();
+    // Delete, presenting the current password as the second factor.
+    let delete_body =
+        serde_json::json!({ "id": cred_id, "current_password": "alicepw" }).to_string();
     let delete_req = format!(
         "POST /auth/passkeys/delete HTTP/1.1\r\nHost: localhost\r\nCookie: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         cookie,
@@ -794,5 +847,229 @@ fn a_signed_in_user_lists_and_removes_a_passkey() {
         json_body(&list_resp)["passkeys"].as_array().unwrap().len(),
         0,
         "the deleted passkey is gone\n{list_resp}"
+    );
+}
+
+/// A session-authorized registration refuses a wrong current password.
+#[test]
+fn a_signed_in_registration_refuses_a_wrong_password() {
+    let env = setup_test_env("passkey-register-wrong-pw", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+    let token = password_login(&mut guard, &env.socket_path, "alice", "alicepw");
+
+    let resp = begin_register_with_session(
+        &mut guard,
+        &env.socket_path,
+        &token,
+        serde_json::json!({ "current_password": "wrong", "name": "phone" }),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a wrong current password is refused\n{resp}"
+    );
+    assert_eq!(
+        json_body(&resp)["error"],
+        "invalid_second_factor",
+        "the refusal names no reason\n{resp}"
+    );
+}
+
+/// A session-authorized registration refuses a missing current password.
+#[test]
+fn a_signed_in_registration_refuses_a_missing_password() {
+    let env = setup_test_env("passkey-register-missing-pw", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+    let token = password_login(&mut guard, &env.socket_path, "alice", "alicepw");
+
+    let resp = begin_register_with_session(
+        &mut guard,
+        &env.socket_path,
+        &token,
+        serde_json::json!({ "name": "phone" }),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a missing current password is refused\n{resp}"
+    );
+    assert_eq!(
+        json_body(&resp)["error"],
+        "invalid_second_factor",
+        "the refusal names no reason\n{resp}"
+    );
+}
+
+/// A session-authorized registration accepts the account's current password.
+#[test]
+fn a_signed_in_registration_accepts_the_current_password() {
+    let env = setup_test_env("passkey-register-correct-pw", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+    let token = password_login(&mut guard, &env.socket_path, "alice", "alicepw");
+
+    let resp = begin_register_with_session(
+        &mut guard,
+        &env.socket_path,
+        &token,
+        serde_json::json!({ "current_password": "alicepw", "name": "phone" }),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "the correct current password starts the registration\n{resp}"
+    );
+    assert!(
+        json_body(&resp)["challenge_id"].is_string(),
+        "the answer names the challenge id\n{resp}"
+    );
+}
+
+/// Deleting a passkey refuses a wrong current password.
+#[test]
+fn a_passkey_delete_refuses_a_wrong_password() {
+    let env = setup_test_env("passkey-delete-wrong-pw", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+    let cred_id = register_with_code(
+        &mut guard,
+        &env.socket_path,
+        &mut soft,
+        "code-1234",
+        "phone",
+    );
+    let access = password_login(&mut guard, &env.socket_path, "alice", "alicepw");
+
+    let body = serde_json::json!({ "id": cred_id, "current_password": "wrong" }).to_string();
+    let req = format!(
+        "POST /auth/passkeys/delete HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        access,
+        body.len(),
+        body
+    );
+    let resp = http_request(&mut guard, &env.socket_path, &req);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a wrong current password is refused\n{resp}"
+    );
+    assert_eq!(
+        json_body(&resp)["error"],
+        "invalid_second_factor",
+        "the refusal names no reason\n{resp}"
+    );
+}
+
+/// An account with no password authorises a registration with an assertion from
+/// one of its already-registered passkeys.
+#[test]
+fn a_passwordless_account_authorises_registration_with_a_passkey_assertion() {
+    let env = setup_test_env("passkey-register-assertion", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+    register_with_code(
+        &mut guard,
+        &env.socket_path,
+        &mut soft,
+        "code-1234",
+        "phone",
+    );
+    let access = password_login(&mut guard, &env.socket_path, "alice", "alicepw");
+
+    // The account becomes passwordless.
+    let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open the database");
+    db.user_clear_password("alice").expect("clear the password");
+
+    // A valid assertion from an already-registered passkey is the second factor.
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert");
+    let resp = begin_register_with_session(
+        &mut guard,
+        &env.socket_path,
+        &access,
+        serde_json::json!({
+            "name": "laptop",
+            "challenge_id": challenge_id,
+            "credential": serde_json::to_value(cred).expect("serialise the assertion"),
+        }),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "the assertion authorises the registration\n{resp}"
+    );
+
+    // A missing assertion is refused.
+    let resp = begin_register_with_session(
+        &mut guard,
+        &env.socket_path,
+        &access,
+        serde_json::json!({ "name": "laptop" }),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a missing assertion is refused\n{resp}"
+    );
+    assert_eq!(
+        json_body(&resp)["error"],
+        "invalid_second_factor",
+        "the refusal names no reason\n{resp}"
+    );
+}
+
+/// An account with no password authorises a deletion with an assertion from one
+/// of its already-registered passkeys.
+#[test]
+fn a_passwordless_account_authorises_deletion_with_a_passkey_assertion() {
+    let env = setup_test_env("passkey-delete-assertion", &default_passkey_block());
+    seed_user_with_code(&env, "alice", "alicepw", "code-1234", 900);
+    let mut guard = spawn_server(&env);
+
+    let (token, _cert) = SoftToken::new(true).expect("a virtual authenticator");
+    let mut soft = token;
+    let cred_id = register_with_code(
+        &mut guard,
+        &env.socket_path,
+        &mut soft,
+        "code-1234",
+        "phone",
+    );
+    let access = password_login(&mut guard, &env.socket_path, "alice", "alicepw");
+
+    let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open the database");
+    db.user_clear_password("alice").expect("clear the password");
+
+    let (challenge_id, rcr) = begin_auth(&mut guard, &env.socket_path, "alice");
+    let cred = soft
+        .perform_auth(origin(), rcr.public_key, 60000)
+        .expect("assert");
+    let body = serde_json::json!({
+        "id": cred_id,
+        "challenge_id": challenge_id,
+        "credential": serde_json::to_value(cred).expect("serialise the assertion"),
+    })
+    .to_string();
+    let req = format!(
+        "POST /auth/passkeys/delete HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        access,
+        body.len(),
+        body
+    );
+    let resp = http_request(&mut guard, &env.socket_path, &req);
+    assert_eq!(
+        parse_status(&resp),
+        200,
+        "the assertion authorises the deletion\n{resp}"
     );
 }

@@ -89,6 +89,12 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
 - **The auth server reads every `Cookie` header field.**
   A session or refresh cookie in a later field is read the same as one in the first.
   Verified by `a_refresh_cookie_in_a_later_field_is_read` in `m6-auth-server/tests/integration.rs`.
+- **Adding or removing a passkey asks for the account's second factor.**
+  A session-authorized `passkey/register/begin` and `passkeys/delete` now require `current_password`, verified with the same account-lock and progressive-delay check as a login, so a stolen session cookie cannot add or remove a passkey.
+  A wrong or missing password, a locked account and a failed assertion all answer the same 401, which names no reason.
+  An account with no password (a future passwordless account) presents an assertion from one of its already-registered passkeys instead, through the same authenticate ceremony as a sign-in.
+  The enrolment-code registration is unchanged, because the code is already a single-use out-of-band secret and it is the only way such an account boots its first passkey.
+  Verified by `a_signed_in_registration_refuses_a_wrong_password`, `a_signed_in_registration_refuses_a_missing_password`, `a_signed_in_registration_accepts_the_current_password`, `a_passkey_delete_refuses_a_wrong_password`, `a_passwordless_account_authorises_registration_with_a_passkey_assertion` and `a_passwordless_account_authorises_deletion_with_a_passkey_assertion` in `m6-auth-server/tests/passkeys.rs`.
 
 ### Migration
 

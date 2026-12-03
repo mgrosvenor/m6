@@ -46,17 +46,23 @@ Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the
 | `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens | 302 for the browser path, 204 for the bearer path |
 | `POST` | `/auth/password` | primary | changes the password and issues a normal session | 302 with cookies |
 | `GET` | `/auth/public-key` | primary | returns the current public key | 200 with a PEM body |
-| `POST` | `/auth/passkey/register/begin` | primary | starts a passkey registration, authorised by an enrolment code or a session | 200 with the creation options |
+| `POST` | `/auth/passkey/register/begin` | primary | starts a passkey registration, authorised by an enrolment code or a session whose account's second factor also passed | 200 with the creation options |
 | `POST` | `/auth/passkey/register/finish` | primary | verifies the authenticator's reply and stores the credential | 200 with the credential id |
 | `POST` | `/auth/passkey/authenticate/begin` | primary | starts a passkey sign-in for a username | 200 with the request options |
 | `POST` | `/auth/passkey/authenticate/finish` | primary | verifies the assertion and issues the session and refresh tokens | 200 with the tokens |
 | `GET` | `/auth/passkeys` | primary | lists the signed-in user's passkeys | 200 with the list |
-| `POST` | `/auth/passkeys/delete` | primary | removes one of the signed-in user's passkeys | 200 |
+| `POST` | `/auth/passkeys/delete` | primary | removes one of the signed-in user's passkeys after the account's second factor passed | 200 |
 | `POST` | `/check` | check | reads the current identity for an access token from the database | 200 with identity JSON |
 
 **Table 1: the routes, the listener each answers on, what each does, and what success returns.**
 
 The six passkey routes answer only when the config names a `[passkey]` section, and a request for one without that section answers 404.
+
+A session-authorized `register/begin` and `passkeys/delete` also demand the account's second factor, because a stolen session cookie must not add or remove a passkey.
+The request body carries `current_password`, verified the way a password login verifies it: the account lock and the growing delay are consulted first, and a wrong or missing password counts toward both limits.
+Every failure answers the same 401 and names no reason.
+An account that stores no password (a future passwordless account) presents an assertion from one of its already-registered passkeys instead, through the same `authenticate` ceremony as a sign-in.
+The enrolment-code registration asks for no second factor, because the code is already a single-use out-of-band secret and it is the only way such an account registers its first passkey.
 
 A `GET` on login or logout matches no route.
 

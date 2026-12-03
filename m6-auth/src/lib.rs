@@ -660,6 +660,22 @@ impl Db {
         Ok(())
     }
 
+    /// Clear the account's password, making it a passwordless account, for a
+    /// fixture that drives the passkey-assertion second factor. Only the
+    /// fixture crates see this, so a production build cannot make an account
+    /// passwordless.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn user_clear_password(&self, username: &str) -> Result<()> {
+        let n = self.0.execute(
+            "UPDATE users SET password = '' WHERE username = ?1",
+            params![username],
+        )?;
+        if n == 0 {
+            return Err(AuthError::UserNotFound(username.to_string()));
+        }
+        Ok(())
+    }
+
     pub fn user_set_roles(&self, username: &str, roles: &[&str]) -> Result<()> {
         let roles_json = serde_json::to_string(&roles).expect("serialising roles cannot fail");
         let n = self.0.execute(
@@ -710,6 +726,20 @@ impl Db {
             }
             Err(e) => Err(AuthError::Db(e)),
         }
+    }
+
+    /// Whether the account stores a password. A passwordless account stores an
+    /// empty hash; every account stores one until a future release adds such
+    /// accounts. The passkey write routes use this to choose the second factor:
+    /// the current password for an account that has one, else an assertion from
+    /// an already-registered passkey.
+    pub fn user_has_password(&self, username: &str) -> Result<bool> {
+        let hash: String = self.0.query_row(
+            "SELECT password FROM users WHERE username = ?1",
+            params![username],
+            |row| row.get(0),
+        )?;
+        Ok(!hash.is_empty())
     }
 
     // ── Group ops ────────────────────────────────────────────────────────────
