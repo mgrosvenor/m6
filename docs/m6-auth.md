@@ -33,9 +33,9 @@ Section 2 begins with what the service owns.
 
 ## 2. The service
 
-`m6-auth-server` owns seven routes on two Unix sockets: login, refresh (as POST and as GET), logout, the password change and the public key on the primary socket, and check on the check socket.
+`m6-auth-server` serves the login routes and the passkey routes on the primary socket, and check on the check socket.
 Table 1 gives them with the default paths.
-The six primary paths begin with the configured `[routes] prefix`, which defaults to `/auth`, and `/check` is fixed. Refresh is one path served under two methods, POST and GET.
+The primary paths begin with the configured `[routes] prefix`, which defaults to `/auth`, and `/check` is fixed. Refresh is one path served under two methods, POST and GET.
 Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the configured pages control.
 
 | method | path | listener | what it does | success |
@@ -46,23 +46,33 @@ Section 4 gives the three `[routes]` keys, and section 5 gives the redirects the
 | `POST` | `/auth/logout` | primary | clears the browser's cookies, and revokes refresh tokens | 302 for the browser path, 204 for the bearer path |
 | `POST` | `/auth/password` | primary | changes the password and issues a normal session | 302 with cookies |
 | `GET` | `/auth/public-key` | primary | returns the current public key | 200 with a PEM body |
-| `POST` | `/auth/passkey/register/begin` | primary | starts a passkey registration, authorised by an enrolment code or a session whose account's second factor also passed | 200 with the creation options |
+| `POST` | `/auth/passkey/register/begin` | primary | starts a passkey registration for a signed-in session whose account's second factor also passed | 200 with the creation options |
 | `POST` | `/auth/passkey/register/finish` | primary | verifies the authenticator's reply and stores the credential | 200 with the credential id |
+| `POST` | `/auth/passkey/enrol/begin` | primary | starts a passkey registration for a single-use enrolment code, with no session | 200 with the creation options |
+| `POST` | `/auth/passkey/enrol/finish` | primary | verifies the authenticator's reply and stores the credential | 200 with the credential id |
 | `POST` | `/auth/passkey/authenticate/begin` | primary | starts a passkey sign-in for a username | 200 with the request options |
-| `POST` | `/auth/passkey/authenticate/finish` | primary | verifies the assertion and issues the session and refresh tokens | 200 with the tokens |
+| `POST` | `/auth/passkey/authenticate/finish` | primary | verifies the assertion and issues the session and refresh tokens | 200 with the tokens for an API client, cookies and `next` for a browser |
 | `GET` | `/auth/passkeys` | primary | lists the signed-in user's passkeys | 200 with the list |
 | `POST` | `/auth/passkeys/delete` | primary | removes one of the signed-in user's passkeys after the account's second factor passed | 200 |
 | `POST` | `/check` | check | reads the current identity for an access token from the database | 200 with identity JSON |
 
 **Table 1: the routes, the listener each answers on, what each does, and what success returns.**
 
-The six passkey routes answer only when the config names a `[passkey]` section, and a request for one without that section answers 404.
+The eight passkey routes answer only when the config names a `[passkey]` section, and a request for one without that section answers 404.
+
+The two begin flows are separate routes so a deployment can gate them differently.
+`register/begin` needs a signed-in session, and the site routes it behind whatever guard it wants, such as `require = "role:admin"`.
+`enrol/begin` needs only a single-use enrolment code, so it can stay public and rate-limited, and it is the way a new account boots its first passkey without a session.
+The two finish routes share one handler: both consume the `Register` challenge their begin stored and store the credential.
 
 A session-authorized `register/begin` and `passkeys/delete` also demand the account's second factor, because a stolen session cookie must not add or remove a passkey.
 The request body carries `current_password`, verified the way a password login verifies it: the account lock and the growing delay are consulted first, and a wrong or missing password counts toward both limits.
 Every failure answers the same 401 and names no reason.
 An account that stores no password (a future passwordless account) presents an assertion from one of its already-registered passkeys instead, through the same `authenticate` ceremony as a sign-in.
-The enrolment-code registration asks for no second factor, because the code is already a single-use out-of-band secret and it is the only way such an account registers its first passkey.
+The enrolment-code registration asks for no second factor, because the code is already a single-use out-of-band secret.
+
+A passkey sign-in finish answers a browser with the session and refresh cookies and `next` only, never the token pair in the body, so page script cannot read a token.
+An API client, which sends no cookie, receives the token pair in the body instead, the shape the JSON login already follows.
 
 A `GET` on login or logout matches no route.
 
@@ -140,6 +150,7 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[storage]` | `path` | string | required | SQLite database path, absolute |
 | `[tokens]` | `access_ttl` | integer | `900` | access token lifetime in seconds |
 | `[tokens]` | `refresh_ttl` | integer | `2592000` | refresh token lifetime in seconds |
+| `[tokens]` | `refresh_reuse_grace_secs` | integer | `10` | the seconds a rotated refresh token may be presented again and still be answered rather than judged reuse |
 | `[tokens]` | `issuer` | string | `[site] domain` | the `iss` claim. The start stops with exit 2 when neither names one |
 | `[tokens]` | `audience` | string | the issuer | the `aud` claim |
 | `[keys]` | `private_key` | string | required on the login side | path to the PEM private key, absolute. A `--check-only` process does not read it and may leave it out |
@@ -148,7 +159,7 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[rate_limit]` | `window_secs` | integer | `900` | length of the failure window in seconds |
 | `[rate_limit]` | `account_delay_initial_secs` | integer | `1` | the delay one failed password buys, in seconds |
 | `[rate_limit]` | `account_delay_max_secs` | integer | `900` | the cap the delay doubles toward, in seconds |
-| `[routes]` | `prefix` | string | `/auth` | the prefix of the six login routes, which answer at `<prefix>/login`, `<prefix>/refresh`, `<prefix>/logout`, `<prefix>/password` and `<prefix>/public-key` |
+| `[routes]` | `prefix` | string | `/auth` | the prefix of the auth routes, which answer at `<prefix>/login`, `<prefix>/refresh`, `<prefix>/logout`, `<prefix>/password`, `<prefix>/public-key` and under `<prefix>/passkey` |
 | `[routes]` | `login_page` | string | `/login` | the page a failed login and a failed browser refresh redirect to |
 | `[routes]` | `change_password_page` | string | `/change-password` | the page a forced password change and a failed change redirect to |
 | `[password]` | `min_password_length` | integer | `12` | the smallest number of characters a new password may have |
@@ -272,7 +283,7 @@ Section 5 turns to the HTTP API, where these keys produce tokens.
 
 ## 5. HTTP API
 
-The service's *API* (application programming interface) is the seven routes of Table 1 over *HTTP* (Hypertext Transfer Protocol).
+The service's *API* (application programming interface) is the routes of Table 1 over *HTTP* (Hypertext Transfer Protocol).
 The content type of a login or refresh request decides the response shape.
 This section gives each route's request and response, beginning with login.
 
@@ -353,9 +364,10 @@ Take from it that a failed refresh is a 401 and a malformed body is a 400.
 
 **Table 6: the three JSON refresh outcomes.**
 
-The service matches the SHA-256 hash of the token to the `refresh_tokens` row, which carries the expiry and a used marker, and loads the user for current groups and roles.
+The service matches the SHA-256 hash of the token to the `refresh_tokens` row, which carries the expiry, a used marker and the rotation time, and loads the user for current groups and roles.
 A valid refresh answers a new refresh token and marks the presented one used.
 Presenting a token that was already used is the reuse signal: the service revokes every refresh token of that user and answers 401.
+A token presented again within `[tokens] refresh_reuse_grace_secs` of its rotation is a race, not theft (two tabs that expired at once): the service answers it with fresh tokens instead of revoking, and the grace defaults to ten seconds.
 The route verifies no signature, so a key change alone leaves a refresh token usable.
 Section 6 gives both token shapes.
 
@@ -363,7 +375,7 @@ Section 6 gives both token shapes.
 
 `POST /auth/logout` clears the browser's cookies, revokes refresh tokens and ends the user's session tokens.
 The browser path needs no valid session and answers 302 to `/` with both cookies cleared.
-The refresh cookie's `Path` is `<prefix>`, so a browser sends it to this route, and the service revokes the refresh row it names.
+The refresh cookie's `Path` is `<prefix>`, so a browser sends it to this route, and the service revokes every refresh token of the user the cookie names, not only the one row, so a copied refresh token from another session dies too.
 A bearer client sends `Authorization: Bearer <access token>`.
 The service decodes the access token, checks an API token's row the way `/check` does, deletes every refresh token of that user and answers 204.
 A bearer token that is invalid, or an API token whose row is revoked, answers 401 and revokes nothing.
@@ -552,7 +564,8 @@ A block lifts after `window_secs` with no further failure.
 
 The account delay is a second, separate limit, and it is a growing delay rather than a fixed 24-hour lock.
 The first failed password locks the account for `account_delay_initial_secs`, each further consecutive failure doubles the delay, and the doubling stops at `account_delay_max_secs`.
-A failure that arrives after the previous delay has passed restarts the count at one, so a slow trickle of guesses never climbs to the cap.
+A failure is consecutive when it arrives within `account_delay_max_secs` of the previous failure, and a failure during the lock is still recorded, so an attacker who waits out each short lock, or hammers during it, still climbs toward the cap.
+A failure after the whole `account_delay_max_secs` window has passed restarts the count at one.
 A delayed account is refused before the password is checked, and the answer is exactly the wrong-password answer, so the delay is not revealed.
 The delay ends when the time passes, when a login succeeds after that, or when `m6-auth-cli user unlock <username>` clears it by hand.
 The count lives in `account_locks`, so a restart does not clear it.
@@ -653,7 +666,7 @@ Section 13 lists the documents that cover the rest.
 ## 13. Summary and further reading
 
 `m6-auth-server` turns a password into an access token and a refresh token, and answers the current identity on `POST /check` for a protected route.
-It has seven routes, one or two listeners, one config file and one SQLite database.
+It has the routes of Table 1, one or two listeners, one config file and one SQLite database.
 
 Table 11 gives the documents that own what this page leaves out.
 Take from it that each topic this page leaves out has one owning document.

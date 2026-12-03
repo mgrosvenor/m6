@@ -51,6 +51,9 @@ pub struct AppState {
     /// budget above.
     pub account_delay_initial_secs: u64,
     pub account_delay_max_secs: u64,
+    /// The seconds a refresh token already rotated may be presented again and
+    /// still be answered with fresh tokens instead of judged reuse.
+    pub refresh_reuse_grace_secs: u64,
     /// The WebAuthn ceremony engine, `None` when the config names no
     /// `[passkey]` section, in which case the passkey routes answer 404.
     pub webauthn: Option<WebauthnEngine>,
@@ -130,6 +133,27 @@ pub fn dispatch_passkey_register_begin(
 }
 
 pub fn dispatch_passkey_register_finish(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_passkey_register_finish(req, state, db, peer_ip)
+}
+
+pub fn dispatch_passkey_enrol_begin(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    handle_passkey_enrol_begin(req, state, db, peer_ip)
+}
+
+/// The enrolment finish is the same ceremony completion as the session
+/// register finish: both consume a `Register` challenge and store the
+/// credential, so the two routes share one handler.
+pub fn dispatch_passkey_enrol_finish(
     req: &RawRequest,
     state: &AppState,
     db: &Db,
@@ -365,7 +389,7 @@ fn verified_login(
             // account answers exactly like a wrong password, so the lock state
             // is never revealed, and the check burns one bcrypt verify so the
             // response time matches a wrong password's too.
-            match account_lock_check(db, username, password, peer_ip) {
+            match account_lock_check(state, db, username, password, peer_ip) {
                 Ok(true) => return LoginOutcome::InvalidCredentials,
                 Ok(false) => {}
                 Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
@@ -426,9 +450,12 @@ fn verified_login(
 /// time equal to a wrong password's, and the caller returns
 /// `InvalidCredentials` rather than a distinct "locked" answer.
 ///
-/// Each attempt against a locked account is logged, while the response stays
-/// the wrong-password answer.
+/// A failure against a locked account is still recorded, the same way a wrong
+/// password on an unlocked account is: the growing delay must be able to reach
+/// its cap, which it cannot if the lock check refuses the attempt before
+/// anything is recorded.
 fn account_lock_check(
+    state: &AppState,
     db: &Db,
     username: &str,
     password: &str,
@@ -447,6 +474,7 @@ fn account_lock_check(
             ip = %peer_ip,
             "login refused, account locked"
         );
+        record_password_failure(state, db, username, peer_ip)?;
         Ok(true)
     } else {
         Ok(false)
@@ -674,14 +702,30 @@ fn do_refresh(state: &AppState, db: &Db, token: &str) -> anyhow::Result<(String,
     // current key would reject every token minted before a rotation, because
     // only the current key is held. See `keys.rs` for the rotation semantics.
     let token_hash = hash_token(token);
-    let (user_id, used) = db
+    let (user_id, used, rotated_at) = db
         .refresh_token_get(&token_hash)?
         .ok_or_else(|| anyhow::anyhow!("token not found or expired"))?;
 
     // Presenting a refresh token that was already rotated is the reuse signal:
     // every refresh token of this user is revoked, so a stolen token cannot
-    // keep minting sessions after its legitimate owner has refreshed.
+    // keep minting sessions after its legitimate owner has refreshed. Two tabs
+    // that expired at once present the same token within the short grace
+    // window: that is a race, not theft, so the second is answered with fresh
+    // tokens instead of being signed out.
     if used {
+        let now = now_secs();
+        if rotated_at > 0 && now.saturating_sub(rotated_at) < state.refresh_reuse_grace_secs as i64
+        {
+            let user = db
+                .user_get_by_id(&user_id)?
+                .ok_or_else(|| anyhow::anyhow!("user not found"))?;
+            let (access_jwt, refresh_jwt) =
+                issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles)?;
+            let new_hash = hash_token(&refresh_jwt);
+            db.refresh_token_store(&user.id, &new_hash, now + state.refresh_ttl as i64)?;
+            info!(user_id = %user_id, "token refresh within the reuse grace window");
+            return Ok((access_jwt, refresh_jwt, user.id));
+        }
         warn!(user_id = %user_id, "refresh token reuse: revoking the user's refresh tokens");
         db.refresh_tokens_revoke_all(&user_id)?;
         return Err(anyhow::anyhow!("refresh token reuse"));
@@ -744,19 +788,18 @@ fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<
             Err(e) if e.is_busy() => return Err(Busy { verified: None }),
             Err(_) => {}
         }
-        // A failed revoke is ignored, as it always was, except for a lock: the
-        // loop tries the request again rather than answering over a database
-        // write that did not happen.
-        if let Err(e) = db.refresh_token_revoke(&token_hash) {
+    }
+
+    // A browser logout ends the whole session, not just the cookie it sent: a
+    // copied refresh token must die with it. When the cookie named a user,
+    // revoke every refresh token of that user and end every session token, the
+    // way the API logout does.
+    if !user_id.is_empty() {
+        if let Err(e) = db.refresh_tokens_revoke_all(&user_id) {
             if e.is_busy() {
                 return Err(Busy { verified: None });
             }
         }
-    }
-
-    // End every session token minted so far, so a logout stops a stolen
-    // session cookie even though the refresh cookie alone named the user.
-    if !user_id.is_empty() {
         if let Err(e) = db.sessions_revoke_for_user(&user_id) {
             if e.is_busy() {
                 return Err(Busy { verified: None });
@@ -1028,37 +1071,17 @@ fn handle_password(
     let next = validate_next(form_field(&fields, "next"));
 
     // The credential is the `session` cookie or a bearer token, and it must be
-    // a normal session token. An API token and a refresh token are refused at
-    // the login page. The cookie is read from every header field, not only the
-    // first.
-    let token = all_cookies(req)
-        .as_deref()
-        .and_then(|h| cookie(h, "session"))
-        .map(|v| v.to_string())
-        .or_else(|| bearer_token(req).map(|v| v.to_string()));
-    let Some(token) = token else {
-        return Ok(redirect_to_login(state));
-    };
-    let claims = match state.keys.jwt.decode_session(&token) {
-        Ok(data) => data.claims,
-        Err(_) => return Ok(redirect_to_login(state)),
-    };
-
-    // The database's identity, not the token's frozen one, as /check does. A
-    // deleted user is refused at the login page.
-    let loaded = match db.user_get_by_id(&claims.sub) {
-        Ok(Some(user)) => user,
-        Ok(None) => return Ok(redirect_to_login(state)),
-        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
-        Err(e) => {
-            warn!(error = %e, "db error loading the user for a password change");
-            return Ok(internal_error());
-        }
+    // a normal session token that passes the same revocation gate `/check`
+    // applies. The password route is the one place a user whose password must
+    // change may still go, so the must-change gate is lifted here.
+    let loaded = match session_user_checked(req, state, db, true)? {
+        Some(user) => user,
+        None => return Ok(redirect_to_login(state)),
     };
 
     // The account lock, checked before the verify exactly as login does, so
     // the lock state is never revealed.
-    match account_lock_check(db, &loaded.username, current_password, peer_ip) {
+    match account_lock_check(state, db, &loaded.username, current_password, peer_ip) {
         Ok(true) => return Ok(password_failure(state, "invalid_current", &next)),
         Ok(false) => {}
         Err(e) if e.is_busy() => return Err(Busy { verified: None }),
@@ -1311,7 +1334,7 @@ fn verify_current_password(
     current_password: &str,
     peer_ip: &str,
 ) -> Result<Option<RawResponse>, Busy> {
-    match account_lock_check(db, &user.username, current_password, peer_ip) {
+    match account_lock_check(state, db, &user.username, current_password, peer_ip) {
         Ok(true) => return Ok(Some(second_factor_failed())),
         Ok(false) => {}
         Err(e) if e.is_busy() => return Err(Busy { verified: None }),
@@ -1418,13 +1441,18 @@ fn verify_second_factor(
     }
 }
 
-/// The signed-in user from the session cookie or a bearer session token, or
-/// `None` when there is no valid session. An API token is not a session, so it
-/// cannot manage passkeys.
-fn session_user(
+/// A session token that passes the same gates `/check` applies, on the routes
+/// that carry a session directly to the auth server: the signature and kind,
+/// the `sessions_valid_after` revocation and the must-change-password flag.
+///
+/// `allow_password_change` is true only on the password route, which a user
+/// whose password must change has to reach; every other route refuses such a
+/// session, exactly as `/check` refuses it.
+fn session_user_checked(
     req: &RawRequest,
     state: &AppState,
     db: &Db,
+    allow_password_change: bool,
 ) -> Result<Option<m6_auth::User>, Busy> {
     let token = all_cookies(req)
         .as_deref()
@@ -1441,21 +1469,79 @@ fn session_user(
     if kind != TokenKind::Access {
         return Ok(None);
     }
-    match db.user_get_by_id(&data.claims.sub) {
-        Ok(Some(user)) => Ok(Some(user)),
-        Ok(None) => Ok(None),
-        Err(e) if e.is_busy() => Err(Busy { verified: None }),
+    let user = match db.user_get_by_id(&data.claims.sub) {
+        Ok(Some(user)) => user,
+        Ok(None) => return Ok(None),
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
         Err(e) => {
             warn!(error = %e, "db error loading the session user");
-            Ok(None)
+            return Ok(None);
         }
+    };
+    // A session token minted before the user's revocation timestamp is ended:
+    // logout, a password change and `sessions revoke-all` bump that timestamp.
+    let valid_after = match db.user_sessions_valid_after(&user.id) {
+        Ok(v) => v,
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error reading the session's revocation");
+            return Ok(None);
+        }
+    };
+    if data.claims.iat < valid_after {
+        return Ok(None);
+    }
+    // The forced change gate: a user whose flag is still set is refused on
+    // every route but the password route.
+    if user.must_change_password && !allow_password_change {
+        return Ok(None);
+    }
+    Ok(Some(user))
+}
+
+/// The signed-in user from the session cookie or a bearer session token, or
+/// `None` when there is no valid session. An API token is not a session, so it
+/// cannot manage passkeys, and a session the revocation or must-change gate
+/// has ended is `None` too.
+fn session_user(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+) -> Result<Option<m6_auth::User>, Busy> {
+    session_user_checked(req, state, db, false)
+}
+
+/// The `name` and `current_password` fields of a session-authorized register
+/// begin request, read from a form or a JSON body. A missing or malformed
+/// field is empty.
+fn parse_register_begin(req: &RawRequest) -> (String, String) {
+    let ct = req.content_type().unwrap_or("").to_ascii_lowercase();
+    if ct.contains("application/json") {
+        #[derive(serde::Deserialize)]
+        struct Body {
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            current_password: String,
+        }
+        match serde_json::from_slice::<Body>(&req.body) {
+            Ok(b) => (b.name, b.current_password),
+            Err(_) => (String::new(), String::new()),
+        }
+    } else {
+        let fields = parse_form_body(&req.body);
+        (
+            form_field(&fields, "name").unwrap_or("").to_string(),
+            form_field(&fields, "current_password")
+                .unwrap_or("")
+                .to_string(),
+        )
     }
 }
 
-/// The `enrolment_code`, `name` and `current_password` fields of a register
-/// begin request, read from a form or a JSON body. A missing or malformed field
-/// is empty.
-fn parse_register_begin(req: &RawRequest) -> (String, String, String) {
+/// The `enrolment_code` and `name` fields of an enrolment begin request, read
+/// from a form or a JSON body. A missing or malformed field is empty.
+fn parse_enrol_begin(req: &RawRequest) -> (String, String) {
     let ct = req.content_type().unwrap_or("").to_ascii_lowercase();
     if ct.contains("application/json") {
         #[derive(serde::Deserialize)]
@@ -1464,12 +1550,10 @@ fn parse_register_begin(req: &RawRequest) -> (String, String, String) {
             enrolment_code: String,
             #[serde(default)]
             name: String,
-            #[serde(default)]
-            current_password: String,
         }
         match serde_json::from_slice::<Body>(&req.body) {
-            Ok(b) => (b.enrolment_code, b.name, b.current_password),
-            Err(_) => (String::new(), String::new(), String::new()),
+            Ok(b) => (b.enrolment_code, b.name),
+            Err(_) => (String::new(), String::new()),
         }
     } else {
         let fields = parse_form_body(&req.body);
@@ -1478,9 +1562,6 @@ fn parse_register_begin(req: &RawRequest) -> (String, String, String) {
                 .unwrap_or("")
                 .to_string(),
             form_field(&fields, "name").unwrap_or("").to_string(),
-            form_field(&fields, "current_password")
-                .unwrap_or("")
-                .to_string(),
         )
     }
 }
@@ -1509,10 +1590,50 @@ fn parse_auth_begin(req: &RawRequest) -> (String, String) {
     }
 }
 
-/// POST {prefix}/passkey/register/begin: start a registration, authorised by
-/// an enrolment code or a signed-in session. A session-authorized registration
-/// also presents the account's second factor, because the session alone must
-/// not add an attacker's passkey.
+/// Start the registration ceremony for an account whose authorisation already
+/// passed, and answer with the creation options. The session and the enrolment
+/// begin routes share this, so the two cannot drift apart on the ceremony.
+fn start_registration(
+    state: &AppState,
+    webauthn: &WebauthnEngine,
+    user: &m6_auth::User,
+    name: String,
+) -> Result<RawResponse, Busy> {
+    let (ccr, reg_state) =
+        match webauthn.begin_registration(&user.id, &user.username, &user.username, None) {
+            Ok(pair) => pair,
+            Err(e) => {
+                warn!(error = %e, "failed to begin a registration");
+                return Ok(internal_error());
+            }
+        };
+
+    let challenge_id = match state
+        .challenges
+        .borrow_mut()
+        .insert(ChallengeState::Register {
+            state: reg_state,
+            user_id: user.id.clone(),
+            name,
+        }) {
+        Some(id) => id,
+        None => {
+            warn!("passkey challenge store full");
+            return Ok(unavailable());
+        }
+    };
+
+    let body = serde_json::json!({ "challenge_id": challenge_id, "options": ccr });
+    Ok(RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(body.to_string()))
+}
+
+/// POST {prefix}/passkey/register/begin: start a registration authorised by a
+/// signed-in session. The session alone is not enough, so the account's second
+/// factor must also pass before the ceremony starts, and the site routes this
+/// behind whatever guard it wants (for example `require = "role:admin"`).
 fn handle_passkey_register_begin(
     req: &RawRequest,
     state: &AppState,
@@ -1539,87 +1660,99 @@ fn handle_passkey_register_begin(
         return Ok(passkeys_not_configured());
     };
 
-    let (code, name, current_password) = parse_register_begin(req);
+    // Every begin counts against the per-address budget, the same as the
+    // authenticate begin, so a caller that starts many ceremonies meets the
+    // throttle. A successful finish clears it.
+    note_login_failure(state, peer_ip);
+
+    let (name, current_password) = parse_register_begin(req);
     let name = if name.is_empty() {
         "passkey".to_string()
     } else {
         name
     };
-    let via_session = code.is_empty();
 
-    // The account: the enrolment code when one was sent, else the session.
-    let user = if !via_session {
-        let code_hash = hash_token(&code);
-        let user_id = match db.enrolment_code_redeem(&code_hash) {
-            Ok(Some(id)) => id,
-            Ok(None) => {
-                return Ok(RawResponse::new(401)
-                    .content_type("application/json")
-                    .body(r#"{"error":"invalid_enrolment_code"}"#));
-            }
-            Err(e) if e.is_busy() => return Err(Busy { verified: None }),
-            Err(e) => {
-                warn!(error = %e, "db error redeeming an enrolment code");
-                return Ok(internal_error());
-            }
-        };
-        match db.user_get_by_id(&user_id) {
-            Ok(Some(user)) => user,
-            Ok(None) => return Ok(unauthorised()),
-            Err(e) if e.is_busy() => return Err(Busy { verified: None }),
-            Err(e) => {
-                warn!(error = %e, "db error loading the enrolled user");
-                return Ok(internal_error());
-            }
-        }
-    } else {
-        match session_user(req, state, db)? {
-            Some(user) => user,
-            None => return Ok(unauthorised()),
-        }
+    let user = match session_user(req, state, db)? {
+        Some(user) => user,
+        None => return Ok(unauthorised()),
     };
 
     // A session-authorized registration is a sensitive write: the session
     // alone is not enough, and the second factor must pass before the ceremony
-    // starts. The enrolment code is already a single-use out-of-band secret, so
-    // it needs no second factor, and it is the only way a future passwordless
-    // account boots its first passkey.
-    if via_session {
-        if let Some(resp) = verify_second_factor(req, state, db, &user, &current_password, peer_ip)?
-        {
-            return Ok(resp);
-        }
+    // starts.
+    if let Some(resp) = verify_second_factor(req, state, db, &user, &current_password, peer_ip)? {
+        return Ok(resp);
     }
 
-    let (ccr, reg_state) =
-        match webauthn.begin_registration(&user.id, &user.username, &user.username, None) {
-            Ok(pair) => pair,
-            Err(e) => {
-                warn!(error = %e, "failed to begin a registration");
-                return Ok(internal_error());
-            }
-        };
+    start_registration(state, webauthn, &user, name)
+}
 
-    let challenge_id = match state
-        .challenges
-        .borrow_mut()
-        .insert(ChallengeState::Register {
-            state: reg_state,
-            user_id: user.id,
-            name,
-        }) {
-        Some(id) => id,
-        None => {
-            warn!("passkey challenge store full");
-            return Ok(unavailable());
+/// POST {prefix}/passkey/enrol/begin: start a registration authorised by a
+/// single-use enrolment code, with no session and no second factor. This is the
+/// route a deployment exposes publicly (rate-limited) so a code from
+/// `m6-auth-cli user passkey-enrol` can boot an account's first passkey.
+fn handle_passkey_enrol_begin(
+    req: &RawRequest,
+    state: &AppState,
+    db: &Db,
+    peer_ip: &str,
+) -> Result<RawResponse, Busy> {
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
+    let is_json = req
+        .content_type()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("application/json");
+    {
+        let rl = state.rate_limiter.borrow();
+        if rl.is_blocked(peer_ip) {
+            warn!(ip = %peer_ip, "rate limit exceeded on passkey enrolment");
+            let retry_after = rl.retry_after_secs(peer_ip).max(1).to_string();
+            return Ok(rate_limited_response(is_json, &retry_after));
+        }
+    }
+    let Some(webauthn) = &state.webauthn else {
+        return Ok(passkeys_not_configured());
+    };
+
+    // Every begin counts against the per-address budget, the same as the
+    // session register begin, so a caller that tries codes meets the throttle.
+    note_login_failure(state, peer_ip);
+
+    let (code, name) = parse_enrol_begin(req);
+    let name = if name.is_empty() {
+        "passkey".to_string()
+    } else {
+        name
+    };
+
+    let code_hash = hash_token(&code);
+    let user_id = match db.enrolment_code_redeem(&code_hash) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return Ok(RawResponse::new(401)
+                .content_type("application/json")
+                .body(r#"{"error":"invalid_enrolment_code"}"#));
+        }
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error redeeming an enrolment code");
+            return Ok(internal_error());
+        }
+    };
+    let user = match db.user_get_by_id(&user_id) {
+        Ok(Some(user)) => user,
+        Ok(None) => return Ok(unauthorised()),
+        Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+        Err(e) => {
+            warn!(error = %e, "db error loading the enrolled user");
+            return Ok(internal_error());
         }
     };
 
-    let body = serde_json::json!({ "challenge_id": challenge_id, "options": ccr });
-    Ok(RawResponse::new(200)
-        .header("Cache-Control", "no-store")
-        .content_type("application/json")
-        .body(body.to_string()))
+    start_registration(state, webauthn, &user, name)
 }
 
 /// POST {prefix}/passkey/register/finish: verify the authenticator's reply and
@@ -1692,11 +1825,45 @@ fn handle_passkey_register_finish(
     }
 
     info!(cred_id = %cred_id, "passkey registered");
+    // The begin counted against the per-address budget; a successful finish
+    // clears it, the same way a successful login clears a failed attempt.
+    note_login_success(state, peer_ip);
     let body = serde_json::json!({ "id": cred_id, "name": name });
     Ok(RawResponse::new(200)
         .header("Cache-Control", "no-store")
         .content_type("application/json")
         .body(body.to_string()))
+}
+
+/// The answer an authenticate begin gives for a username with no usable
+/// passkey (absent, or a real account with none): 200 with a real-looking
+/// ceremony whose challenge id names no stored state, so the finish refuses it
+/// as an unknown challenge. The response shape and the work are the same as a
+/// real user's, so the answer does not reveal whether the username exists.
+/// `known_user` changes only the log line, never the answer.
+fn placeholder_authentication(
+    webauthn: &WebauthnEngine,
+    peer_ip: &str,
+    known_user: bool,
+) -> RawResponse {
+    let (rcr, _state) = match webauthn.begin_authentication(&[]) {
+        Ok(pair) => pair,
+        Err(e) => {
+            warn!(error = %e, "failed to build a placeholder authentication");
+            return internal_error();
+        }
+    };
+    warn!(
+        ip = %peer_ip,
+        known_user = known_user,
+        reason = "invalid_credentials",
+        "passkey sign-in failure"
+    );
+    let body = serde_json::json!({ "challenge_id": m6_core::random::random_hex_token::<32>(), "options": rcr });
+    RawResponse::new(200)
+        .header("Cache-Control", "no-store")
+        .content_type("application/json")
+        .body(body.to_string())
 }
 
 /// POST {prefix}/passkey/authenticate/begin: start a sign-in for a username.
@@ -1733,22 +1900,19 @@ fn handle_passkey_authenticate_begin(
     }
     let next = validate_next(Some(&next));
 
+    // Every begin counts against the per-address budget, so a caller that
+    // starts many ceremonies meets the throttle the way repeated failed
+    // passwords do, and cannot fill the challenge store.
+    note_login_failure(state, peer_ip);
+
     let user = match db.user_get(username) {
         Ok(Some(user)) => user,
         Ok(None) => {
-            // The same failure a missing user costs the password login: the
-            // per-address budget counts it, so a begin cannot enumerate
-            // usernames without meeting the throttle. The username is not
-            // logged, the same rule the password login failure follows.
-            note_login_failure(state, peer_ip);
-            warn!(
-                known_user = false,
-                reason = "invalid_credentials",
-                "passkey sign-in failure"
-            );
-            return Ok(RawResponse::new(401)
-                .content_type("application/json")
-                .body(r#"{"error":"invalid_credentials"}"#));
+            // A missing user answers exactly like a real one: 200 with a
+            // ceremony that cannot finish, so the response does not say the
+            // username is absent. The username is not logged, the same rule
+            // the password login follows.
+            return Ok(placeholder_authentication(webauthn, peer_ip, false));
         }
         Err(e) if e.is_busy() => return Err(Busy { verified: None }),
         Err(e) => {
@@ -1774,6 +1938,11 @@ fn handle_passkey_authenticate_begin(
                 return Ok(internal_error());
             }
         }
+    }
+    if passkeys.is_empty() {
+        // A real account with no passkey is indistinguishable from an absent
+        // one: the same ceremony that cannot finish.
+        return Ok(placeholder_authentication(webauthn, peer_ip, true));
     }
     let (rcr, auth_state) = match webauthn.begin_authentication(&passkeys) {
         Ok(pair) => pair,
@@ -1871,26 +2040,40 @@ fn handle_passkey_authenticate_finish(
         Err(LoginFailure::Response(resp)) => return Ok(resp),
     };
 
-    let session_cookie = format!(
-        "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
-        access_jwt, state.access_ttl
-    );
-    let refresh_cookie = format!(
-        "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age={}",
-        refresh_jwt, state.prefix, state.refresh_ttl
-    );
-    let body = serde_json::json!({
-        "access_token": access_jwt,
-        "refresh_token": refresh_jwt,
-        "expires_in": state.access_ttl,
-        "next": next,
-    });
-    Ok(RawResponse::new(200)
+    // The browser's page script must never read a token, so the token pair
+    // travels only in the HttpOnly cookies and the body carries `next` alone.
+    // A browser is told apart from an API client by its cookies or its
+    // `Sec-Fetch-Site` header, which only a browser sends; a caller with
+    // neither receives the tokens in the body instead, the shape the JSON
+    // login already follows.
+    let browser = all_cookies(req).is_some() || req.header("sec-fetch-site").is_some();
+    let mut answer = RawResponse::new(200)
         .header("Cache-Control", "no-store")
-        .header("Set-Cookie", session_cookie)
-        .header("Set-Cookie", refresh_cookie)
-        .content_type("application/json")
-        .body(body.to_string()))
+        .content_type("application/json");
+    if browser {
+        let session_cookie = format!(
+            "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
+            access_jwt, state.access_ttl
+        );
+        let refresh_cookie = format!(
+            "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age={}",
+            refresh_jwt, state.prefix, state.refresh_ttl
+        );
+        answer = answer
+            .header("Set-Cookie", session_cookie)
+            .header("Set-Cookie", refresh_cookie);
+        Ok(answer.body(serde_json::json!({ "next": next }).to_string()))
+    } else {
+        Ok(answer.body(
+            serde_json::json!({
+                "access_token": access_jwt,
+                "refresh_token": refresh_jwt,
+                "expires_in": state.access_ttl,
+                "next": next,
+            })
+            .to_string(),
+        ))
+    }
 }
 
 /// GET {prefix}/passkeys: list the signed-in user's passkeys.
@@ -2176,6 +2359,7 @@ mod tests {
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
             account_delay_initial_secs: 1,
             account_delay_max_secs: 900,
+            refresh_reuse_grace_secs: 10,
             webauthn: None,
             challenges: RefCell::new(crate::challenge::ChallengeStore::new(
                 128,

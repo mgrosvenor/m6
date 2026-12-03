@@ -51,7 +51,7 @@ The released versions, newest first:
 - **Passkey login through WebAuthn and FIDO2.**
   A user signs in with a passkey instead of a password, so the server stores only a public key.
   `m6-auth` gains `passkeys` and `enrolment_codes` tables and a `webauthn` module that wraps the audited `webauthn-rs` registration and authentication ceremonies, with the account UUID as the WebAuthn user handle.
-  `m6-auth-server` adds six routes under the configured `[routes] prefix`: register begin and finish (authorised by an enrolment code or a session), authenticate begin and finish, and session-gated list and delete.
+  `m6-auth-server` adds eight routes under the configured `[routes] prefix`: session-authorized register begin and finish, enrolment-code enrol begin and finish (no session needed), authenticate begin and finish, and session-gated list and delete.
   A successful sign-in runs the same token mint as a password login, so `m6-http`, `/check`, refresh and logout are unchanged, and a `must_change_password` flag is honoured through the same `/check` gate.
   `m6-auth-cli user passkey-enrol` prints a single-use, short-lived enrolment code.
   The `[passkey]` section takes `rp_id`, `rp_origin`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
@@ -68,8 +68,9 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   Verified by `a_session_token_minted_before_the_revocation_timestamp_is_401` and `a_logout_ends_the_session_cookie` in `m6-auth-server/tests/check.rs`.
 - **The 24-hour account lock is a growing delay.**
   Each consecutive failed password doubles the delay from one second, capped at 15 minutes, instead of locking the account for a day after five failures.
-  A failure after the delay passes restarts the count, and a passkey login is not blocked by password failures.
-  Verified by the unit tests in `m6-auth/src/lib.rs` and `t13`/`t14` in `m6-auth-server/tests/integration.rs`.
+  A failure is consecutive when it arrives within `account_delay_max_secs` of the previous one, and a failure during the lock is still recorded, so the delay actually climbs to its cap instead of restarting at one second every time the lock check refused the attempt first.
+  A failure after the whole cap window has passed restarts the count, and a passkey login is not blocked by password failures.
+  Verified by the unit tests in `m6-auth/src/lib.rs`, `t13`/`t14` and `six_rapid_failures_grow_the_account_lock_to_thirty_two_seconds` in `m6-auth-server/tests`.
 - **Query and form fields cannot shadow config or params-file keys.**
   `?auth_admin_page=x` no longer rewrites the value the site set, and the visitor's value stays readable as `query.auth_admin_page`.
   Verified by `a_query_field_cannot_shadow_a_config_key` in `m6-core/src/site.rs`.
@@ -79,7 +80,8 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   Verified by `cross_site_post_refuses_only_the_two_headers` in `m6-core/src/http.rs`, `a_cross_site_login_post_is_refused` in `m6-auth-server/tests/integration.rs` and `a_cross_site_post_to_a_protected_route_is_refused` in `m6-http/tests/auth_password_change.rs`.
 - **Refresh tokens rotate, and reuse is detected.**
   A refresh marks the presented token used and answers a new one; presenting a used token revokes every refresh token of that user.
-  Verified by `a_refresh_rotates_the_token_and_reuse_revokes_all` in `m6-auth-server/tests/integration.rs`.
+  A token presented again within `[tokens] refresh_reuse_grace_secs` (default ten seconds) of its rotation is a race, not theft: the service answers it with fresh tokens instead of revoking, so two tabs that expired at once do not sign the owner out.
+  Verified by `a_refresh_rotates_the_token_and_reuse_within_the_grace_is_answered` and `a_refresh_reuse_after_the_grace_revokes_every_token` in `m6-auth-server/tests/integration.rs`.
 - **A login failure logs the username only for a real account.**
   A password typed into the username box, or a probe for usernames, no longer reaches the log as a value.
   Verified by `a_login_failure_log_names_the_username_and_whether_it_exists` and `a_hostile_username_is_escaped_into_one_log_field` in `m6-auth-server/tests/must_change_password.rs`.
@@ -95,6 +97,21 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   An account with no password (a future passwordless account) presents an assertion from one of its already-registered passkeys instead, through the same authenticate ceremony as a sign-in.
   The enrolment-code registration is unchanged, because the code is already a single-use out-of-band secret and it is the only way such an account boots its first passkey.
   Verified by `a_signed_in_registration_refuses_a_wrong_password`, `a_signed_in_registration_refuses_a_missing_password`, `a_signed_in_registration_accepts_the_current_password`, `a_passkey_delete_refuses_a_wrong_password`, `a_passwordless_account_authorises_registration_with_a_passkey_assertion` and `a_passwordless_account_authorises_deletion_with_a_passkey_assertion` in `m6-auth-server/tests/passkeys.rs`.
+- **A browser logout ends every refresh token of the user, not only the one its cookie named.**
+  A copied refresh token from another session dies with the session that logged out.
+  Verified by `a_browser_logout_revokes_every_refresh_token_of_the_user` in `m6-auth-server/tests/integration.rs`.
+- **The passkey routes apply the same session gates as `/check`.**
+  A session token revoked by logout, a password change or `sessions revoke-all`, and a session whose user must change their password, is refused on the list, register and delete routes themselves, not only at the edge.
+  Verified by `a_session_revoked_by_logout_is_refused_on_the_passkey_routes` in `m6-auth-server/tests/passkeys.rs`.
+- **A passkey begin no longer reveals whether a username exists.**
+  A missing user and a real account with no passkey answer the same 200 with a ceremony that cannot finish, and every begin counts against the per-address budget, so a caller cannot enumerate usernames or fill the challenge store without meeting the throttle.
+  Verified by `a_missing_user_begin_is_indistinguishable_and_counts_against_the_rate_limit` and `an_account_with_no_passkey_is_indistinguishable_from_a_missing_user` in `m6-auth-server/tests/passkeys.rs`, and the per-account challenge-cap unit tests in `m6-auth-server/src/challenge.rs`.
+- **A passkey sign-in never hands a token to page script.**
+  The finish answers a browser with the session and refresh cookies and `next` only; an API client that sends no cookie still receives the token pair in the body.
+  Verified by `a_successful_sign_in_sets_the_session_and_refresh_cookies` in `m6-auth-server/tests/passkeys.rs`.
+- **The enrolment-code registration is its own route.**
+  `passkey/enrol/begin` and `passkey/enrol/finish` take a single-use code with no session, so a deployment can keep the session-authorized `register` routes behind `role:admin` and expose only the enrolment routes publicly, rate-limited, to boot an account's first passkey.
+  Verified by `register_with_an_enrolment_code_then_sign_in` and `the_session_register_route_refuses_a_request_without_a_session` in `m6-auth-server/tests/passkeys.rs`.
 
 ### Migration
 
@@ -102,7 +119,7 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   The old keys are ignored, so a config that set them keeps the new defaults.
 - `m6-auth-cli` no longer accepts `--password <pw>`, because a password on the command line is visible in `ps` and shell history.
   Use `--password-stdin` or the prompt; passing the old flag is refused with that pointer.
-- The auth database gains `sessions_valid_after` on `users` and `used` on `refresh_tokens`, applied automatically at the next start.
+- The auth database gains `sessions_valid_after` on `users`, `used` and `rotated_at` on `refresh_tokens`, and `last_failure_at` on `account_locks`, applied automatically at the next start.
 
 ## 1.19.0, 2026-12-02
 

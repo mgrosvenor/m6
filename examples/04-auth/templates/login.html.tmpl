@@ -123,12 +123,12 @@
       const status = document.getElementById('pk-register-status');
       status.textContent = '';
       try {
-        const begin = await postJson('/auth/passkey/register/begin', {
+        const begin = await postJson('/auth/passkey/enrol/begin', {
           enrolment_code: document.getElementById('pk-code').value,
           name: document.getElementById('pk-name').value,
         });
         const cred = await navigator.credentials.create({ publicKey: begin.options.publicKey });
-        await postJson('/auth/passkey/register/finish', {
+        await postJson('/auth/passkey/enrol/finish', {
           challenge_id: begin.challenge_id,
           credential: attestationToJson(cred),
         });

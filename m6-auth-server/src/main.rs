@@ -121,6 +121,14 @@ fn build_routes(routes: &Routes) -> Vec<CodeRoute> {
             method: RouteMethod::Post,
         },
         CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkey/enrol/begin"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
+            pattern: leak_pattern(&routes.prefix, "/passkey/enrol/finish"),
+            method: RouteMethod::Post,
+        },
+        CodeRoute {
             pattern: leak_pattern(&routes.prefix, "/passkey/authenticate/begin"),
             method: RouteMethod::Post,
         },
@@ -180,12 +188,14 @@ impl Side {
 }
 
 /// The listener each index in the route table belongs to.
-const ROUTE_SIDE: [Side; 13] = [
+const ROUTE_SIDE: [Side; 15] = [
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Login,
     Side::Check,
+    Side::Login,
+    Side::Login,
     Side::Login,
     Side::Login,
     Side::Login,
@@ -386,6 +396,7 @@ fn build_state(
             )),
             account_delay_initial_secs: cfg.account_delay_initial_secs,
             account_delay_max_secs: cfg.account_delay_max_secs,
+            refresh_reuse_grace_secs: cfg.refresh_reuse_grace_secs,
             webauthn,
             challenges: RefCell::new(challenges),
             passwordless,
@@ -1073,11 +1084,13 @@ fn run_route(
         6 => handlers::dispatch_password(req.raw(), state, db, &peer_ip(req)),
         7 => handlers::dispatch_passkey_register_begin(req.raw(), state, db, &peer_ip(req)),
         8 => handlers::dispatch_passkey_register_finish(req.raw(), state, db, &peer_ip(req)),
-        9 => handlers::dispatch_passkey_authenticate_begin(req.raw(), state, db, &peer_ip(req)),
-        10 => handlers::dispatch_passkey_authenticate_finish(req.raw(), state, db, &peer_ip(req)),
-        11 => Ok(handlers::dispatch_passkeys_list(req.raw(), state, db)),
-        12 => handlers::dispatch_passkeys_delete(req.raw(), state, db, &peer_ip(req)),
-        _ => unreachable!("the thirteen code routes are the only Handled::Code indexes"),
+        9 => handlers::dispatch_passkey_enrol_begin(req.raw(), state, db, &peer_ip(req)),
+        10 => handlers::dispatch_passkey_enrol_finish(req.raw(), state, db, &peer_ip(req)),
+        11 => handlers::dispatch_passkey_authenticate_begin(req.raw(), state, db, &peer_ip(req)),
+        12 => handlers::dispatch_passkey_authenticate_finish(req.raw(), state, db, &peer_ip(req)),
+        13 => Ok(handlers::dispatch_passkeys_list(req.raw(), state, db)),
+        14 => handlers::dispatch_passkeys_delete(req.raw(), state, db, &peer_ip(req)),
+        _ => unreachable!("the fifteen code routes are the only Handled::Code indexes"),
     }?;
     Ok(site.finish(req, response.into()))
 }

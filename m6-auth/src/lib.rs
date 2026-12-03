@@ -79,6 +79,10 @@ pub struct PasskeyRecord {
 pub struct AccountLock {
     pub failures: u32,
     pub locked_until: i64,
+    /// The Unix time of the most recent recorded failure. A failure within
+    /// `account_delay_max_secs` of this is consecutive; one after the whole
+    /// window has passed restarts the series.
+    pub last_failure_at: i64,
 }
 
 impl AccountLock {
@@ -188,7 +192,8 @@ CREATE TABLE IF NOT EXISTS refresh_tokens (
     token_hash TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL,
-    used       INTEGER NOT NULL DEFAULT 0
+    used       INTEGER NOT NULL DEFAULT 0,
+    rotated_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -201,9 +206,10 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 
 CREATE TABLE IF NOT EXISTS account_locks (
-    user_id      TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    failures     INTEGER NOT NULL DEFAULT 0,
-    locked_until INTEGER NOT NULL DEFAULT 0
+    user_id         TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    failures        INTEGER NOT NULL DEFAULT 0,
+    locked_until    INTEGER NOT NULL DEFAULT 0,
+    last_failure_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS passkeys (
@@ -261,6 +267,26 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !refresh_names.iter().any(|n| n == "used") {
         conn.execute(
             "ALTER TABLE refresh_tokens ADD COLUMN used INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !refresh_names.iter().any(|n| n == "rotated_at") {
+        conn.execute(
+            "ALTER TABLE refresh_tokens ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let mut lock_names = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(account_locks)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            lock_names.push(name?);
+        }
+    }
+    if !lock_names.iter().any(|n| n == "last_failure_at") {
+        conn.execute(
+            "ALTER TABLE account_locks ADD COLUMN last_failure_at INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -904,16 +930,20 @@ impl Db {
         }
     }
 
-    /// The user a refresh token names and whether it was already used, for a
-    /// token that still exists and has not expired. `None` for a token that
-    /// does not exist or has expired.
-    pub fn refresh_token_get(&self, token_hash: &str) -> Result<Option<(String, bool)>> {
+    /// The user a refresh token names, whether it was already used and when it
+    /// was rotated, for a token that still exists and has not expired. `None`
+    /// for a token that does not exist or has expired.
+    pub fn refresh_token_get(&self, token_hash: &str) -> Result<Option<(String, bool, i64)>> {
         let now = crate::jwt::now_secs();
 
         let result = self.0.query_row(
-            "SELECT user_id, used FROM refresh_tokens WHERE token_hash = ?1 AND expires_at > ?2",
+            "SELECT user_id, used, rotated_at FROM refresh_tokens WHERE token_hash = ?1 AND expires_at > ?2",
             params![token_hash, now],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, i64>(2)?,
+            )),
         );
 
         match result {
@@ -923,9 +953,9 @@ impl Db {
         }
     }
 
-    /// Rotate a refresh token: mark the presented one used and store its
-    /// replacement. One transaction, so a reuse racing a rotation cannot see a
-    /// half-written pair.
+    /// Rotate a refresh token: mark the presented one used, record when it was
+    /// rotated and store its replacement. One transaction, so a reuse racing a
+    /// rotation cannot see a half-written pair.
     pub fn refresh_token_rotate(
         &self,
         old_hash: &str,
@@ -933,10 +963,11 @@ impl Db {
         user_id: &str,
         expires_at: i64,
     ) -> Result<()> {
+        let now = crate::jwt::now_secs();
         let tx = self.0.unchecked_transaction()?;
         tx.execute(
-            "UPDATE refresh_tokens SET used = 1 WHERE token_hash = ?1",
-            params![old_hash],
+            "UPDATE refresh_tokens SET used = 1, rotated_at = ?2 WHERE token_hash = ?1",
+            params![old_hash, now],
         )?;
         tx.execute(
             "INSERT INTO refresh_tokens (token_hash, user_id, expires_at, used)
@@ -1078,13 +1109,14 @@ impl Db {
     /// not locked and carries no failures.
     pub fn account_lock_status(&self, username: &str) -> Result<AccountLock> {
         let result = self.0.query_row(
-            "SELECT a.failures, a.locked_until FROM account_locks a
+            "SELECT a.failures, a.locked_until, a.last_failure_at FROM account_locks a
              JOIN users u ON u.id = a.user_id WHERE u.username = ?1",
             params![username],
             |row| {
                 Ok(AccountLock {
                     failures: row.get::<_, u32>(0)?,
                     locked_until: row.get::<_, i64>(1)?,
+                    last_failure_at: row.get::<_, i64>(2)?,
                 })
             },
         );
@@ -1093,6 +1125,7 @@ impl Db {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(AccountLock {
                 failures: 0,
                 locked_until: 0,
+                last_failure_at: 0,
             }),
             Err(e) => Err(AuthError::Db(e)),
         }
@@ -1101,11 +1134,11 @@ impl Db {
     /// Record one failed password and return the account's new lock state.
     ///
     /// The delay doubles per consecutive failure from `initial_secs`, capped at
-    /// `max_secs`, and the account is locked until the delay ends. A failure
-    /// that arrives after the previous delay has passed restarts the count at
-    /// one, so a slow trickle of guesses never climbs to the cap. A username
-    /// with no user row is not recorded, so a missing username never gains a
-    /// lock row.
+    /// `max_secs`. A failure is consecutive when it arrives within
+    /// `max_secs` of the previous failure, so a caller that waits out each
+    /// growing lock still climbs, while a trickle slower than the whole cap
+    /// window restarts at one. A username with no user row is not recorded, so
+    /// a missing username never gains a lock row.
     pub fn account_lock_record_failure(
         &self,
         username: &str,
@@ -1114,7 +1147,9 @@ impl Db {
     ) -> Result<AccountLock> {
         let now = crate::jwt::now_secs();
         let current = self.account_lock_status(username)?;
-        let failures = if current.locked_until > now {
+        let failures = if current.last_failure_at > 0
+            && now.saturating_sub(current.last_failure_at) <= max_secs as i64
+        {
             current.failures.saturating_add(1)
         } else {
             1
@@ -1122,10 +1157,10 @@ impl Db {
         let delay = progressive_delay(initial_secs, max_secs, failures);
         let locked_until = now + delay as i64;
         self.0.execute(
-            "INSERT INTO account_locks (user_id, failures, locked_until)
-             SELECT id, ?2, ?3 FROM users WHERE username = ?1
-             ON CONFLICT(user_id) DO UPDATE SET failures = ?2, locked_until = ?3",
-            params![username, failures as i64, locked_until],
+            "INSERT INTO account_locks (user_id, failures, locked_until, last_failure_at)
+             SELECT id, ?2, ?3, ?4 FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET failures = ?2, locked_until = ?3, last_failure_at = ?4",
+            params![username, failures as i64, locked_until, now],
         )?;
         self.account_lock_status(username)
     }
@@ -1146,12 +1181,16 @@ impl Db {
 
     /// Set an account's lock end directly, so a test can walk a lock's expiry
     /// without sleeping. Testkit only.
+    /// Set an account's lock end and its previous-failure time directly, so a
+    /// test can walk a lock's expiry and the cap window without sleeping. The
+    /// failure count is preserved, so a test that only wants the time to move
+    /// keeps the series it built. Testkit only.
     #[cfg(any(test, feature = "testkit"))]
     pub fn account_lock_set_locked_until(&self, username: &str, locked_until: i64) -> Result<()> {
         self.0.execute(
-            "INSERT INTO account_locks (user_id, failures, locked_until)
-             SELECT id, 1, ?2 FROM users WHERE username = ?1
-             ON CONFLICT(user_id) DO UPDATE SET locked_until = ?2",
+            "INSERT INTO account_locks (user_id, failures, locked_until, last_failure_at)
+             SELECT id, 0, ?2, ?2 FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET locked_until = ?2, last_failure_at = ?2",
             params![username, locked_until],
         )?;
         Ok(())
@@ -2089,8 +2128,12 @@ mod tests {
                 .account_lock_record_failure("alice", 1, 8)
                 .expect("record");
             assert_eq!(lock.failures, i, "failure {i} must be recorded");
+            // `locked_until` is `last_failure_at + delay`, and the delay is at
+            // least one second, so this is true without a fresh clock read that
+            // could cross the second boundary and make the first one-second
+            // lock look expired.
             assert!(
-                lock.is_locked(crate::jwt::now_secs()),
+                lock.locked_until > lock.last_failure_at,
                 "failure {i} must lock the account"
             );
         }
@@ -2101,10 +2144,10 @@ mod tests {
         assert_eq!(lock.failures, 0, "a success clears the count");
     }
 
-    /// A failure recorded after the previous delay has passed restarts the
-    /// count at one, so a slow trickle of guesses stays at the base delay.
+    /// A failure after the whole cap window has passed restarts the count at
+    /// one, so a trickle slower than the cap never climbs past the base delay.
     #[test]
-    fn test_account_lock_restarts_after_the_delay_passes() {
+    fn test_account_lock_restarts_after_the_window_passes() {
         let (db, _f) = tmp_db();
         db.user_create_test("alice", "pass", &[]).expect("user");
         for _ in 0..3 {
@@ -2112,15 +2155,38 @@ mod tests {
                 .expect("record");
         }
         assert_eq!(db.account_lock_status("alice").expect("status").failures, 3);
-        // Move the lock's end into the past and fail once more.
-        db.account_lock_set_locked_until("alice", crate::jwt::now_secs() - 1)
-            .expect("expire the lock");
+        // Move the previous failure past the 64-second cap window and fail once
+        // more: the series restarts.
+        db.account_lock_set_locked_until("alice", crate::jwt::now_secs() - 65)
+            .expect("age the failure past the window");
         let lock = db
             .account_lock_record_failure("alice", 1, 64)
             .expect("record");
         assert_eq!(
             lock.failures, 1,
-            "a failure after the delay restarts at one"
+            "a failure after the whole window restarts at one"
+        );
+    }
+
+    /// A failure after the growing lock has ended but still inside the cap
+    /// window is consecutive: the series keeps climbing, so an attacker who
+    /// waits out each short lock cannot reset the count to one every time.
+    #[test]
+    fn test_account_lock_keeps_climbing_after_the_lock_but_inside_the_window() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        db.account_lock_record_failure("alice", 1, 64)
+            .expect("the first failure");
+        // The one-second lock has ended, but the previous failure is still
+        // inside the 64-second window.
+        db.account_lock_set_locked_until("alice", crate::jwt::now_secs() - 2)
+            .expect("expire the lock only");
+        let lock = db
+            .account_lock_record_failure("alice", 1, 64)
+            .expect("record");
+        assert_eq!(
+            lock.failures, 2,
+            "a failure inside the window continues the series"
         );
     }
 

@@ -60,6 +60,12 @@ struct TestEnv {
 }
 
 fn setup_test_env(id: &str) -> TestEnv {
+    setup_test_env_with(id, "")
+}
+
+/// As [`setup_test_env`], with extra config lines appended before the file is
+/// written, for a test that needs a different `[rate_limit]`.
+fn setup_test_env_with(id: &str, extra: &str) -> TestEnv {
     let temp = tempfile::Builder::new()
         .prefix("auth-")
         .tempdir_in(m6_core::testkit::socket_scratch_root())
@@ -91,10 +97,11 @@ issuer      = "test.example.com"
 [keys]
 private_key = "{}"
 public_key  = "{}"
-"#,
+{}"#,
         db_path,
         private_key_path.display(),
         public_key_path.display(),
+        extra,
     );
     std::fs::write(&config_path, &config).unwrap();
 
@@ -304,5 +311,44 @@ fn unknown_user_and_wrong_password_receive_identical_responses() {
     assert_eq!(
         json_ghost, json_wrong,
         "the JSON answer names which failed:\nwrong password:\n{json_wrong}\nunknown user:\n{json_ghost}"
+    );
+}
+
+/// Six rapid wrong passwords grow the account lock to `initial * 2^5` seconds,
+/// even though each attempt after the first arrives while the account is locked
+/// and the lock check runs before the password verify. The per-address budget
+/// is raised so it does not throttle the series first.
+#[test]
+fn six_rapid_failures_grow_the_account_lock_to_thirty_two_seconds() {
+    let env = setup_test_env_with(
+        "account-delay",
+        "[rate_limit]\nmax_attempts = 100\naccount_delay_initial_secs = 1\naccount_delay_max_secs = 900\n",
+    );
+    seed_user(&env.site_dir, "alice", "correct_pass");
+    let mut guard = spawn_server(&env);
+
+    for _ in 0..6 {
+        let resp = http_request_with_body(
+            &mut guard,
+            &env.socket_path,
+            "POST",
+            "/auth/login",
+            "application/json",
+            r#"{"username":"alice","password":"wrong_pass"}"#,
+        );
+        assert_eq!(
+            parse_status(&resp),
+            401,
+            "a wrong password answers 401\n{resp}"
+        );
+    }
+
+    let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open the database");
+    let lock = db.account_lock_status("alice").expect("the lock status");
+    assert_eq!(lock.failures, 6, "six failures must be recorded");
+    assert_eq!(
+        lock.locked_until - lock.last_failure_at,
+        32,
+        "the sixth lock must be 32 seconds (1 * 2^5)"
     );
 }

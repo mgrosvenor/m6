@@ -25,6 +25,10 @@ struct TokensConfig {
     refresh_ttl: Option<u64>,
     issuer: Option<String>,
     audience: Option<String>,
+    /// The seconds a refresh token already rotated may be presented again and
+    /// still be answered with fresh tokens instead of judged reuse. The two
+    /// tabs that refresh at once race this window.
+    refresh_reuse_grace_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +75,10 @@ pub struct PasskeyConfig {
 
 /// The WebAuthn Level 3 recommended ceremony timeout: five minutes.
 pub const DEFAULT_CHALLENGE_TTL: u64 = 300;
+/// The seconds a refresh token already rotated may be presented again before
+/// the reuse detection treats it as theft. Two tabs that refresh at once land
+/// inside this window, and the racing one is answered rather than signed out.
+pub const DEFAULT_REFRESH_REUSE_GRACE_SECS: u64 = 10;
 
 /// `[routes]` — the paths this service serves and the pages it redirects to.
 /// All have defaults, so an existing config keeps today's paths.
@@ -207,6 +215,9 @@ pub struct AuthConfig {
     pub account_delay_max_secs: u64,
     /// The smallest number of characters a new password may have.
     pub min_password_length: u32,
+    /// The seconds a refresh token already rotated may be presented again
+    /// before the reuse detection treats it as theft.
+    pub refresh_reuse_grace_secs: u64,
     pub routes: Routes,
     /// The WebAuthn relying party and the ceremony bounds, `None` when the
     /// config names no `[passkey]` section, in which case the passkey routes
@@ -237,10 +248,14 @@ impl AuthConfig {
             refresh_ttl: None,
             issuer: None,
             audience: None,
+            refresh_reuse_grace_secs: None,
         });
 
         let access_ttl = tokens.access_ttl.unwrap_or(900);
         let refresh_ttl = tokens.refresh_ttl.unwrap_or(2_592_000);
+        let refresh_reuse_grace_secs = tokens
+            .refresh_reuse_grace_secs
+            .unwrap_or(DEFAULT_REFRESH_REUSE_GRACE_SECS);
 
         // The issuer is the deployment's name, taken from `[tokens] issuer`
         // and then from `[site] domain` in the site's `site.toml`. A config
@@ -310,6 +325,7 @@ impl AuthConfig {
             account_delay_initial_secs,
             account_delay_max_secs,
             min_password_length,
+            refresh_reuse_grace_secs,
             routes,
             passkey,
         })

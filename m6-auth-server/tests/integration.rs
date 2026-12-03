@@ -1697,11 +1697,12 @@ fn a_database_locked_past_a_second_answers_503() {
 // ─── The 2026-12-03 security review fixes ─────────────────────────────────────
 
 /// A refresh rotates the token: the first use answers a NEW refresh token and
-/// marks the presented one used. Presenting the old token again is the reuse
-/// signal, which revokes every refresh token of that user.
+/// marks the presented one used. Presenting the old token again within the
+/// grace window is a race (two tabs that expired at once), not theft, so it is
+/// answered with fresh tokens and the successor stays live.
 #[test]
-fn a_refresh_rotates_the_token_and_reuse_revokes_all() {
-    let env = setup_test_env("rotate");
+fn a_refresh_rotates_the_token_and_reuse_within_the_grace_is_answered() {
+    let env = setup_test_env("rotate-grace");
     seed_user(&env.site_dir, "lena", "lenapw");
     let mut guard = spawn_server(&env);
 
@@ -1739,8 +1740,90 @@ fn a_refresh_rotates_the_token_and_reuse_revokes_all() {
         .to_string();
     assert_ne!(rotated, refresh, "a refresh must rotate the token");
 
-    // Reusing the old token is the reuse signal: 401, and every refresh token
-    // of the user is revoked.
+    // The racing tab presents the same old token at once: within the grace
+    // window it is answered with fresh tokens, not signed out.
+    let reuse = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&reuse),
+        200,
+        "reuse within the grace window is answered\n{reuse}"
+    );
+    assert!(
+        response_json(&reuse)["refresh_token"].is_string(),
+        "the racing tab receives a refresh token\n{reuse}"
+    );
+
+    // The successor from the first refresh is still live: the grace answer
+    // did not revoke the user's tokens.
+    let after = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{rotated}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&after),
+        200,
+        "the successor must stay live after an in-grace reuse\n{after}"
+    );
+}
+
+/// A refresh token presented again after the grace window has passed is the
+/// reuse signal: 401, and every refresh token of the user is revoked.
+#[test]
+fn a_refresh_reuse_after_the_grace_revokes_every_token() {
+    let env = setup_test_env("rotate-reuse");
+    seed_user(&env.site_dir, "mara", "marapw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"mara","password":"marapw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let refresh = response_json(&login)["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+
+    let first = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(parse_status(&first), 200, "the first refresh\n{first}");
+    let rotated = response_json(&first)["refresh_token"]
+        .as_str()
+        .expect("the rotated refresh token")
+        .to_string();
+
+    // Age the old token's rotation past the grace window without sleeping.
+    let db_path = env.site_dir.join("data/auth.db");
+    let conn = rusqlite::Connection::open(&db_path).expect("open the database");
+    let old_hash = m6_auth::jwt::hash_token(&refresh);
+    conn.execute(
+        "UPDATE refresh_tokens SET rotated_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![m6_auth::jwt::now_secs() - 11, old_hash],
+    )
+    .expect("age the rotation");
+    drop(conn);
+
     let reuse = http_request_with_body(
         &mut guard,
         &env.socket_path,
@@ -1752,7 +1835,7 @@ fn a_refresh_rotates_the_token_and_reuse_revokes_all() {
     assert_eq!(
         parse_status(&reuse),
         401,
-        "the reused token must be refused\n{reuse}"
+        "reuse after the grace window is refused\n{reuse}"
     );
 
     let after = http_request_with_body(
@@ -1766,7 +1849,69 @@ fn a_refresh_rotates_the_token_and_reuse_revokes_all() {
     assert_eq!(
         parse_status(&after),
         401,
-        "reuse must revoke every refresh token, including the rotated one\n{after}"
+        "reuse after the grace revokes every token, the successor included\n{after}"
+    );
+}
+
+/// A browser logout ends every refresh token of the user, not only the one the
+/// cookie named: a copied refresh token from another session must die with the
+/// session that logged out.
+#[test]
+fn a_browser_logout_revokes_every_refresh_token_of_the_user() {
+    let env = setup_test_env("logout-revoke-all");
+    seed_user(&env.site_dir, "nel", "nelpw");
+    let mut guard = spawn_server(&env);
+
+    let first = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"nel","password":"nelpw"}"#,
+    );
+    let second = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"nel","password":"nelpw"}"#,
+    );
+    assert_eq!(parse_status(&first), 200, "first login\n{first}");
+    assert_eq!(parse_status(&second), 200, "second login\n{second}");
+    let first_refresh = response_json(&first)["refresh_token"]
+        .as_str()
+        .expect("the first refresh token")
+        .to_string();
+    let second_refresh = response_json(&second)["refresh_token"]
+        .as_str()
+        .expect("the second refresh token")
+        .to_string();
+
+    // Log out from the first session.
+    let logout = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/logout HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={first_refresh}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(parse_status(&logout), 302, "logout failed\n{logout}");
+
+    // The second session's refresh token is revoked too.
+    let refresh = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{second_refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&refresh),
+        401,
+        "the other session's refresh token must be revoked\n{refresh}"
     );
 }
 
