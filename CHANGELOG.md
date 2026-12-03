@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.20.0-rc.1, 2026-12-03](#1200-rc1-2026-12-03)
 - [1.19.0, 2026-12-02](#1190-2026-12-02)
 - [1.19.0-rc.3, 2026-11-30](#1190-rc3-2026-11-30)
 - [1.19.0-rc.2, 2026-11-30](#1190-rc2-2026-11-30)
@@ -43,7 +44,7 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
-## Unreleased
+## 1.20.0-rc.1, 2026-12-03
 
 ### Added
 
