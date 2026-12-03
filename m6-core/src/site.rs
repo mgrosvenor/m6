@@ -2144,6 +2144,12 @@ impl FrameworkState {
     ) -> crate::error::Result<Dict> {
         let mut dict = Dict::with_base(Arc::clone(&route.base_dict));
 
+        // The keys a per-request params file sets, which a query or form field
+        // must not shadow any more than a static params-file key. Empty for a
+        // route with no placeholder params file, so the common path pays only
+        // the empty Vec.
+        let mut per_request_param_keys: Vec<String> = Vec::new();
+
         // 3b. Params files whose path holds a `{placeholder}` resolve per
         // request, so they cannot live in the base. They go in first, ahead of
         // everything else in the overlay, which keeps them below the built-ins
@@ -2182,6 +2188,7 @@ impl FrameworkState {
 
             if let Some(m) = arc_m {
                 for (k, v) in m.as_ref() {
+                    per_request_param_keys.push(k.clone());
                     dict.insert(k.clone(), v.clone());
                 }
             }
@@ -2204,16 +2211,23 @@ impl FrameworkState {
 
         // 5. Query params — inserted at top level AND as a nested `query` map.
         //
-        // A query or form key never replaces a path parameter at the top
-        // level. The path value was validated in step 4 and the query value
-        // was not, so `/assets/a.css?relpath=../../x` must not reach a
-        // handler as `relpath`. The query value stays readable as
-        // `query.<name>`.
+        // A query or form key never replaces a key the site itself set at the
+        // top level: a config key, a global or params-file key, or a path
+        // parameter. The path value was validated in step 4 and the query
+        // value was not, so `/assets/a.css?relpath=../../x` must not reach a
+        // handler as `relpath`. The visitor's value stays readable as
+        // `query.<name>` (and, for a form field, at the top level when no
+        // site key shares its name).
         let is_path_param = |k: &str| path_params.iter().any(|(p, _)| p == k);
+        let is_reserved = |k: &str| {
+            is_path_param(k)
+                || route.base_dict.contains_key(k)
+                || per_request_param_keys.iter().any(|p| p == k)
+        };
         let mut query_map = Map::new();
         for (k, v) in parse_query_string(raw.query()) {
             query_map.insert(k.clone(), Value::String(v.clone()));
-            if !is_path_param(&k) {
+            if !is_reserved(&k) {
                 dict.insert(k, Value::String(v));
             }
         }
@@ -2235,7 +2249,7 @@ impl FrameworkState {
             match raw.content_type() {
                 Some(ct) if ct.contains("application/x-www-form-urlencoded") => {
                     for (k, v) in parse_form_body(raw.body()) {
-                        if !is_path_param(&k) {
+                        if !is_reserved(&k) {
                             dict.insert(k, Value::String(v));
                         }
                     }
@@ -3262,6 +3276,56 @@ mod tests {
             Handled::Done(resp) => resp,
             _ => panic!("a template route is answered by core"),
         }
+    }
+
+    /// A query or form field never shadows a config, global-params or
+    /// params-file key at the top level: `?auth_admin_page=x` leaves the
+    /// template's `auth_admin_page` as the config set it, and the visitor's
+    /// value stays readable as `query.auth_admin_page`.
+    #[test]
+    fn a_query_field_cannot_shadow_a_config_key() {
+        use std::io::Write;
+
+        let site_dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(site_dir.path().join("templates")).unwrap();
+        std::fs::write(
+            site_dir.path().join("templates/page.html.tmpl"),
+            "{{ auth_admin_page }}",
+        )
+        .unwrap();
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            f,
+            "auth_admin_page = \"real\"\n[[route]]\npath = \"/\"\ntemplate = \"templates/page.html.tmpl\"\n"
+        )
+        .unwrap();
+        let cfg = crate::config::load(f.path(), site_dir.path()).unwrap();
+        let state = FrameworkState::build(cfg, site_dir.path().to_path_buf(), &[], test_renderer())
+            .unwrap();
+
+        let raw = RawRequest {
+            version: "HTTP/1.1".to_string(),
+            method: "GET".to_string(),
+            path: "/".to_string(),
+            query: Some("auth_admin_page=x".to_string()),
+            headers: vec![],
+            body: vec![],
+        };
+        let (route, params) =
+            find_route(raw.path(), raw.method(), &state.routes).expect("route should match");
+        let dict = state.build_dict(&raw, route, &params).unwrap();
+        assert_eq!(
+            dict.get("auth_admin_page").and_then(|v| v.as_str()),
+            Some("real"),
+            "the config key must survive the query field"
+        );
+        assert_eq!(
+            dict.get("query")
+                .and_then(|q| q.get("auth_admin_page"))
+                .and_then(|v| v.as_str()),
+            Some("x"),
+            "the visitor's value stays readable under query"
+        );
     }
 
     const BIG_ROUTE: &str = "[[route]]\npath = \"/big\"\ntemplate = \"templates/big.html.tmpl\"\n";

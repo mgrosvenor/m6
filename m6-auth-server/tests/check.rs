@@ -344,6 +344,69 @@ fn a_deleted_user_is_401() {
     assert_eq!(json_body(&resp)["error"], "unauthorised");
 }
 
+/// A session token whose `iat` is older than the user's `sessions_valid_after`
+/// is refused. A logout, a password change and `sessions revoke-all` bump that
+/// timestamp, which is what ends a stolen session cookie without rotating the
+/// signing key.
+#[test]
+fn a_session_token_minted_before_the_revocation_timestamp_is_401() {
+    let env = setup_test_env("check-revoked");
+    seed_user(&env, "alice", "correct_pass");
+    let _guard = spawn_server(&env);
+
+    let user_id = {
+        let db = m6_auth::Db::open(&env.db_path).expect("open db");
+        db.user_get("alice").expect("get").expect("alice exists").id
+    };
+    // A token minted ten seconds ago, as a stolen session cookie would be.
+    let mut stolen = claims(ISSUER, AUDIENCE, &user_id);
+    stolen.iat = now_secs() - 10;
+    let token = signed_with_typ(&env, Some(TokenKind::Access.typ()), &stolen);
+
+    // The logout / password-change / revoke-all gesture.
+    {
+        let db = m6_auth::Db::open(&env.db_path).expect("open db");
+        db.sessions_revoke_for_user(&user_id).expect("revoke");
+    }
+
+    let resp = check(&env, &token);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "a session minted before the revocation must be refused\n{resp}"
+    );
+    assert_eq!(json_body(&resp)["error"], "unauthorised");
+}
+
+/// A real logout ends the session: the access token a login issued is refused
+/// at `/check` afterwards. The one-second sleep crosses the wall-clock second
+/// boundary, so the logout's timestamp is strictly later than the token's
+/// `iat` and the comparison is not a same-second tie.
+#[test]
+fn a_logout_ends_the_session_cookie() {
+    let env = setup_test_env("check-logout");
+    seed_user(&env, "bob", "correct_pass");
+    let _guard = spawn_server(&env);
+
+    let (access, refresh) = login_tokens(&env, "bob", "correct_pass");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+
+    let logout = http_request(
+        &env.socket_path,
+        &format!(
+            "POST /auth/logout HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={refresh}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(parse_status(&logout), 302, "logout failed\n{logout}");
+
+    let resp = check(&env, &access);
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "the session cookie must be refused after logout\n{resp}"
+    );
+}
+
 /// A missing credential is refused, and never reaches the database.
 #[test]
 fn a_missing_credential_is_401() {

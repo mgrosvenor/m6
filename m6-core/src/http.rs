@@ -441,6 +441,64 @@ pub fn header<'a>(headers: &'a (impl HeaderSource + ?Sized), name: &str) -> Opti
     headers.find(name)
 }
 
+/// Reconstruct the logical `Cookie` header from a request's header list.
+///
+/// HTTP/2 (and HTTP/3) clients are RFC-compliant to send several separate
+/// `cookie` header fields rather than one combined `a=1; b=2` field (RFC 7540
+/// §8.1.2.5). A `.find()` for "the cookie header" sees only the first such
+/// field and drops every cookie after it. The receiver must join multiple
+/// fields with `"; "` before reading them as one logical header, which is
+/// what this does. `None` when no cookie field is present.
+pub fn combined_cookie_header(headers: &(impl HeaderSource + ?Sized)) -> Option<String> {
+    let mut parts = headers.find_all("cookie").peekable();
+    parts.peek()?;
+    Some(parts.collect::<Vec<_>>().join("; "))
+}
+
+/// Whether an `Origin` header names the same site as the request's `Host`.
+///
+/// Both are compared with any port stripped and ASCII case ignored. The
+/// sandbox `null` origin and a missing or empty host never match: a request
+/// that cannot name its own origin is not same-site.
+fn origin_matches_host(origin: &str, host: Option<&str>) -> bool {
+    let after_scheme = origin
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(origin);
+    let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+    let origin_host = authority.split(':').next().unwrap_or(authority);
+    if origin_host.is_empty() || origin_host.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(host) = host else {
+        return false;
+    };
+    let host = host.split(':').next().unwrap_or(host);
+    !host.is_empty() && origin_host.eq_ignore_ascii_case(host)
+}
+
+/// Whether a state-changing request must be refused as cross-site.
+///
+/// False for GET and HEAD, which change no state. For every other method a
+/// `Sec-Fetch-Site: cross-site` value refuses it, and an `Origin` that names a
+/// different host than the request's own `Host` refuses it. A request carrying
+/// neither header (an older client) is allowed through, where the existing
+/// SameSite cookie rule is the defence.
+pub fn is_cross_site_post(
+    method: &str,
+    sec_fetch_site: Option<&str>,
+    origin: Option<&str>,
+    host: Option<&str>,
+) -> bool {
+    if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+        return false;
+    }
+    if sec_fetch_site.is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site")) {
+        return true;
+    }
+    origin.is_some_and(|origin| !origin_matches_host(origin, host))
+}
+
 #[cfg(test)]
 mod header_source_tests {
     use super::*;
@@ -467,5 +525,66 @@ mod header_source_tests {
         let h = hdrs();
         let got: Vec<&str> = h.find_all("Cookie").collect();
         assert_eq!(got, vec!["a=1", "b=2"]);
+    }
+
+    #[test]
+    fn combined_cookie_header_joins_split_fields() {
+        let h = vec![
+            ("cookie".to_string(), "a=1".to_string()),
+            ("cookie".to_string(), "b=2".to_string()),
+        ];
+        assert_eq!(combined_cookie_header(&h), Some("a=1; b=2".to_string()));
+        let none: Vec<(String, String)> = vec![];
+        assert_eq!(combined_cookie_header(&none), None);
+    }
+
+    #[test]
+    fn cross_site_post_refuses_only_the_two_headers() {
+        // GET and HEAD are never refused.
+        assert!(!is_cross_site_post("GET", Some("cross-site"), None, None));
+        assert!(!is_cross_site_post(
+            "HEAD",
+            Some("cross-site"),
+            Some("https://evil.example"),
+            None
+        ));
+
+        // Sec-Fetch-Site cross-site refuses a POST.
+        assert!(is_cross_site_post(
+            "POST",
+            Some("cross-site"),
+            None,
+            Some("example.com")
+        ));
+        // An Origin for another host refuses a POST.
+        assert!(is_cross_site_post(
+            "POST",
+            None,
+            Some("https://evil.example"),
+            Some("example.com")
+        ));
+        // A same-site Origin is allowed.
+        assert!(!is_cross_site_post(
+            "POST",
+            None,
+            Some("https://example.com"),
+            Some("example.com")
+        ));
+        // A port on either side is ignored.
+        assert!(!is_cross_site_post(
+            "POST",
+            None,
+            Some("https://example.com:8443"),
+            Some("example.com:443")
+        ));
+        // A sandbox origin is refused.
+        assert!(is_cross_site_post(
+            "POST",
+            None,
+            Some("null"),
+            Some("example.com")
+        ));
+        // No headers at all is allowed: older clients keep the cookie defence.
+        assert!(!is_cross_site_post("POST", None, None, Some("example.com")));
     }
 }

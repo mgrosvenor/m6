@@ -218,22 +218,26 @@ fn start_server() -> Server {
     .unwrap();
 
     // Alice must change her password before anything else; Bob is a normal
-    // user. Both carry the role the protected route requires.
+    // user. Both carry the role the protected route requires. The password is
+    // piped in, the way the deploy does, because `--password <pw>` is removed.
     for (name, must_change) in [("alice", true), ("bob", false)] {
         let mut cmd = Command::new(binary("m6-auth-cli"));
-        cmd.arg(site.join("configs/m6-auth.conf")).args([
-            "user",
-            "add",
-            name,
-            "--role",
-            "admins",
-            "--password",
-            "right",
-        ]);
+        cmd.arg(site.join("configs/m6-auth.conf"))
+            .args(["user", "add", name, "--role", "admins", "--password-stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
         if must_change {
             cmd.arg("--must-change-password");
         }
-        let out = cmd.output().expect("run m6-auth-cli user add");
+        let mut child = cmd.spawn().expect("spawn m6-auth-cli user add");
+        child
+            .stdin
+            .take()
+            .expect("the stdin pipe")
+            .write_all(b"right\n")
+            .expect("write the password");
+        let out = child.wait_with_output().expect("run m6-auth-cli user add");
         assert!(
             out.status.success(),
             "seed user {name} failed: {}",
@@ -593,5 +597,59 @@ fn a_normal_user_is_unaffected() {
         resp.status, 200,
         "a normal user must be served\n{}",
         resp.headers
+    );
+}
+
+/// A state-changing request to a protected route is refused 403 when it is
+/// cross-site, before the auth check: `Sec-Fetch-Site: cross-site` or an
+/// `Origin` naming another host. A client that sends neither header reaches the
+/// auth gate, keeping old clients working.
+#[test]
+fn a_cross_site_post_to_a_protected_route_is_refused() {
+    let srv = start_server();
+    let tls = srv.tls();
+
+    let cross_origin = request(
+        srv.port,
+        &tls,
+        "POST",
+        "/private/secret.txt",
+        &[("Origin", "https://evil.example")],
+        Some("x=1"),
+    );
+    assert_eq!(
+        cross_origin.status, 403,
+        "an Origin naming another host must be refused\n{}",
+        cross_origin.headers
+    );
+
+    let cross_fetch = request(
+        srv.port,
+        &tls,
+        "POST",
+        "/private/secret.txt",
+        &[("Sec-Fetch-Site", "cross-site")],
+        Some("x=1"),
+    );
+    assert_eq!(
+        cross_fetch.status, 403,
+        "Sec-Fetch-Site cross-site must be refused\n{}",
+        cross_fetch.headers
+    );
+
+    // No headers: the request reaches the auth gate, which answers 401 for a
+    // missing credential (this is not a browser request).
+    let plain = request(
+        srv.port,
+        &tls,
+        "POST",
+        "/private/secret.txt",
+        &[],
+        Some("x=1"),
+    );
+    assert_eq!(
+        plain.status, 401,
+        "a client with neither header must reach the auth gate\n{}",
+        plain.headers
     );
 }

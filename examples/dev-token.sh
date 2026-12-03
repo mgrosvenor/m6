@@ -21,8 +21,8 @@ OUT="$4"
 # purge-write) would otherwise hand out a token whose user lacks the role, and
 # every PURGE with it is refused. m6-auth reads roles from the database at each
 # check, so the grant counts at once and an existing token needs no reissue.
-m6-auth-cli "$CONF" user add "$USER_NAME" --role "$ROLE" \
-    --password "$(openssl rand -hex 16)" >/dev/null 2>&1 || true
+openssl rand -hex 16 | m6-auth-cli "$CONF" user add "$USER_NAME" --role "$ROLE" \
+    --password-stdin >/dev/null 2>&1 || true
 m6-auth-cli "$CONF" user roles "$USER_NAME" --set "$ROLE" >/dev/null 2>&1
 
 if [ ! -s "$OUT" ] || [ -n "$(find "$OUT" -mtime +25 2>/dev/null)" ]; then

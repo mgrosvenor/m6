@@ -69,6 +69,12 @@ pub struct PasskeyRecord {
 /// One account's lock state: how many consecutive failures it has, and the
 /// Unix time the lock ends (0 when not locked). Stored in `account_locks`, so
 /// a restart forgets nothing.
+///
+/// The lock is a growing delay, not a fixed 24 hours: each consecutive failure
+/// doubles the delay from `[rate_limit] account_delay_initial_secs` up to
+/// `account_delay_max_secs`. A correct password clears the count, so the
+/// owner's own address can always get back in after the short window, and an
+/// attacker cannot hold the account shut for a day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountLock {
     pub failures: u32,
@@ -80,6 +86,19 @@ impl AccountLock {
     pub fn is_locked(&self, now: i64) -> bool {
         self.locked_until > now
     }
+}
+
+/// The delay one failed password buys: `initial_secs` doubled per consecutive
+/// failure, capped at `max_secs`. `failures` is the count this failure brings
+/// the account to, so the first failure delays one interval, the second two,
+/// the third four and so on. The doubling is a saturating shift, so a count
+/// past 63 cannot wrap the cap into a short lock.
+fn progressive_delay(initial_secs: u64, max_secs: u64, failures: u32) -> u64 {
+    let initial = initial_secs.max(1);
+    let cap = max_secs.max(initial);
+    let shift = failures.saturating_sub(1).min(63);
+    let doubled = initial.saturating_mul(1u64 << shift);
+    doubled.min(cap)
 }
 
 // ── Error type ───────────────────────────────────────────────────────────────
@@ -150,7 +169,8 @@ CREATE TABLE IF NOT EXISTS users (
     password   TEXT NOT NULL,
     roles      TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    must_change_password INTEGER NOT NULL DEFAULT 0
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    sessions_valid_after INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS groups (
@@ -167,7 +187,8 @@ CREATE TABLE IF NOT EXISTS memberships (
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     token_hash TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    used       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -220,6 +241,26 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !names.iter().any(|n| n == "must_change_password") {
         conn.execute(
             "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !names.iter().any(|n| n == "sessions_valid_after") {
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN sessions_valid_after INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let mut refresh_names = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(refresh_tokens)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            refresh_names.push(name?);
+        }
+    }
+    if !refresh_names.iter().any(|n| n == "used") {
+        conn.execute(
+            "ALTER TABLE refresh_tokens ADD COLUMN used INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -551,6 +592,31 @@ impl Db {
         Ok(exists)
     }
 
+    /// The Unix time every session token minted before it is refused at
+    /// `/check`. A logout, a password change and `sessions revoke-all` bump it,
+    /// which is what lets a stolen session cookie be ended without rotating
+    /// the signing key.
+    pub fn user_sessions_valid_after(&self, user_id: &str) -> Result<i64> {
+        let value: i64 = self.0.query_row(
+            "SELECT sessions_valid_after FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+        Ok(value)
+    }
+
+    /// End every session token minted before now for one user, by moving
+    /// `sessions_valid_after` to the current time. The refresh tokens of that
+    /// user are not touched here: each caller decides whether they go too.
+    pub fn sessions_revoke_for_user(&self, user_id: &str) -> Result<()> {
+        let now = crate::jwt::now_secs();
+        self.0.execute(
+            "UPDATE users SET sessions_valid_after = ?1 WHERE id = ?2",
+            params![now, user_id],
+        )?;
+        Ok(())
+    }
+
     pub fn user_delete(&self, username: &str) -> Result<()> {
         let n = self
             .0
@@ -808,6 +874,49 @@ impl Db {
         }
     }
 
+    /// The user a refresh token names and whether it was already used, for a
+    /// token that still exists and has not expired. `None` for a token that
+    /// does not exist or has expired.
+    pub fn refresh_token_get(&self, token_hash: &str) -> Result<Option<(String, bool)>> {
+        let now = crate::jwt::now_secs();
+
+        let result = self.0.query_row(
+            "SELECT user_id, used FROM refresh_tokens WHERE token_hash = ?1 AND expires_at > ?2",
+            params![token_hash, now],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?)),
+        );
+
+        match result {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AuthError::Db(e)),
+        }
+    }
+
+    /// Rotate a refresh token: mark the presented one used and store its
+    /// replacement. One transaction, so a reuse racing a rotation cannot see a
+    /// half-written pair.
+    pub fn refresh_token_rotate(
+        &self,
+        old_hash: &str,
+        new_hash: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE refresh_tokens SET used = 1 WHERE token_hash = ?1",
+            params![old_hash],
+        )?;
+        tx.execute(
+            "INSERT INTO refresh_tokens (token_hash, user_id, expires_at, used)
+             VALUES (?1, ?2, ?3, 0)",
+            params![new_hash, user_id, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn refresh_token_revoke(&self, token_hash: &str) -> Result<()> {
         self.0.execute(
             "DELETE FROM refresh_tokens WHERE token_hash = ?1",
@@ -824,16 +933,20 @@ impl Db {
         Ok(())
     }
 
-    /// Delete every refresh-token row, for the key-rotation step.
+    /// Delete every refresh-token row and end every session token minted so
+    /// far, the `sessions revoke-all` gesture.
     ///
-    /// This is the interim form of the auth API design's `sessions revoke-all`.
-    /// The auth generation, the new epoch and list key, and the acknowledgement
-    /// from every cache arrive with the token-rules step. At this tip no node
-    /// holds a decision list, so this deletion is the whole effect of
-    /// `revoke-all` on refresh tokens. One DELETE is one transaction, and it
-    /// returns the number of rows it removed.
+    /// A session token is refused at `/check` when its `iat` is older than the
+    /// user's `sessions_valid_after`, so moving that timestamp forward for
+    /// every user is what ends the access tokens; deleting the refresh rows is
+    /// what stops new ones being minted. One transaction, and the number of
+    /// refresh rows removed is returned.
     pub fn sessions_revoke_all(&self) -> Result<usize> {
-        let deleted = self.0.execute("DELETE FROM refresh_tokens", [])?;
+        let now = crate::jwt::now_secs();
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("UPDATE users SET sessions_valid_after = ?1", params![now])?;
+        let deleted = tx.execute("DELETE FROM refresh_tokens", [])?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -955,26 +1068,34 @@ impl Db {
         }
     }
 
-    /// Record one failed login and return the account's new lock state. When
-    /// the failures reach `max_attempts`, the account locks until
-    /// `now + lock_secs`. A username with no user row is not recorded, so a
-    /// missing username never gains a lock row.
+    /// Record one failed password and return the account's new lock state.
+    ///
+    /// The delay doubles per consecutive failure from `initial_secs`, capped at
+    /// `max_secs`, and the account is locked until the delay ends. A failure
+    /// that arrives after the previous delay has passed restarts the count at
+    /// one, so a slow trickle of guesses never climbs to the cap. A username
+    /// with no user row is not recorded, so a missing username never gains a
+    /// lock row.
     pub fn account_lock_record_failure(
         &self,
         username: &str,
-        max_attempts: u32,
-        lock_secs: i64,
+        initial_secs: u64,
+        max_secs: u64,
     ) -> Result<AccountLock> {
         let now = crate::jwt::now_secs();
-        let lock_until = now + lock_secs;
+        let current = self.account_lock_status(username)?;
+        let failures = if current.locked_until > now {
+            current.failures.saturating_add(1)
+        } else {
+            1
+        };
+        let delay = progressive_delay(initial_secs, max_secs, failures);
+        let locked_until = now + delay as i64;
         self.0.execute(
             "INSERT INTO account_locks (user_id, failures, locked_until)
-             SELECT id, 1, CASE WHEN ?2 <= 1 THEN ?3 ELSE 0 END
-             FROM users WHERE username = ?1
-             ON CONFLICT(user_id) DO UPDATE SET
-                 failures = failures + 1,
-                 locked_until = CASE WHEN failures + 1 >= ?2 THEN ?3 ELSE locked_until END",
-            params![username, max_attempts as i64, lock_until],
+             SELECT id, ?2, ?3 FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET failures = ?2, locked_until = ?3",
+            params![username, failures as i64, locked_until],
         )?;
         self.account_lock_status(username)
     }
@@ -1904,30 +2025,45 @@ mod tests {
         assert_eq!(lock.failures, 0);
     }
 
-    /// Five failures lock the account for `lock_secs`, and a correct password
+    /// The delay doubles per failure and stops at the cap: with an initial of
+    /// one second and a cap of eight it is 1, 2, 4, 8, 8.
+    #[test]
+    fn test_progressive_delay_doubles_and_caps() {
+        assert_eq!(progressive_delay(1, 8, 1), 1);
+        assert_eq!(progressive_delay(1, 8, 2), 2);
+        assert_eq!(progressive_delay(1, 8, 3), 4);
+        assert_eq!(progressive_delay(1, 8, 4), 8);
+        assert_eq!(progressive_delay(1, 8, 5), 8);
+        assert_eq!(progressive_delay(1, 900, 11), 900, "1024 is capped");
+        assert_eq!(progressive_delay(5, 900, 1), 5);
+        assert_eq!(
+            progressive_delay(0, 0, 1),
+            1,
+            "the initial is floored at one"
+        );
+        assert_eq!(
+            progressive_delay(1, 900, 100),
+            900,
+            "a huge count must not overflow the cap"
+        );
+    }
+
+    /// Each failure locks the account, the count grows, and a correct password
     /// clears the count.
     #[test]
-    fn test_account_lock_records_failures_and_clear_resets() {
+    fn test_account_lock_doubles_the_delay_and_clear_resets() {
         let (db, _f) = tmp_db();
         db.user_create_test("alice", "pass", &[]).expect("user");
-        for i in 1..=5 {
+        for i in 1..=5u32 {
             let lock = db
-                .account_lock_record_failure("alice", 5, 86400)
+                .account_lock_record_failure("alice", 1, 8)
                 .expect("record");
             assert_eq!(lock.failures, i, "failure {i} must be recorded");
-            if i < 5 {
-                assert!(
-                    !lock.is_locked(crate::jwt::now_secs()),
-                    "failure {i} must not lock the account"
-                );
-            }
+            assert!(
+                lock.is_locked(crate::jwt::now_secs()),
+                "failure {i} must lock the account"
+            );
         }
-        assert!(
-            db.account_lock_status("alice")
-                .expect("status")
-                .is_locked(crate::jwt::now_secs()),
-            "the fifth failure must lock the account"
-        );
 
         db.account_lock_clear("alice").expect("clear");
         let lock = db.account_lock_status("alice").expect("status");
@@ -1935,15 +2071,36 @@ mod tests {
         assert_eq!(lock.failures, 0, "a success clears the count");
     }
 
+    /// A failure recorded after the previous delay has passed restarts the
+    /// count at one, so a slow trickle of guesses stays at the base delay.
+    #[test]
+    fn test_account_lock_restarts_after_the_delay_passes() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        for _ in 0..3 {
+            db.account_lock_record_failure("alice", 1, 64)
+                .expect("record");
+        }
+        assert_eq!(db.account_lock_status("alice").expect("status").failures, 3);
+        // Move the lock's end into the past and fail once more.
+        db.account_lock_set_locked_until("alice", crate::jwt::now_secs() - 1)
+            .expect("expire the lock");
+        let lock = db
+            .account_lock_record_failure("alice", 1, 64)
+            .expect("record");
+        assert_eq!(
+            lock.failures, 1,
+            "a failure after the delay restarts at one"
+        );
+    }
+
     /// `account_lock_unlock` ends the lock and resets the count.
     #[test]
     fn test_account_lock_unlock() {
         let (db, _f) = tmp_db();
         db.user_create_test("alice", "pass", &[]).expect("user");
-        for _ in 0..5 {
-            db.account_lock_record_failure("alice", 5, 86400)
-                .expect("record");
-        }
+        db.account_lock_record_failure("alice", 1, 64)
+            .expect("record");
         assert!(db
             .account_lock_status("alice")
             .expect("status")
@@ -1952,6 +2109,48 @@ mod tests {
         let lock = db.account_lock_status("alice").expect("status");
         assert!(!lock.is_locked(crate::jwt::now_secs()));
         assert_eq!(lock.failures, 0);
+    }
+
+    // ── Session revocation ───────────────────────────────────────────────────
+
+    /// A fresh account accepts every session token (the timestamp is zero), and
+    /// `sessions_revoke_for_user` moves it to now.
+    #[test]
+    fn test_sessions_revoke_for_user_bumps_the_timestamp() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("user");
+        let before = db
+            .user_sessions_valid_after(&user.id)
+            .expect("read the timestamp");
+        assert_eq!(before, 0, "a fresh account must accept every session");
+
+        db.sessions_revoke_for_user(&user.id).expect("revoke");
+        let after = db
+            .user_sessions_valid_after(&user.id)
+            .expect("read the timestamp");
+        assert!(
+            after > 0 && after >= crate::jwt::now_secs() - 1,
+            "the timestamp must move to now, got {after}"
+        );
+    }
+
+    /// `sessions_revoke_all` moves every user's timestamp and deletes every
+    /// refresh row.
+    #[test]
+    fn test_sessions_revoke_all_ends_every_session_and_refresh_row() {
+        let (db, _f) = tmp_db();
+        let alice = db.user_create_test("alice", "pass", &[]).expect("user");
+        let bob = db.user_create_test("bob", "pass", &[]).expect("user");
+        db.refresh_token_store(&alice.id, "hash-a", i64::MAX)
+            .expect("store");
+        db.refresh_token_store(&bob.id, "hash-b", i64::MAX)
+            .expect("store");
+
+        let deleted = db.sessions_revoke_all().expect("revoke all");
+        assert_eq!(deleted, 2, "both refresh rows must be deleted");
+        assert!(db.user_sessions_valid_after(&alice.id).expect("read") > 0);
+        assert!(db.user_sessions_valid_after(&bob.id).expect("read") > 0);
+        assert!(db.refresh_token_verify("hash-a").expect("verify").is_none());
     }
 
     #[test]

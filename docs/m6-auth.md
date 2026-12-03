@@ -140,8 +140,8 @@ Take from it that `[storage]` and `[keys]` are the required sections, that the i
 | `[keys]` | `public_key` | string | required | path to the PEM public key, absolute |
 | `[rate_limit]` | `max_attempts` | integer | `5` | failed logins allowed per address per window |
 | `[rate_limit]` | `window_secs` | integer | `900` | length of the failure window in seconds |
-| `[rate_limit]` | `account_max_attempts` | integer | `5` | consecutive failures that lock an account |
-| `[rate_limit]` | `account_lock_secs` | integer | `86400` | how long an account lock lasts, in seconds |
+| `[rate_limit]` | `account_delay_initial_secs` | integer | `1` | the delay one failed password buys, in seconds |
+| `[rate_limit]` | `account_delay_max_secs` | integer | `900` | the cap the delay doubles toward, in seconds |
 | `[routes]` | `prefix` | string | `/auth` | the prefix of the six login routes, which answer at `<prefix>/login`, `<prefix>/refresh`, `<prefix>/logout`, `<prefix>/password` and `<prefix>/public-key` |
 | `[routes]` | `login_page` | string | `/login` | the page a failed login and a failed browser refresh redirect to |
 | `[routes]` | `change_password_page` | string | `/change-password` | the page a forced password change and a failed change redirect to |
@@ -226,10 +226,10 @@ systemd copies a credential when the unit starts, so each restart delivers the n
 The service signs with the new key from the restart.
 An access token signed with the old key fails its signature check, so `/check` answers 401 at the next request.
 
-`sessions revoke-all` ends every refresh token by deleting every `refresh_tokens` row.
+`sessions revoke-all` ends every refresh token by deleting every `refresh_tokens` row, and ends every session token by moving every user's `sessions_valid_after` forward.
 The refresh route matches the SHA-256 hash of the token to a row, so a deleted row refuses the next refresh.
 A key change alone leaves a refresh token usable until its `exp`, because the refresh route never checks a signature (section 5.2).
-The command is therefore the step that ends a stolen refresh token.
+The command is therefore the step that ends a stolen refresh token and a stolen session cookie.
 
 Section 4.3 gives the key formats and the commands that generate them.
 
@@ -275,6 +275,11 @@ This section gives each route's request and response, beginning with login.
 `POST /auth/login` accepts a form body or a JSON body, chosen by `Content-Type`.
 A `Content-Type` containing `application/json` takes the JSON path.
 Any other content type takes the form path.
+
+A state-changing request that carries `Sec-Fetch-Site: cross-site`, or an `Origin` naming another host, is refused 403 before any work.
+A request that sends neither header is allowed, so older clients keep working behind the `SameSite` cookie rule.
+The same cross-site check guards login, logout, password change and every passkey route.
+A cookie carried in a later `Cookie` header field is read the same as one in the first, because HTTP/2 and HTTP/3 clients may split the fields.
 
 A form login sends `username`, `password` and an optional `next`.
 
@@ -322,8 +327,9 @@ The flag shows up at `POST /check`: the service refuses the session on every rou
 
 ### 5.2. Refresh
 
-`POST /auth/refresh` issues a new access token from a bearer client's `{"refresh_token": "..."}` and leaves the refresh token valid.
+`POST /auth/refresh` issues a new access token from a bearer client's `{"refresh_token": "..."}` and rotates the refresh token: the presented one is marked used and a new one is returned.
 The browser refresh is a `GET` on the same path: it reads the `refresh` cookie, and the edge sends it there with `?next=<page>`.
+The browser answer sets both a new session cookie and a new refresh cookie.
 
 A browser refresh answers 302.
 On success the `Location` is the `next` value when it passes the same predicate as a login `next`, and `/` otherwise.
@@ -335,27 +341,29 @@ Take from it that a failed refresh is a 401 and a malformed body is a 400.
 
 | condition | status | body |
 |---|---|---|
-| valid refresh token | 200 | `{"access_token": "...", "expires_in": 900}` |
+| valid refresh token | 200 | `{"access_token": "...", "refresh_token": "...", "expires_in": 900}` |
 | malformed body | 400 | `{"error":"bad_request"}` |
 | invalid or expired token | 401 | `{"error":"invalid_token"}` |
 
 **Table 6: the three JSON refresh outcomes.**
 
-The service matches the SHA-256 hash of the token to the `refresh_tokens` row, which carries the expiry, and loads the user for current groups and roles.
+The service matches the SHA-256 hash of the token to the `refresh_tokens` row, which carries the expiry and a used marker, and loads the user for current groups and roles.
+A valid refresh answers a new refresh token and marks the presented one used.
+Presenting a token that was already used is the reuse signal: the service revokes every refresh token of that user and answers 401.
 The route verifies no signature, so a key change alone leaves a refresh token usable.
-The refresh token stays the same across refreshes and works until its expiry or a revoke.
 Section 6 gives both token shapes.
 
 ### 5.3. Logout
 
-`POST /auth/logout` clears the browser's cookies and revokes refresh tokens.
+`POST /auth/logout` clears the browser's cookies, revokes refresh tokens and ends the user's session tokens.
 The browser path needs no valid session and answers 302 to `/` with both cookies cleared.
 The refresh cookie's `Path` is `<prefix>`, so a browser sends it to this route, and the service revokes the refresh row it names.
 A bearer client sends `Authorization: Bearer <access token>`.
-The service decodes the access token, deletes every refresh token of that user and answers 204.
-An invalid bearer token also gets 204 and revokes nothing.
+The service decodes the access token, checks an API token's row the way `/check` does, deletes every refresh token of that user and answers 204.
+A bearer token that is invalid, or an API token whose row is revoked, answers 401 and revokes nothing.
 
-An access token stays valid at the service until its `exp`, and the service keeps no access-token revocation list.
+Every logout also moves the user's `sessions_valid_after` timestamp forward, so a session token minted before the logout is refused at the next `/check`.
+A stolen session cookie therefore ends at logout, without waiting for its `exp` and without rotating the signing key.
 
 ### 5.4. Public key
 
@@ -371,6 +379,8 @@ The 200 carries `Cache-Control: no-store`, and nothing caches the answer, so a r
 A route with `require` calls it, and the edge applies that route's requirement to the identity in the answer.
 
 A missing, invalid or expired token is 401 `{"error":"unauthorised"}`.
+A session token whose `iat` is older than the user's `sessions_valid_after` timestamp is the same 401.
+Logout, a password change and `sessions revoke-all` move that timestamp forward, which is what ends a session before its `exp`.
 A user who is absent from the database, including a deleted user, is the same 401.
 A locked database is 503 `{"error":"unavailable"}` at once, because m6-http's 50 ms deadline is shorter than this service's one-second deferral.
 The 401 refuses this request, and the 503 reports a database the service could not read.
@@ -391,7 +401,7 @@ A wrong `current_password` counts toward the per-address budget and the account 
 The new password must be at least `min_password_length` characters, must match `new_password_confirm`, and must differ from `current_password`.
 No composition rule beyond the length applies, per NIST 800-63B.
 
-On success the service sets the new password, which clears the `must_change_password` flag, revokes every refresh token of the user, and issues a normal session and a refresh token.
+On success the service sets the new password, which clears the `must_change_password` flag, revokes every refresh token and every earlier session token of the user, and issues a normal session and a refresh token.
 The answer is 302 to `next`, validated the same way as a login `next`, with the session and refresh cookies.
 A failure answers 302 to `<change_password_page>?error=<code>&next=<encoded next>` with a stable code: `invalid_current` for a wrong current password or a locked account, `too_short` when the new password is shorter than `min_password_length`, `mismatch` when the two new passwords differ, and `same_as_current` when the new password equals the current one.
 
@@ -521,9 +531,9 @@ Section 10 covers the two limits the login route applies: one by address, in mem
 ## 10. Rate limiting
 
 The login route limits failed passwords by client address and by account.
-Table 3 gives the four `[rate_limit]` keys.
-The per-address budget defaults to 5 failures in 900 seconds, and the per-account lock defaults to 5 consecutive failures locking the account for 86400 seconds.
-The address budget lives in memory and a restart clears it; the account lock lives in the auth database and a restart forgets nothing.
+Table 4 gives the four `[rate_limit]` keys.
+The per-address budget defaults to 5 failures in 900 seconds, and the per-account delay starts at 1 second and doubles per consecutive failure up to 900 seconds.
+The address budget lives in memory and a restart clears it; the account delay lives in the auth database and a restart forgets nothing.
 
 `window_secs = 0` makes every address count expire at once, which turns the address throttle off.
 
@@ -534,10 +544,13 @@ The value is the whole seconds until the window ends, rounded up, so it is never
 The window is measured from the most recent failure, so five failures each inside the window use up the budget however long the series takes.
 A block lifts after `window_secs` with no further failure.
 
-The account lock is a second, separate limit: five consecutive failures on one username lock that account for `account_lock_secs`, whatever address each failure came from.
-A locked account is refused before the password is checked, and the answer is exactly the wrong-password answer, so the lock is not revealed.
-The lock ends when the time passes, when a login succeeds after that, or when `m6-auth-cli user unlock <username>` clears it by hand.
+The account delay is a second, separate limit, and it is a growing delay rather than a fixed 24-hour lock.
+The first failed password locks the account for `account_delay_initial_secs`, each further consecutive failure doubles the delay, and the doubling stops at `account_delay_max_secs`.
+A failure that arrives after the previous delay has passed restarts the count at one, so a slow trickle of guesses never climbs to the cap.
+A delayed account is refused before the password is checked, and the answer is exactly the wrong-password answer, so the delay is not revealed.
+The delay ends when the time passes, when a login succeeds after that, or when `m6-auth-cli user unlock <username>` clears it by hand.
 The count lives in `account_locks`, so a restart does not clear it.
+A passkey login is not blocked by a password-failure delay.
 
 The login listener is a Unix socket, so the service keys the count on the value of `X-Forwarded-For`, then `X-Real-IP`.
 When neither is present, the address is the string `unix`.
@@ -593,19 +606,21 @@ Take from it that every login attempt is recorded with the address and every fai
 | event | level | fields |
 |---|---|---|
 | login success | info | `username`, `ip` |
-| login failure | warn | `username`, `known_user`, `ip`, `reason` |
+| login failure | warn | `known_user`, `ip`, `reason`, and `username` only when `known_user` is true |
 | login requires a password change | info | `username`, `ip` |
 | password changed | info | `username`, `ip` |
 | password change failure | warn | `username`, `known_user`, `ip`, `reason` |
-| account locked | warn | `username`, `ip`, `lock_secs` |
+| account locked | warn | `username`, `ip`, `delay_secs` |
 | login refused, account locked | warn | `username`, `ip` |
 | rate limit exceeded | warn | `ip` |
 | token refresh | info | `user_id` |
+| refresh token reuse | warn | `user_id` |
 | logout | info | `user_id` |
 
 **Table 10: the log events this service adds to the core lifecycle lines.**
 
 A `username` in the log is the request's username, cleaned by [`m6-core`](m6-core-reference.md)'s `clean_log_field`: control characters become their escaped form and the value is cut to 64 characters on a character boundary, so one request writes one line and cannot forge a field.
+A login failure writes the username only when the account exists, so a password typed into the username box by mistake never reaches the log as a value.
 `known_user` is true when the username names an existing account, and the answer to the client is the same either way.
 The `account locked` line is written on the failure that reaches the maximum, and `login refused, account locked` on each later attempt while the account stays locked.
 No HTML escaping is done on these values: a page that later shows the log escapes them at render time.

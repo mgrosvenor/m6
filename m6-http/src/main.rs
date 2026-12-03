@@ -5776,6 +5776,24 @@ fn handle_request_inner(
     // holds a refresh cookie), and a credential lacking the role gets the
     // site's own 403 page rather than JSON.
     if let Some(ref require) = route.require {
+        // The cross-site gate for a state-changing request on a protected
+        // route: a browser's same-site POST carries Sec-Fetch-Site and Origin,
+        // and a cross-site form post is refused here before the auth check.
+        // GET and HEAD, and requests carrying neither header (older clients),
+        // are left to the route's own gate.
+        let cross_site = {
+            let host = origin_host(req, &state.config);
+            m6_core::http::is_cross_site_post(
+                &req.method,
+                m6_core::headers::get(&req.headers[..], "sec-fetch-site"),
+                m6_core::headers::get(&req.headers[..], "origin"),
+                Some(host),
+            )
+        };
+        if cross_site {
+            warn!(path = %req.path, require = %require, "auth: cross-site request refused");
+            return request_error(403, req, client_ip, state, None, registry, from_internal);
+        }
         let auth_backend = auth_backend_name(state);
         let plan = CheckPlan {
             req,

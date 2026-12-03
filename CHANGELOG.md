@@ -58,6 +58,46 @@ The released versions, newest first:
   Challenges are single-use, expire after `challenge_ttl` and are capped by a new `m6_core::limits` `challenges` count.
   Verified by `m6-auth-server/tests/passkeys.rs`, which drives the real binary with the `webauthn-authenticator-rs` virtual authenticator and asserts a replayed challenge, a wrong origin and a wrong relying-party id are refused, a cloned authenticator is refused by counter regression, an expired or reused enrolment code is refused, and passwordless mode refuses a password login.
 
+### Security
+
+A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands with a test that reproduces the symptom and fails first.
+
+- **A session token can now be revoked.**
+  The users table gains `sessions_valid_after`, and `/check` refuses a session token whose `iat` is older than it.
+  Logout, a password change and `m6-auth-cli sessions revoke-all` move it forward, so a stolen session cookie ends at the next request instead of living out its `access_ttl`.
+  Verified by `a_session_token_minted_before_the_revocation_timestamp_is_401` and `a_logout_ends_the_session_cookie` in `m6-auth-server/tests/check.rs`.
+- **The 24-hour account lock is a growing delay.**
+  Each consecutive failed password doubles the delay from one second, capped at 15 minutes, instead of locking the account for a day after five failures.
+  A failure after the delay passes restarts the count, and a passkey login is not blocked by password failures.
+  Verified by the unit tests in `m6-auth/src/lib.rs` and `t13`/`t14` in `m6-auth-server/tests/integration.rs`.
+- **Query and form fields cannot shadow config or params-file keys.**
+  `?auth_admin_page=x` no longer rewrites the value the site set, and the visitor's value stays readable as `query.auth_admin_page`.
+  Verified by `a_query_field_cannot_shadow_a_config_key` in `m6-core/src/site.rs`.
+- **Cross-site state-changing requests are refused.**
+  m6-http refuses a non-GET/HEAD request on a `require` route that carries `Sec-Fetch-Site: cross-site` or an `Origin` naming another host, and m6-auth-server applies the same check to login, logout, password and every passkey route.
+  A request carrying neither header is allowed, keeping older clients behind the `SameSite` cookie rule.
+  Verified by `cross_site_post_refuses_only_the_two_headers` in `m6-core/src/http.rs`, `a_cross_site_login_post_is_refused` in `m6-auth-server/tests/integration.rs` and `a_cross_site_post_to_a_protected_route_is_refused` in `m6-http/tests/auth_password_change.rs`.
+- **Refresh tokens rotate, and reuse is detected.**
+  A refresh marks the presented token used and answers a new one; presenting a used token revokes every refresh token of that user.
+  Verified by `a_refresh_rotates_the_token_and_reuse_revokes_all` in `m6-auth-server/tests/integration.rs`.
+- **A login failure logs the username only for a real account.**
+  A password typed into the username box, or a probe for usernames, no longer reaches the log as a value.
+  Verified by `a_login_failure_log_names_the_username_and_whether_it_exists` and `a_hostile_username_is_escaped_into_one_log_field` in `m6-auth-server/tests/must_change_password.rs`.
+- **An API logout checks the token's row the way `/check` does.**
+  A revoked API token is refused 401 and revokes nothing.
+  Verified by `a_revoked_api_token_is_refused_at_logout` in `m6-auth-server/tests/integration.rs`.
+- **The auth server reads every `Cookie` header field.**
+  A session or refresh cookie in a later field is read the same as one in the first.
+  Verified by `a_refresh_cookie_in_a_later_field_is_read` in `m6-auth-server/tests/integration.rs`.
+
+### Migration
+
+- `[rate_limit] account_max_attempts` and `account_lock_secs` are replaced by `account_delay_initial_secs` (default 1) and `account_delay_max_secs` (default 900).
+  The old keys are ignored, so a config that set them keeps the new defaults.
+- `m6-auth-cli` no longer accepts `--password <pw>`, because a password on the command line is visible in `ps` and shell history.
+  Use `--password-stdin` or the prompt; passing the old flag is refused with that pointer.
+- The auth database gains `sessions_valid_after` on `users` and `used` on `refresh_tokens`, applied automatically at the next start.
+
 ## 1.19.0, 2026-12-02
 
 **1.19.0-rc.3 released unchanged: configurable auth paths, a forced password change at first login, per-account login limits, the browser refresh flow, password input on stdin for `m6-auth-cli`, and request-derived values validated and escaped at every output.**

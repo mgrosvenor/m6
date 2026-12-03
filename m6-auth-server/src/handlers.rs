@@ -5,7 +5,7 @@ use m6_auth::webauthn::{
     Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn as WebauthnEngine,
 };
 use m6_auth::{AuthError, Db, LOG_USERNAME_MAX_CHARS};
-use m6_core::http::{RawRequest, RawResponse};
+use m6_core::http::{combined_cookie_header, is_cross_site_post, RawRequest, RawResponse};
 // Form parsing, percent coding and cookie lookup are core's. This file had its
 // own of each; `url_decode` in particular was a second copy of the Latin-1
 // defect that reached production through a contact form, and it had to be
@@ -44,11 +44,13 @@ pub struct AppState {
     /// borrow is held across a call that returns to it, so a borrow cannot fail
     /// at run time.
     pub rate_limiter: RefCell<RateLimiter>,
-    /// Consecutive failures that lock an account, and how long the lock lasts.
-    /// The lock is keyed by username in the auth database, so a restart forgets
-    /// nothing, unlike the per-IP budget above.
-    pub account_lock_max_attempts: u32,
-    pub account_lock_secs: u64,
+    /// The growing per-account delay: the first failed password locks the
+    /// account for `account_delay_initial_secs`, and each further consecutive
+    /// failure doubles it up to `account_delay_max_secs`. Keyed by username in
+    /// the auth database, so a restart forgets nothing, unlike the per-IP
+    /// budget above.
+    pub account_delay_initial_secs: u64,
+    pub account_delay_max_secs: u64,
     /// The WebAuthn ceremony engine, `None` when the config names no
     /// `[passkey]` section, in which case the passkey routes answer 404.
     pub webauthn: Option<WebauthnEngine>,
@@ -175,6 +177,11 @@ fn handle_login(
     peer_ip: &str,
     verified: Option<&m6_auth::User>,
 ) -> Result<RawResponse, Busy> {
+    // A cross-site form post is refused before any work, behind the SameSite
+    // cookie rule. An older client that sends neither header is allowed.
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     // `[passkey] passwordless` removes the password route: the endpoint is then
     // absent, so a password login is refused before any check runs.
     if state.passwordless {
@@ -236,14 +243,14 @@ fn record_password_failure(
     note_login_failure(state, peer_ip);
     let lock = db.account_lock_record_failure(
         username,
-        state.account_lock_max_attempts,
-        state.account_lock_secs as i64,
+        state.account_delay_initial_secs,
+        state.account_delay_max_secs,
     )?;
     if lock.is_locked(now_secs()) {
         warn!(
             username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
             ip = %peer_ip,
-            lock_secs = state.account_lock_secs,
+            delay_secs = lock.locked_until - now_secs(),
             "account locked"
         );
     }
@@ -268,6 +275,28 @@ fn note_password_success(
         return Err(LoginFailure::Response(internal_error()));
     }
     Ok(())
+}
+
+/// Log one failed password. The username is written only when it names a real
+/// account, so a password typed into the username box by mistake, or a probe
+/// for usernames, never reaches the log as a value.
+fn log_login_failure(peer_ip: &str, username: &str, known_user: bool) {
+    if known_user {
+        warn!(
+            ip = %peer_ip,
+            username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
+            known_user = true,
+            reason = "invalid_credentials",
+            "login failure"
+        );
+    } else {
+        warn!(
+            ip = %peer_ip,
+            known_user = false,
+            reason = "invalid_credentials",
+            "login failure"
+        );
+    }
 }
 
 /// The 429 a blocked address answers, shaped by the request's content type.
@@ -358,13 +387,7 @@ fn verified_login(
                             return LoginOutcome::Response(internal_error());
                         }
                     };
-                    warn!(
-                        ip = %peer_ip,
-                        username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
-                        known_user = known_user,
-                        reason = "invalid_credentials",
-                        "login failure"
-                    );
+                    log_login_failure(peer_ip, username, known_user);
                     match record_password_failure(state, db, username, peer_ip) {
                         Ok(()) => {}
                         Err(e) if e.is_busy() => return LoginOutcome::Busy(None),
@@ -552,8 +575,8 @@ fn handle_refresh_browser(
     state: &AppState,
     db: &Db,
 ) -> Result<RawResponse, Busy> {
-    let token = match req
-        .header("cookie")
+    let token = match all_cookies(req)
+        .as_deref()
         .and_then(|h| cookie(h, "refresh"))
         .map(|v| v.to_string())
     {
@@ -562,7 +585,7 @@ fn handle_refresh_browser(
     };
 
     match do_refresh(state, db, &token) {
-        Ok((access_jwt, user_id)) => {
+        Ok((access_jwt, refresh_jwt, user_id)) => {
             info!(user_id = %user_id, "token refresh");
             // The edge sends the browser here with `?next=<path>`, the page it
             // was trying to reach. A refresh with no `next` falls back to the
@@ -587,9 +610,14 @@ fn handle_refresh_browser(
                 "session={}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age={}",
                 access_jwt, state.access_ttl
             );
+            let refresh_cookie = format!(
+                "refresh={}; HttpOnly; Secure; SameSite=Lax; Path={}; Max-Age={}",
+                refresh_jwt, state.prefix, state.refresh_ttl
+            );
             Ok(RawResponse::new(302)
                 .header("Location", location)
-                .header("Set-Cookie", session_cookie))
+                .header("Set-Cookie", session_cookie)
+                .header("Set-Cookie", refresh_cookie))
         }
         Err(e) if is_busy(&e) => Err(Busy { verified: None }),
         Err(_) => Ok(RawResponse::new(302).header("Location", state.login_page.as_str())),
@@ -612,10 +640,11 @@ fn handle_refresh_json(req: &RawRequest, state: &AppState, db: &Db) -> Result<Ra
     };
 
     match do_refresh(state, db, &body.refresh_token) {
-        Ok((access_jwt, user_id)) => {
+        Ok((access_jwt, refresh_jwt, user_id)) => {
             info!(user_id = %user_id, "token refresh");
             let resp_body = serde_json::json!({
                 "access_token": access_jwt,
+                "refresh_token": refresh_jwt,
                 "expires_in":   state.access_ttl,
             });
             Ok(RawResponse::new(200)
@@ -637,43 +666,54 @@ fn is_busy(error: &anyhow::Error) -> bool {
         .is_some_and(AuthError::is_busy)
 }
 
-fn do_refresh(state: &AppState, db: &Db, token: &str) -> anyhow::Result<(String, String)> {
+fn do_refresh(state: &AppState, db: &Db, token: &str) -> anyhow::Result<(String, String, String)> {
     // A refresh token is an opaque secret, verified by its stored hash alone.
-    // The hash row carries revocation (a revoked token has no row) and expiry
-    // (`expires_at`). A JWT signature check against the current key would reject
-    // every token minted before a rotation, because only the current key is held.
-    // See `keys.rs` for the rotation semantics.
+    // The hash row carries revocation (a revoked token has no row), expiry
+    // (`expires_at`) and now reuse (`used`). A JWT signature check against the
+    // current key would reject every token minted before a rotation, because
+    // only the current key is held. See `keys.rs` for the rotation semantics.
     let token_hash = hash_token(token);
-    let user_id = db
-        .refresh_token_verify(&token_hash)?
+    let (user_id, used) = db
+        .refresh_token_get(&token_hash)?
         .ok_or_else(|| anyhow::anyhow!("token not found or expired"))?;
 
-    // Load user to get fresh groups/roles
+    // Presenting a refresh token that was already rotated is the reuse signal:
+    // every refresh token of this user is revoked, so a stolen token cannot
+    // keep minting sessions after its legitimate owner has refreshed.
+    if used {
+        warn!(user_id = %user_id, "refresh token reuse: revoking the user's refresh tokens");
+        db.refresh_tokens_revoke_all(&user_id)?;
+        return Err(anyhow::anyhow!("refresh token reuse"));
+    }
+
+    // Load user to get fresh groups/roles.
     let user = db
         .user_get_by_id(&user_id)?
         .ok_or_else(|| anyhow::anyhow!("user not found"))?;
 
+    // Rotate: mint a new access and a new refresh token, store the replacement
+    // and mark the presented one used.
+    let (access_jwt, refresh_jwt) =
+        issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles)?;
+    let new_hash = hash_token(&refresh_jwt);
     let now = now_secs();
-    let access_claims = AccessClaims {
-        iss: state.issuer.clone(),
-        aud: state.audience.clone(),
-        sub: user.id.clone(),
-        exp: now + state.access_ttl as i64,
-        iat: now,
-        jti: m6_auth::new_token_id(),
-        username: user.username.clone(),
-        groups: user.groups.clone(),
-        roles: user.roles.clone(),
-    };
-
-    // Read the keys directly: the state is built once at start and shared.
-    let access_jwt = state.keys.jwt.encode_access(&access_claims)?;
-    Ok((access_jwt, user.id))
+    db.refresh_token_rotate(
+        &token_hash,
+        &new_hash,
+        &user.id,
+        now + state.refresh_ttl as i64,
+    )?;
+    Ok((access_jwt, refresh_jwt, user.id))
 }
 
 // ─── POST /auth/logout ────────────────────────────────────────────────────────
 
 fn handle_logout(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
+    // A cross-site form post to logout is refused, behind the SameSite cookie
+    // rule. An older client that sends neither header is allowed.
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     let is_api = req
         .header("authorization")
         .map(|v| v.to_ascii_lowercase().starts_with("bearer "))
@@ -688,10 +728,11 @@ fn handle_logout(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawRespo
 
 fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
     // The user the browser's refresh token belonged to, read before the revoke
-    // so the log can name them. An absent or expired token names no user.
+    // so the log can name them. An absent or expired token names no user. The
+    // cookies are read from every header field, not only the first.
     let mut user_id = String::new();
-    if let Some(token) = req
-        .header("cookie")
+    if let Some(token) = all_cookies(req)
+        .as_deref()
         .and_then(|h| cookie(h, "refresh"))
         .map(|v| v.to_string())
     {
@@ -706,6 +747,16 @@ fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<
         // loop tries the request again rather than answering over a database
         // write that did not happen.
         if let Err(e) = db.refresh_token_revoke(&token_hash) {
+            if e.is_busy() {
+                return Err(Busy { verified: None });
+            }
+        }
+    }
+
+    // End every session token minted so far, so a logout stops a stolen
+    // session cookie even though the refresh cookie alone named the user.
+    if !user_id.is_empty() {
+        if let Err(e) = db.sessions_revoke_for_user(&user_id) {
             if e.is_busy() {
                 return Err(Busy { verified: None });
             }
@@ -728,15 +779,32 @@ fn handle_logout_browser(req: &RawRequest, state: &AppState, db: &Db) -> Result<
 }
 
 fn handle_logout_api(req: &RawRequest, state: &AppState, db: &Db) -> Result<RawResponse, Busy> {
-    // Extract user_id from bearer token, revoke all their refresh tokens
+    // Extract the user from a bearer token, check the token's row the way
+    // `/check` does, then revoke every refresh token and end every session.
     if let Some(auth) = req.header("authorization") {
         let token = auth
             .trim_start_matches("Bearer ")
             .trim_start_matches("bearer ");
         let decode_result = state.keys.jwt.decode_access(token).ok();
-        if let Some((_, data)) = decode_result {
+        if let Some((kind, data)) = decode_result {
+            // An API token must still name a live row, as `/check` requires. A
+            // session token is accepted on its signature, the same as `/check`.
+            if kind == TokenKind::Api {
+                let token_hash = hash_token(token);
+                match db.api_token_verify(&token_hash) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(unauthorised()),
+                    Err(e) if e.is_busy() => return Err(Busy { verified: None }),
+                    Err(_) => return Ok(internal_error()),
+                }
+            }
             let user_id = &data.claims.sub;
             if let Err(e) = db.refresh_tokens_revoke_all(user_id) {
+                if e.is_busy() {
+                    return Err(Busy { verified: None });
+                }
+            }
+            if let Err(e) = db.sessions_revoke_for_user(user_id) {
                 if e.is_busy() {
                     return Err(Busy { verified: None });
                 }
@@ -815,6 +883,19 @@ fn handle_check(req: &RawRequest, state: &AppState, db: &Db) -> RawResponse {
         Ok(None) => return unauthorised(),
         Err(e) => return db_failure(e),
     };
+    // A session token minted before the user's revocation timestamp is ended:
+    // logout, a password change and `sessions revoke-all` bump that timestamp,
+    // which is what lets a stolen session cookie be stopped without rotating
+    // the signing key. API tokens carry no session and keep their own row.
+    if kind == TokenKind::Access {
+        let valid_after = match db.user_sessions_valid_after(&user.id) {
+            Ok(v) => v,
+            Err(e) => return db_failure(e),
+        };
+        if data.claims.iat < valid_after {
+            return unauthorised();
+        }
+    }
     // The gate the forced change relies on: a user whose flag is still set is
     // refused on every route but the change page, with a reason the edge can
     // tell apart from a wrong or missing credential.
@@ -874,6 +955,32 @@ fn unauthorised() -> RawResponse {
         .body(r#"{"error":"unauthorised"}"#)
 }
 
+/// The 403 a cross-site state-changing request is refused with. It must not
+/// tell the caller which of the two checks fired.
+fn forbidden() -> RawResponse {
+    RawResponse::new(403)
+        .content_type("application/json")
+        .body(r#"{"error":"forbidden"}"#)
+}
+
+/// The joined `Cookie` header, so a session or refresh cookie carried in a
+/// later header field is read the same way a first-field one is. HTTP/2 and
+/// HTTP/3 clients may split cookies across fields.
+fn all_cookies(req: &RawRequest) -> Option<String> {
+    combined_cookie_header(&req.headers)
+}
+
+/// Whether a state-changing request must be refused as cross-site: a
+/// `Sec-Fetch-Site: cross-site` value, or an `Origin` naming another host.
+fn is_cross_site(req: &RawRequest) -> bool {
+    is_cross_site_post(
+        &req.method,
+        req.header("sec-fetch-site"),
+        req.header("origin"),
+        req.header("host"),
+    )
+}
+
 fn unavailable() -> RawResponse {
     RawResponse::new(503)
         .content_type("application/json")
@@ -895,6 +1002,11 @@ fn handle_password(
     db: &Db,
     peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
+    // A cross-site form post is refused, behind the SameSite cookie rule. An
+    // older client that sends neither header is allowed.
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     // The per-IP budget applies here exactly as it does to login: a blocked
     // address answers 429 before the password is checked.
     {
@@ -916,9 +1028,10 @@ fn handle_password(
 
     // The credential is the `session` cookie or a bearer token, and it must be
     // a normal session token. An API token and a refresh token are refused at
-    // the login page.
-    let token = req
-        .header("cookie")
+    // the login page. The cookie is read from every header field, not only the
+    // first.
+    let token = all_cookies(req)
+        .as_deref()
         .and_then(|h| cookie(h, "session"))
         .map(|v| v.to_string())
         .or_else(|| bearer_token(req).map(|v| v.to_string()));
@@ -1093,8 +1206,8 @@ fn session_user(
     state: &AppState,
     db: &Db,
 ) -> Result<Option<m6_auth::User>, Busy> {
-    let token = req
-        .header("cookie")
+    let token = all_cookies(req)
+        .as_deref()
         .and_then(|h| cookie(h, "session"))
         .map(|v| v.to_string())
         .or_else(|| bearer_token(req).map(|v| v.to_string()));
@@ -1178,6 +1291,9 @@ fn handle_passkey_register_begin(
     db: &Db,
     peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     let is_json = req
         .content_type()
         .unwrap_or("")
@@ -1273,6 +1389,9 @@ fn handle_passkey_register_finish(
     db: &Db,
     peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     {
         let rl = state.rate_limiter.borrow();
         if rl.is_blocked(peer_ip) {
@@ -1346,6 +1465,9 @@ fn handle_passkey_authenticate_begin(
     db: &Db,
     peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     let is_json = req
         .content_type()
         .unwrap_or("")
@@ -1375,10 +1497,10 @@ fn handle_passkey_authenticate_begin(
         Ok(None) => {
             // The same failure a missing user costs the password login: the
             // per-address budget counts it, so a begin cannot enumerate
-            // usernames without meeting the throttle.
+            // usernames without meeting the throttle. The username is not
+            // logged, the same rule the password login failure follows.
             note_login_failure(state, peer_ip);
             warn!(
-                username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
                 known_user = false,
                 reason = "invalid_credentials",
                 "passkey sign-in failure"
@@ -1450,6 +1572,9 @@ fn handle_passkey_authenticate_finish(
     db: &Db,
     peer_ip: &str,
 ) -> Result<RawResponse, Busy> {
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     {
         let rl = state.rate_limiter.borrow();
         if rl.is_blocked(peer_ip) {
@@ -1597,6 +1722,9 @@ fn handle_passkeys_delete(
     state: &AppState,
     db: &Db,
 ) -> Result<RawResponse, Busy> {
+    if is_cross_site(req) {
+        return Ok(forbidden());
+    }
     if state.webauthn.is_none() {
         return Ok(passkeys_not_configured());
     }
@@ -1684,16 +1812,18 @@ fn finish_login(
     Ok((access_jwt, refresh_jwt))
 }
 
-/// Complete a password change whose current password was right: issue the new
-/// session and refresh tokens, revoke the old refresh tokens, then set the new
-/// password.
+/// Complete a password change whose current password was right: revoke every
+/// old refresh token and every earlier session token, issue the new session
+/// and refresh tokens, then set the new password.
 ///
-/// The password write is last, after the refresh-token store. A lock on the
-/// store or the revoke is safe to retry: the password is still the old one, so
-/// the retry's current-password check passes and it starts over. A lock on the
-/// password write itself also leaves the old password in place, and the retry's
-/// revoke removes the refresh row the first attempt stored, so nothing is
-/// orphaned.
+/// The revokes come before the mint, so the new token's `iat` is never older
+/// than the user's `sessions_valid_after` and the new session is not refused
+/// at the next `/check`. The password write is last, after the refresh-token
+/// store. A lock on the store or the revoke is safe to retry: the password is
+/// still the old one, so the retry's current-password check passes and it
+/// starts over. A lock on the password write itself also leaves the old
+/// password in place, and the retry's revoke removes the refresh row the first
+/// attempt stored, so nothing is orphaned.
 fn finish_password_change(
     state: &AppState,
     db: &Db,
@@ -1703,12 +1833,6 @@ fn finish_password_change(
 ) -> Result<(String, String), LoginFailure> {
     note_password_success(state, db, &user.username, peer_ip)?;
 
-    let (access_jwt, refresh_jwt) =
-        issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles).map_err(|e| {
-            warn!(error = %e, "failed to issue tokens");
-            LoginFailure::Response(internal_error())
-        })?;
-
     if let Err(e) = db.refresh_tokens_revoke_all(&user.id) {
         if e.is_busy() {
             return Err(LoginFailure::Busy);
@@ -1716,6 +1840,22 @@ fn finish_password_change(
         warn!(error = %e, "failed to revoke refresh tokens");
         return Err(LoginFailure::Response(internal_error()));
     }
+
+    // A password change ends every session token minted so far, so a stolen
+    // session cookie does not survive the owner changing the password.
+    if let Err(e) = db.sessions_revoke_for_user(&user.id) {
+        if e.is_busy() {
+            return Err(LoginFailure::Busy);
+        }
+        warn!(error = %e, "failed to revoke sessions");
+        return Err(LoginFailure::Response(internal_error()));
+    }
+
+    let (access_jwt, refresh_jwt) =
+        issue_tokens(state, &user.id, &user.username, &user.groups, &user.roles).map_err(|e| {
+            warn!(error = %e, "failed to issue tokens");
+            LoginFailure::Response(internal_error())
+        })?;
 
     let refresh_hash = hash_token(&refresh_jwt);
     let now = now_secs();
@@ -1810,8 +1950,8 @@ mod tests {
             change_password_page: "/change-password".to_string(),
             min_password_length: 12,
             rate_limiter: RefCell::new(RateLimiter::with_limits(5, 900)),
-            account_lock_max_attempts: 5,
-            account_lock_secs: 86400,
+            account_delay_initial_secs: 1,
+            account_delay_max_secs: 900,
             webauthn: None,
             challenges: RefCell::new(crate::challenge::ChallengeStore::new(
                 128,

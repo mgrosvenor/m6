@@ -15,7 +15,7 @@ export PATH="$M6/target/release:$PATH"
 # Always recreate to start with clean state (removes any API tokens from prior runs).
 rm -f $M6_DEV_HOME/10-api-tokens/auth.db
 echo "Creating 'api' user (password: secret)..."
-m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add api --role api --role user --password secret
+printf '%s\n' 'secret' | m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add api --role api --role user --password-stdin
 
 # ── Clean up stale state ──────────────────────────────────────────────────────
 mkdir -p /tmp/m6

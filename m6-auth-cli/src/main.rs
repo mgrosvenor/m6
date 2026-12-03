@@ -101,26 +101,22 @@ fn load_config(config_path: &str) -> Result<ParsedConfig> {
 
 // ── Password prompting ────────────────────────────────────────────────────────
 
-/// One password, from exactly one source: `--password`, `--password-stdin`
-/// or an interactive prompt. The three are mutually exclusive.
-fn get_password(pw_flag: Option<&str>, stdin_flag: bool, confirm: bool) -> Result<String> {
-    match (pw_flag, stdin_flag) {
-        (Some(_), true) => {
-            bail!("--password and --password-stdin are mutually exclusive");
-        }
-        (Some(pw), false) => Ok(pw.to_string()),
-        (None, true) => read_password_stdin(),
-        (None, false) => {
-            let pw = rpassword::prompt_password("Password: ").context("reading password")?;
-            if confirm {
-                let pw2 = rpassword::prompt_password("Confirm password: ")
-                    .context("reading password confirmation")?;
-                if pw != pw2 {
-                    bail!("passwords do not match");
-                }
+/// One password, from exactly one source: `--password-stdin` or an
+/// interactive prompt. There is deliberately no `--password <pw>` flag: a
+/// password on the command line is visible in `ps` and shell history.
+fn get_password(stdin_flag: bool, confirm: bool) -> Result<String> {
+    if stdin_flag {
+        read_password_stdin()
+    } else {
+        let pw = rpassword::prompt_password("Password: ").context("reading password")?;
+        if confirm {
+            let pw2 = rpassword::prompt_password("Confirm password: ")
+                .context("reading password confirmation")?;
+            if pw != pw2 {
+                bail!("passwords do not match");
             }
-            Ok(pw)
         }
+        Ok(pw)
     }
 }
 
@@ -190,9 +186,9 @@ fn print_usage() {
     eprintln!();
     eprintln!("User commands:");
     eprintln!("  m6-auth-cli <config> user ls [--json]");
-    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password <pw> | --password-stdin] [--must-change-password]");
+    eprintln!("  m6-auth-cli <config> user add <username> [--role <role>]... [--password-stdin] [--must-change-password]");
     eprintln!("  m6-auth-cli <config> user del <username>");
-    eprintln!("  m6-auth-cli <config> user passwd <username> [--password <pw> | --password-stdin]");
+    eprintln!("  m6-auth-cli <config> user passwd <username> [--password-stdin]");
     eprintln!("  m6-auth-cli <config> user unlock <username>");
     eprintln!("  m6-auth-cli <config> user roles <username> [--set <role>]... [--unset <role>]...");
     eprintln!("  m6-auth-cli <config> user passkey-enrol <username> [--ttl-secs <n>]");
@@ -271,13 +267,15 @@ fn cmd_user_ls(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_add(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user add <username> [--role <role>]... [--password <pw> | --password-stdin] [--must-change-password]");
+        bail!("usage: user add <username> [--role <role>]... [--password-stdin] [--must-change-password]");
     }
     let username = &args[0];
+    if has_flag(args, "--password") {
+        bail!("--password was removed: pass the password with --password-stdin or the interactive prompt");
+    }
     let roles = collect_flag_values(args, "--role");
-    let pw_flag = flag_value(args, "--password");
     let pw_stdin = has_flag(args, "--password-stdin");
-    let password = get_password(pw_flag, pw_stdin, true)?;
+    let password = get_password(pw_stdin, true)?;
     let must_change = has_flag(args, "--must-change-password");
 
     match db.user_create_with_must_change(username, &password, &roles, must_change) {
@@ -311,20 +309,24 @@ fn cmd_user_del(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_user_passwd(db: &Db, args: &[String]) -> Result<()> {
     if args.is_empty() {
-        bail!("usage: user passwd <username> [--password <pw> | --password-stdin]");
+        bail!("usage: user passwd <username> [--password-stdin]");
     }
     let username = &args[0];
-    let pw_flag = flag_value(args, "--password");
+    if has_flag(args, "--password") {
+        bail!("--password was removed: pass the password with --password-stdin or the interactive prompt");
+    }
     let pw_stdin = has_flag(args, "--password-stdin");
-    let password = get_password(pw_flag, pw_stdin, true)?;
+    let password = get_password(pw_stdin, true)?;
 
     match db.user_set_password(username, &password) {
         Ok(()) => {
             // A password change is the operator's gesture to end a believed
-            // stolen session, so every refresh token of that user goes with it.
-            // The user's id is what the token store is keyed by.
+            // stolen session, so every refresh token and every session token of
+            // that user goes with it. The user's id is what both stores are
+            // keyed by.
             if let Some(user) = db.user_get(username)? {
                 db.refresh_tokens_revoke_all(&user.id)?;
+                db.sessions_revoke_for_user(&user.id)?;
             }
             info!(
                 username = clean_log_field(username, LOG_USERNAME_MAX_CHARS),
@@ -690,11 +692,9 @@ fn cmd_token_revoke(db: &Db, args: &[String]) -> Result<()> {
 
 fn cmd_sessions_revoke_all(db: &Db) -> Result<()> {
     let deleted = db.sessions_revoke_all()?;
-    eprintln!("all refresh tokens revoked: {deleted} row(s) deleted");
     eprintln!(
-        "interim form: the auth generation, the new epoch and list key, and the cache \
-         acknowledgement arrive with the token-rules step, and this version holds no \
-         decision list on any node"
+        "all sessions revoked: every refresh token deleted ({deleted} row(s)) and every \
+         session token minted so far refused at the next check"
     );
     Ok(())
 }

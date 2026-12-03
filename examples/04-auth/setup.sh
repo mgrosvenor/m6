@@ -7,6 +7,6 @@ SITE="$(cd "$(dirname "$0")" && pwd)"
 "$SITE/../dev-keys.sh"
 
 # Create first admin user — database created automatically if absent
-m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --role admin --password admin
+printf '%s\n' 'admin' | m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --role admin --password-stdin
 
 echo "Setup complete. Start the server with ./dev.sh"
