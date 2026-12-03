@@ -10,26 +10,9 @@
 /// request stalls at most this long on a refused credential.
 pub const CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Reconstruct the logical `Cookie` header from a request's header list.
-///
-/// HTTP/2 (and HTTP/3) clients are RFC-compliant to send multiple separate
-/// `cookie` header *fields* instead of one combined `a=1; b=2` field (RFC
-/// 7540 §8.1.2.5 — it's specifically recommended for better HPACK/QPACK
-/// compression, since each crumb can then be referenced independently from
-/// the dynamic table). A `.find()` for "the cookie header" only ever sees
-/// the first such field and silently drops every cookie after it — the
-/// exact bug this was: `curl` always sends one pre-joined field so it never
-/// tripped this, but a browser splitting cookies across fields could make
-/// an auth cookie in a later field invisible to a naive single-field
-/// lookup. The spec requires the receiver to join multiple fields with
-/// `"; "` before treating it as a single logical header — that's this.
-pub fn combined_cookie_header(
-    headers: &(impl crate::analytics::HeaderSource + ?Sized),
-) -> Option<String> {
-    let mut parts = headers.find_all("cookie").peekable();
-    parts.peek()?;
-    Some(parts.collect::<Vec<_>>().join("; "))
-}
+/// The one canonical join of multiple `cookie` fields, in m6-core so the auth
+/// server reads the same logical header the edge does.
+pub use m6_core::http::combined_cookie_header;
 
 /// The most a credential can be and still fit one request header line:
 /// [`m6_core::headers::MAX_HEADER_LINE`] counts the field's name and value,

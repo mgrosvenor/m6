@@ -293,6 +293,38 @@ fn get_all_headers<'a>(resp: &'a str, name: &str) -> Vec<&'a str> {
     result
 }
 
+/// The JSON body of a response, for a test that reads a token out of it.
+fn response_json(resp: &str) -> serde_json::Value {
+    let start = resp.find("\r\n\r\n").map(|i| i + 4).unwrap_or(resp.len());
+    serde_json::from_str(&resp[start..]).unwrap_or_else(|e| panic!("no JSON body: {e}\n{resp}"))
+}
+
+/// Mint an API token signed with the test's key pair, the same shape
+/// `m6-auth-cli token create` writes.
+fn mint_api_token(env: &TestEnv, user_id: &str, username: &str) -> String {
+    let private = std::fs::read_to_string(env._key_dir.path().join("auth.pem")).expect("key");
+    let public = std::fs::read_to_string(env._key_dir.path().join("auth.pub")).expect("pub");
+    let engine = m6_auth::jwt::JwtEngine::new(
+        &private,
+        &public,
+        "test.example.com".to_string(),
+        "test.example.com".to_string(),
+    )
+    .expect("engine");
+    let claims = m6_auth::jwt::AccessClaims {
+        iss: "test.example.com".to_string(),
+        aud: "test.example.com".to_string(),
+        sub: user_id.to_string(),
+        exp: m6_auth::jwt::now_secs() + 900,
+        iat: m6_auth::jwt::now_secs(),
+        jti: m6_auth::new_token_id(),
+        username: username.to_string(),
+        groups: vec![],
+        roles: vec!["user".to_string()],
+    };
+    engine.encode_api(&claims).expect("encode")
+}
+
 // ─── Tests ────────────────────────────────────────────────────────────────────
 
 /// Login form POST, valid credentials → 302, two HttpOnly cookies set with correct Path.
@@ -445,30 +477,23 @@ fn t04_login_rate_limited_429() {
     const WINDOW_SECS: u64 = 900;
     let env = setup_test_env("t04");
     set_rate_limit(&env, 5, WINDOW_SECS);
-    // A real user with a cost-4 hash: a missing user costs a cost-12 verify,
-    // CPU work that a loaded host stretches past the read deadline.
-    seed_user(&env.site_dir, "mallory", "right");
+    // One fresh account per attempt: the growing account lock ends a known
+    // account on its first failure, so the per-IP budget is the limit this
+    // test drives, and each failure verifies at the fixture's cost 4.
+    seed_users(&env.site_dir, &["k0", "k1", "k2", "k3", "k4", "k5"]);
     let mut guard = spawn_server(&env);
-
-    // The first attempt is an unknown user, so a failure that never reached
-    // credential verification still counts. The rest name the seeded user,
-    // whose wrong password verifies at the fixture's cost 4: the cost-12 dummy
-    // hash behind the unknown-user path costs seconds per attempt in this
-    // profile, and the limiter is what this test measures.
-    let unknown = r#"{"username":"nobody","password":"bad"}"#;
-    let known = r#"{"username":"mallory","password":"bad"}"#;
 
     // First 5 attempts must fail with 401. A 429 here would mean the budget was
     // already spent, and returning early would skip the header check.
     for attempt in 0..5 {
-        let body = if attempt == 0 { unknown } else { known };
+        let body = format!(r#"{{"username":"k{attempt}","password":"bad"}}"#);
         let resp = http_request_with_body(
             &mut guard,
             &env.socket_path,
             "POST",
             "/auth/login",
             "application/json",
-            body,
+            &body,
         );
         assert_eq!(
             parse_status(&resp),
@@ -486,7 +511,7 @@ fn t04_login_rate_limited_429() {
         "POST",
         "/auth/login",
         "application/json",
-        known,
+        r#"{"username":"k5","password":"bad"}"#,
     );
     assert_eq!(
         parse_status(&resp),
@@ -508,18 +533,18 @@ fn t04b_retry_after_follows_the_configured_window() {
     for window_secs in [120u64, 900u64] {
         let env = setup_test_env(&format!("t04b-{window_secs}"));
         set_rate_limit(&env, 5, window_secs);
-        seed_user(&env.site_dir, "mallory", "right");
+        seed_users(&env.site_dir, &["k0", "k1", "k2", "k3", "k4", "k5"]);
         let mut guard = spawn_server(&env);
 
-        let known = r#"{"username":"mallory","password":"bad"}"#;
         for attempt in 0..5 {
+            let body = format!(r#"{{"username":"k{attempt}","password":"bad"}}"#);
             let resp = http_request_with_body(
                 &mut guard,
                 &env.socket_path,
                 "POST",
                 "/auth/login",
                 "application/json",
-                known,
+                &body,
             );
             assert_eq!(
                 parse_status(&resp),
@@ -535,7 +560,7 @@ fn t04b_retry_after_follows_the_configured_window() {
             "POST",
             "/auth/login",
             "application/json",
-            known,
+            r#"{"username":"k5","password":"bad"}"#,
         );
         assert_eq!(
             parse_status(&resp),
@@ -603,11 +628,27 @@ fn limit_failures_to(env: &TestEnv, n: u32) {
     set_rate_limit(env, n, 900);
 }
 
-/// Send one wrong JSON login carrying the extra header lines in `forwarded`,
-/// and return its status. `forwarded` is each header line ending in `\r\n`, or
-/// an empty string for none.
-fn failed_login(svc: &mut Service, socket: &Path, forwarded: &str) -> u16 {
-    let body = r#"{"username":"mallory","password":"bad"}"#;
+/// Append a `[rate_limit]` table with the per-IP budget raised and the account
+/// delay set, so the account lock is the limit the test drives.
+fn set_account_delay(env: &TestEnv, initial_secs: u64, max_secs: u64) {
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&env.config_path)
+        .expect("open the test config for appending");
+    writeln!(
+        file,
+        "\n[rate_limit]\nmax_attempts = 100\nwindow_secs = 900\naccount_delay_initial_secs = {initial_secs}\naccount_delay_max_secs = {max_secs}"
+    )
+    .expect("append the rate limit and account delay keys");
+}
+
+/// Send one wrong JSON login for `username` carrying the extra header lines in
+/// `forwarded`, and return its status. `forwarded` is each header line ending in
+/// `\r\n`, or an empty string for none. Each call should name a fresh account:
+/// the growing account lock ends a known account on its first failure, so a
+/// per-IP test drives a different username per attempt.
+fn failed_login(svc: &mut Service, socket: &Path, forwarded: &str, username: &str) -> u16 {
+    let body = format!(r#"{{"username":"{username}","password":"bad"}}"#);
     let req = format!(
         "POST /auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\n\r\n{}",
         forwarded,
@@ -616,6 +657,15 @@ fn failed_login(svc: &mut Service, socket: &Path, forwarded: &str) -> u16 {
     );
     let resp = http_request(svc, socket, &req);
     parse_status(&resp)
+}
+
+/// Seed a list of users at the test's cost-4 hash, so a test that must fail
+/// against a fresh account per attempt pays the fixture's cheap verify rather
+/// than a cost-12 dummy one.
+fn seed_users(site_dir: &Path, names: &[&str]) {
+    for name in names {
+        seed_user(site_dir, name, "right");
+    }
 }
 
 /// Each forwarded address is its own rate-limit bucket.
@@ -628,43 +678,46 @@ fn failed_login(svc: &mut Service, socket: &Path, forwarded: &str) -> u16 {
 fn forwarded_addresses_select_the_rate_limit_bucket() {
     let env = setup_test_env("rate-limit-bucket");
     limit_failures_to(&env, 2);
-    seed_user(&env.site_dir, "mallory", "right");
+    seed_users(
+        &env.site_dir,
+        &["m0", "m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+    );
     let mut guard = spawn_server(&env);
     let socket = &env.socket_path;
 
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.10\r\n"),
+        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.10\r\n", "m0"),
         401,
         "X-Forwarded-For: 192.0.2.10, first failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.10\r\n"),
+        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.10\r\n", "m1"),
         401,
         "X-Forwarded-For: 192.0.2.10, second failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.10\r\n"),
+        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.10\r\n", "m2"),
         429,
         "X-Forwarded-For: 192.0.2.10, third failure, expected 429"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.11\r\n"),
+        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.11\r\n", "m3"),
         401,
         "X-Forwarded-For: 192.0.2.11, a second address is not blocked, expected 401"
     );
 
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Real-IP: 192.0.2.12\r\n"),
+        failed_login(&mut guard, socket, "X-Real-IP: 192.0.2.12\r\n", "m4"),
         401,
         "X-Real-IP: 192.0.2.12, first failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Real-IP: 192.0.2.12\r\n"),
+        failed_login(&mut guard, socket, "X-Real-IP: 192.0.2.12\r\n", "m5"),
         401,
         "X-Real-IP: 192.0.2.12, second failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Real-IP: 192.0.2.12\r\n"),
+        failed_login(&mut guard, socket, "X-Real-IP: 192.0.2.12\r\n", "m6"),
         429,
         "X-Real-IP: 192.0.2.12, third failure, expected 429"
     );
@@ -673,7 +726,8 @@ fn forwarded_addresses_select_the_rate_limit_bucket() {
         failed_login(
             &mut guard,
             socket,
-            "X-Forwarded-For: 192.0.2.11\r\nX-Real-IP: 192.0.2.10\r\n"
+            "X-Forwarded-For: 192.0.2.11\r\nX-Real-IP: 192.0.2.10\r\n",
+            "m7"
         ),
         401,
         "X-Forwarded-For wins over X-Real-IP: 192.0.2.11 is not blocked, expected 401"
@@ -688,27 +742,27 @@ fn forwarded_addresses_select_the_rate_limit_bucket() {
 fn requests_without_a_forwarded_address_share_one_bucket() {
     let env = setup_test_env("rate-limit-unix-bucket");
     limit_failures_to(&env, 2);
-    seed_user(&env.site_dir, "mallory", "right");
+    seed_users(&env.site_dir, &["n0", "n1", "n2", "n3"]);
     let mut guard = spawn_server(&env);
     let socket = &env.socket_path;
 
     assert_eq!(
-        failed_login(&mut guard, socket, ""),
+        failed_login(&mut guard, socket, "", "n0"),
         401,
         "no header, first failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, ""),
+        failed_login(&mut guard, socket, "", "n1"),
         401,
         "no header, second failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, ""),
+        failed_login(&mut guard, socket, "", "n2"),
         429,
         "no header, third failure, expected 429"
     );
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.20\r\n"),
+        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.20\r\n", "n3"),
         401,
         "X-Forwarded-For: 192.0.2.20, a forwarded address is not blocked by the unix bucket, expected 401"
     );
@@ -722,22 +776,22 @@ fn requests_without_a_forwarded_address_share_one_bucket() {
 fn a_restart_forgets_the_failure_counts() {
     let env = setup_test_env("rate-limit-restart");
     limit_failures_to(&env, 2);
-    seed_user(&env.site_dir, "mallory", "right");
+    seed_users(&env.site_dir, &["r0", "r1", "r2", "r3"]);
     let mut svc = spawn_server(&env);
     let socket = &env.socket_path;
 
     assert_eq!(
-        failed_login(&mut svc, socket, "X-Forwarded-For: 192.0.2.30\r\n"),
+        failed_login(&mut svc, socket, "X-Forwarded-For: 192.0.2.30\r\n", "r0"),
         401,
         "X-Forwarded-For: 192.0.2.30, first failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut svc, socket, "X-Forwarded-For: 192.0.2.30\r\n"),
+        failed_login(&mut svc, socket, "X-Forwarded-For: 192.0.2.30\r\n", "r1"),
         401,
         "X-Forwarded-For: 192.0.2.30, second failure, expected 401"
     );
     assert_eq!(
-        failed_login(&mut svc, socket, "X-Forwarded-For: 192.0.2.30\r\n"),
+        failed_login(&mut svc, socket, "X-Forwarded-For: 192.0.2.30\r\n", "r2"),
         429,
         "X-Forwarded-For: 192.0.2.30, third failure, expected 429"
     );
@@ -750,7 +804,7 @@ fn a_restart_forgets_the_failure_counts() {
 
     let mut guard = spawn_server(&env);
     assert_eq!(
-        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.30\r\n"),
+        failed_login(&mut guard, socket, "X-Forwarded-For: 192.0.2.30\r\n", "r3"),
         401,
         "X-Forwarded-For: 192.0.2.30, after restart, expected 401"
     );
@@ -1189,38 +1243,35 @@ fn t16_email_username_can_log_in() {
     );
 }
 
-/// Five consecutive failures lock the account, and the sixth attempt is
-/// refused even with the correct password, answered exactly like a wrong
-/// password so the lock state is not revealed.
+/// One wrong password locks the account for the delay, and a correct password
+/// during the delay is refused exactly like a wrong one so the lock state is
+/// not revealed.
 #[test]
-fn t13_account_lock_refuses_the_sixth_correct_password() {
+fn t13_account_lock_refuses_a_correct_password_during_the_delay() {
     let env = setup_test_env("t13");
-    // Raise the per-IP budget so only the per-account lock decides: the
-    // account lock is what stops an attacker spread over many addresses.
-    set_rate_limit(&env, 100, 900);
+    // Raise the per-IP budget so only the per-account lock decides, and set the
+    // delay to a minute so the second attempt cannot race its expiry.
+    set_account_delay(&env, 60, 60);
     seed_user(&env.site_dir, "alice", "right");
     let mut guard = spawn_server(&env);
 
     let wrong = r#"{"username":"alice","password":"bad"}"#;
-    for attempt in 0..5 {
-        let resp = http_request_with_body(
-            &mut guard,
-            &env.socket_path,
-            "POST",
-            "/auth/login",
-            "application/json",
-            wrong,
-        );
-        assert_eq!(
-            parse_status(&resp),
-            401,
-            "failure {} of 5 must not lock the account yet\n{resp}",
-            attempt + 1
-        );
-    }
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        wrong,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        401,
+        "the first failure must be 401\n{resp}"
+    );
 
-    // The sixth attempt carries the correct password but is still refused with
-    // the same body a wrong password gets, so the lock is invisible.
+    // The correct password is refused with the same body a wrong password
+    // gets, so the lock is invisible.
     let resp = http_request_with_body(
         &mut guard,
         &env.socket_path,
@@ -1241,29 +1292,27 @@ fn t13_account_lock_refuses_the_sixth_correct_password() {
     );
 }
 
-/// The lock lives in the database and ends when its time passes, without a
+/// The lock lives in the database and ends when its delay passes, without a
 /// restart or a manual unlock.
 #[test]
-fn t14_account_lock_lifts_after_the_lock_expires() {
+fn t14_account_lock_lifts_after_the_delay_expires() {
     let env = setup_test_env("t14");
-    set_rate_limit(&env, 100, 900);
+    set_account_delay(&env, 60, 60);
     seed_user(&env.site_dir, "alice", "right");
     let mut guard = spawn_server(&env);
 
     let wrong = r#"{"username":"alice","password":"bad"}"#;
-    for _ in 0..5 {
-        let resp = http_request_with_body(
-            &mut guard,
-            &env.socket_path,
-            "POST",
-            "/auth/login",
-            "application/json",
-            wrong,
-        );
-        assert_eq!(parse_status(&resp), 401, "a failure must be 401\n{resp}");
-    }
+    let resp = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        wrong,
+    );
+    assert_eq!(parse_status(&resp), 401, "a failure must be 401\n{resp}");
 
-    // Move the lock's end into the past instead of waiting a day.
+    // Move the lock's end into the past instead of waiting a minute.
     {
         let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open db");
         db.account_lock_set_locked_until("alice", m6_auth::jwt::now_secs() - 1)
@@ -1281,7 +1330,7 @@ fn t14_account_lock_lifts_after_the_lock_expires() {
     assert_eq!(
         parse_status(&resp),
         200,
-        "after the lock expires a correct password must log in\n{resp}"
+        "after the delay expires a correct password must log in\n{resp}"
     );
 }
 
@@ -1470,7 +1519,7 @@ fn instances_opening_an_empty_database_at_once_produce_one_schema() {
         );
     }
 
-    // One schema, whole: exactly the five tables the batch creates, in WAL.
+    // One schema, whole: exactly the seven tables the batch creates, in WAL.
     let conn =
         rusqlite::Connection::open(&db_path).expect("open the database for the schema check");
     let tables: rusqlite::Result<Vec<String>> = {
@@ -1484,7 +1533,7 @@ fn instances_opening_an_empty_database_at_once_produce_one_schema() {
     };
     assert_eq!(
         tables.expect("read the table names").join(","),
-        "account_locks,api_tokens,groups,memberships,refresh_tokens,users",
+        "account_locks,api_tokens,enrolment_codes,groups,memberships,passkeys,refresh_tokens,users",
         "the schema batch did not land once and whole"
     );
     let journal_mode: String = conn
@@ -1643,4 +1692,396 @@ fn a_database_locked_past_a_second_answers_503() {
     );
 
     lock.execute_batch("COMMIT").expect("release the lock");
+}
+
+// ─── The 2026-12-03 security review fixes ─────────────────────────────────────
+
+/// A refresh rotates the token: the first use answers a NEW refresh token and
+/// marks the presented one used. Presenting the old token again within the
+/// grace window is a race (two tabs that expired at once), not theft, so it is
+/// answered with fresh tokens and the successor stays live.
+#[test]
+fn a_refresh_rotates_the_token_and_reuse_within_the_grace_is_answered() {
+    let env = setup_test_env("rotate-grace");
+    seed_user(&env.site_dir, "lena", "lenapw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"lena","password":"lenapw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let refresh = response_json(&login)["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+
+    // The first refresh succeeds and returns a new refresh token.
+    let first = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&first),
+        200,
+        "the first refresh must succeed\n{first}"
+    );
+    let rotated = response_json(&first)["refresh_token"]
+        .as_str()
+        .expect("the rotated refresh token")
+        .to_string();
+    assert_ne!(rotated, refresh, "a refresh must rotate the token");
+
+    // The racing tab presents the same old token at once: within the grace
+    // window it is answered with fresh tokens, not signed out.
+    let reuse = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&reuse),
+        200,
+        "reuse within the grace window is answered\n{reuse}"
+    );
+    assert!(
+        response_json(&reuse)["refresh_token"].is_string(),
+        "the racing tab receives a refresh token\n{reuse}"
+    );
+
+    // The successor from the first refresh is still live: the grace answer
+    // did not revoke the user's tokens.
+    let after = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{rotated}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&after),
+        200,
+        "the successor must stay live after an in-grace reuse\n{after}"
+    );
+}
+
+/// A refresh token presented again after the grace window has passed is the
+/// reuse signal: 401, and every refresh token of the user is revoked.
+#[test]
+fn a_refresh_reuse_after_the_grace_revokes_every_token() {
+    let env = setup_test_env("rotate-reuse");
+    seed_user(&env.site_dir, "mara", "marapw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"mara","password":"marapw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let refresh = response_json(&login)["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+
+    let first = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(parse_status(&first), 200, "the first refresh\n{first}");
+    let rotated = response_json(&first)["refresh_token"]
+        .as_str()
+        .expect("the rotated refresh token")
+        .to_string();
+
+    // Age the old token's rotation past the grace window without sleeping.
+    let db_path = env.site_dir.join("data/auth.db");
+    let conn = rusqlite::Connection::open(&db_path).expect("open the database");
+    let old_hash = m6_auth::jwt::hash_token(&refresh);
+    conn.execute(
+        "UPDATE refresh_tokens SET rotated_at = ?1 WHERE token_hash = ?2",
+        rusqlite::params![m6_auth::jwt::now_secs() - 11, old_hash],
+    )
+    .expect("age the rotation");
+    drop(conn);
+
+    let reuse = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&reuse),
+        401,
+        "reuse after the grace window is refused\n{reuse}"
+    );
+
+    let after = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{rotated}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&after),
+        401,
+        "reuse after the grace revokes every token, the successor included\n{after}"
+    );
+}
+
+/// A browser logout ends every refresh token of the user, not only the one the
+/// cookie named: a copied refresh token from another session must die with the
+/// session that logged out.
+#[test]
+fn a_browser_logout_revokes_every_refresh_token_of_the_user() {
+    let env = setup_test_env("logout-revoke-all");
+    seed_user(&env.site_dir, "nel", "nelpw");
+    let mut guard = spawn_server(&env);
+
+    let first = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"nel","password":"nelpw"}"#,
+    );
+    let second = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"nel","password":"nelpw"}"#,
+    );
+    assert_eq!(parse_status(&first), 200, "first login\n{first}");
+    assert_eq!(parse_status(&second), 200, "second login\n{second}");
+    let first_refresh = response_json(&first)["refresh_token"]
+        .as_str()
+        .expect("the first refresh token")
+        .to_string();
+    let second_refresh = response_json(&second)["refresh_token"]
+        .as_str()
+        .expect("the second refresh token")
+        .to_string();
+
+    // Log out from the first session.
+    let logout = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/logout HTTP/1.1\r\nHost: localhost\r\nCookie: refresh={first_refresh}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(parse_status(&logout), 302, "logout failed\n{logout}");
+
+    // The second session's refresh token is revoked too.
+    let refresh = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{second_refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&refresh),
+        401,
+        "the other session's refresh token must be revoked\n{refresh}"
+    );
+}
+
+/// A cross-site form post to the login route is refused 403, whether the browser
+/// says `Sec-Fetch-Site: cross-site` or sends an `Origin` naming another host.
+/// A client that sends neither header is allowed, keeping old clients working.
+#[test]
+fn a_cross_site_login_post_is_refused() {
+    let env = setup_test_env("csrf-login");
+    seed_user(&env.site_dir, "mara", "marapw");
+    let mut guard = spawn_server(&env);
+
+    let body = r#"{"username":"mara","password":"marapw"}"#;
+    let cross_origin = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nOrigin: https://evil.example\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    );
+    assert_eq!(
+        parse_status(&cross_origin),
+        403,
+        "an Origin naming another host must be refused\n{cross_origin}"
+    );
+
+    let cross_fetch = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nSec-Fetch-Site: cross-site\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        ),
+    );
+    assert_eq!(
+        parse_status(&cross_fetch),
+        403,
+        "Sec-Fetch-Site cross-site must be refused\n{cross_fetch}"
+    );
+
+    let plain = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        body,
+    );
+    assert_eq!(
+        parse_status(&plain),
+        200,
+        "a client with neither header must still log in\n{plain}"
+    );
+}
+
+/// A cookie carried in a later `Cookie` header field is read the same as one in
+/// the first: HTTP/2 and HTTP/3 clients may split the fields.
+#[test]
+fn a_refresh_cookie_in_a_later_field_is_read() {
+    let env = setup_test_env("cookie-fields");
+    seed_user(&env.site_dir, "nora", "norapw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"nora","password":"norapw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let refresh = response_json(&login)["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+
+    // The refresh cookie is in the SECOND Cookie field.
+    let resp = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/refresh HTTP/1.1\r\nHost: localhost\r\nCookie: other=1\r\nCookie: refresh={refresh}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(
+        parse_status(&resp),
+        302,
+        "the refresh cookie in a later field must be read\n{resp}"
+    );
+    assert!(
+        get_all_headers(&resp, "Set-Cookie")
+            .iter()
+            .any(|c| c.starts_with("session=")),
+        "a refresh must issue a session cookie\n{resp}"
+    );
+}
+
+/// An API logout checks the token's row the way `/check` does: a revoked API
+/// token is refused 401 and does not revoke the user's refresh tokens.
+#[test]
+fn a_revoked_api_token_is_refused_at_logout() {
+    let env = setup_test_env("api-logout");
+    seed_user(&env.site_dir, "olga", "olgapw");
+    let mut guard = spawn_server(&env);
+
+    let login = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/login",
+        "application/json",
+        r#"{"username":"olga","password":"olgapw"}"#,
+    );
+    assert_eq!(parse_status(&login), 200, "login failed\n{login}");
+    let refresh = response_json(&login)["refresh_token"]
+        .as_str()
+        .expect("a refresh token")
+        .to_string();
+
+    let user_id = {
+        let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open db");
+        db.user_get("olga").expect("get").expect("olga exists").id
+    };
+    let token = mint_api_token(&env, &user_id, "olga");
+    let hash = m6_auth::jwt::hash_token(&token);
+    let api = {
+        let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open db");
+        db.api_token_create(
+            &user_id,
+            "olga",
+            "test",
+            &hash,
+            m6_auth::jwt::now_secs() + 900,
+        )
+        .expect("create the api token")
+    };
+    {
+        let db = m6_auth::Db::open(&env.site_dir.join("data/auth.db")).expect("open db");
+        db.api_token_revoke(&api.id).expect("revoke the api token");
+    }
+
+    let logout = http_request(
+        &mut guard,
+        &env.socket_path,
+        &format!(
+            "POST /auth/logout HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    );
+    assert_eq!(
+        parse_status(&logout),
+        401,
+        "a revoked API token must be refused at logout\n{logout}"
+    );
+
+    // The refusal must not have revoked the user's live refresh token.
+    let after = http_request_with_body(
+        &mut guard,
+        &env.socket_path,
+        "POST",
+        "/auth/refresh",
+        "application/json",
+        &format!(r#"{{"refresh_token":"{refresh}"}}"#),
+    );
+    assert_eq!(
+        parse_status(&after),
+        200,
+        "a refused API logout must not revoke the live refresh token\n{after}"
+    );
 }

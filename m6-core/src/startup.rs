@@ -1322,6 +1322,10 @@ const PATH_ENDINGS: [&str; 5] = ["_path", "_paths", "_file", "_files", "_dir"];
 /// a minimum password length, a change-password page, a token lifetime.
 const PROPERTY_ENDINGS: [&str; 3] = ["_length", "_page", "_ttl"];
 
+/// Whole words that name a setting about a credential, not the credential:
+/// a `passwordless` switch turns password login off and holds no secret.
+const SETTING_WORDS: [&str; 1] = ["passwordless"];
+
 /// Whether a config key names a credential.
 ///
 /// This is the rule for a value that no type describes: a table in `site.toml`
@@ -1332,7 +1336,8 @@ const PROPERTY_ENDINGS: [&str; 3] = ["_length", "_page", "_ttl"];
 /// redacted. A key that names where a secret is kept, ending in `_path`,
 /// `_file` or `_dir`, is a setting and is logged, as is any `public_key`. A key
 /// that names a property of a secret, ending in `_length`, `_page` or `_ttl`,
-/// is a setting and is logged too.
+/// or a setting named by a whole word such as `passwordless`, is a setting and
+/// is logged too.
 ///
 /// The test `m6-core/tests/secret_fields.rs` holds every typed config field to
 /// the same rule, so a typed field this rule would name is declared
@@ -1340,6 +1345,7 @@ const PROPERTY_ENDINGS: [&str; 3] = ["_length", "_page", "_ttl"];
 pub fn names_a_secret(key: &str) -> bool {
     let key = key.to_ascii_lowercase().replace('-', "_");
     if key.contains("public_key")
+        || SETTING_WORDS.iter().any(|word| key == *word)
         || PATH_ENDINGS.iter().any(|end| key.ends_with(end))
         || PROPERTY_ENDINGS.iter().any(|end| key.ends_with(end))
     {

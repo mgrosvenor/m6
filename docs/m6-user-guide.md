@@ -596,11 +596,11 @@ SITE="$(cd "$(dirname "$0")" && pwd)"
 # Development keys, written by examples/dev-keys.sh into /tmp/m6/dev.
 "$SITE/../dev-keys.sh"
 
-m6-auth-cli "$SITE/configs/m6-auth.conf" user add admin --role admin --password admin
+printf '%s\n' 'admin' | m6-auth-cli "$SITE/configs/m6-auth.conf" user add admin --role admin --password-stdin
 ```
 
 `examples/dev-keys.sh` writes the signing key pair to `/tmp/m6/dev`.
-`user add admin --role admin --password admin` creates the admin user with the role `admin` and the password `admin`, and it creates the auth database on first run.
+`user add admin --role admin --password-stdin` creates the admin user with the role `admin` and the password `admin`, piped in rather than put on the command line, and it creates the auth database on first run.
 
 ### 5.2. `configs/m6-auth.conf`
 
@@ -1608,8 +1608,8 @@ A source with no `[genid]` answers 404 on `/genid`.
 Mint one publisher token and one reader token:
 
 ```bash
-m6-auth-cli /etc/m6/m6-auth.conf user add publisher --role genid-write --password "$(openssl rand -hex 16)"
-m6-auth-cli /etc/m6/m6-auth.conf user add reader --role genid-read --password "$(openssl rand -hex 16)"
+openssl rand -hex 16 | m6-auth-cli /etc/m6/m6-auth.conf user add publisher --role genid-write --password-stdin
+openssl rand -hex 16 | m6-auth-cli /etc/m6/m6-auth.conf user add reader --role genid-read --password-stdin
 m6-auth-cli /etc/m6/m6-auth.conf token create publisher --name publish
 m6-auth-cli /etc/m6/m6-auth.conf token create reader --name read
 ```
@@ -1968,7 +1968,7 @@ Both are signed with the same *EC* (Elliptic Curve) key, and `require` accepts e
 Create a user, issue a token, then use it:
 
 ```bash
-m6-auth-cli configs/m6-auth.conf user add api --role api --role user --password secret
+printf '%s\n' 'secret' | m6-auth-cli configs/m6-auth.conf user add api --role api --role user --password-stdin
 
 TOKEN=$(m6-auth-cli configs/m6-auth.conf token create api --name ci-pipeline --ttl-days 30)
 echo "$TOKEN"

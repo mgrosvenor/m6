@@ -14,7 +14,142 @@
       <label>Password
         <input type="password" name="password" required>
       </label>
-      <button type="submit">Login</button>
+      <button type="submit">Login with a password</button>
     </form>
+
+    <hr>
+
+    <h2>Sign in with a passkey</h2>
+    <label>Username
+      <input type="text" id="pk-username" autocomplete="username" required>
+    </label>
+    <button type="button" id="pk-signin">Sign in with a passkey</button>
+    <p id="pk-signin-status"></p>
+
+    <hr>
+
+    <h2>Register a passkey</h2>
+    <label>Enrolment code
+      <input type="text" id="pk-code" required>
+    </label>
+    <label>Name
+      <input type="text" id="pk-name" value="passkey">
+    </label>
+    <button type="button" id="pk-register">Register this passkey</button>
+    <p id="pk-register-status"></p>
   </div>
+
+  <script>
+    // The browser-side of the WebAuthn ceremony. A real deployment serves this
+    // as an external file under script-src 'self', or with a nonce, so the
+    // site's Content-Security-Policy holds.
+    function bytesToBase64Url(bytes) {
+      let bin = '';
+      for (const byte of new Uint8Array(bytes)) {
+        bin += String.fromCharCode(byte);
+      }
+      return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    function assertionToJson(cred) {
+      return {
+        id: cred.id,
+        rawId: bytesToBase64Url(cred.rawId),
+        type: cred.type,
+        response: {
+          clientDataJSON: bytesToBase64Url(cred.response.clientDataJSON),
+          authenticatorData: bytesToBase64Url(cred.response.authenticatorData),
+          signature: bytesToBase64Url(cred.response.signature),
+          userHandle: cred.response.userHandle ? bytesToBase64Url(cred.response.userHandle) : null,
+        },
+        clientExtensionResults: cred.getClientExtensionResults(),
+      };
+    }
+
+    function attestationToJson(cred) {
+      return {
+        id: cred.id,
+        rawId: bytesToBase64Url(cred.rawId),
+        type: cred.type,
+        response: {
+          clientDataJSON: bytesToBase64Url(cred.response.clientDataJSON),
+          attestationObject: bytesToBase64Url(cred.response.attestationObject),
+          transports: cred.response.getTransports ? cred.response.getTransports() : undefined,
+        },
+        clientExtensionResults: cred.getClientExtensionResults(),
+      };
+    }
+
+    function nextFromQuery() {
+      const params = new URLSearchParams(window.location.search);
+      return params.get('next') || '/';
+    }
+
+    async function postJson(path, body) {
+      const response = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify(body),
+      });
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error('the request failed: ' + text);
+      }
+      return response.json();
+    }
+
+    function creationOptions(json) {
+      if (!window.PublicKeyCredential || !PublicKeyCredential.parseCreationOptionsFromJSON) {
+        throw new Error('This browser does not support passkeys');
+      }
+      return PublicKeyCredential.parseCreationOptionsFromJSON(json);
+    }
+
+    function requestOptions(json) {
+      if (!window.PublicKeyCredential || !PublicKeyCredential.parseRequestOptionsFromJSON) {
+        throw new Error('This browser does not support passkeys');
+      }
+      return PublicKeyCredential.parseRequestOptionsFromJSON(json);
+    }
+
+    document.getElementById('pk-signin').addEventListener('click', async () => {
+      const status = document.getElementById('pk-signin-status');
+      status.textContent = '';
+      try {
+        const username = document.getElementById('pk-username').value;
+        const begin = await postJson('/auth/passkey/authenticate/begin', {
+          username,
+          next: nextFromQuery(),
+        });
+        const cred = await navigator.credentials.get({ publicKey: requestOptions(begin.options.publicKey) });
+        const finish = await postJson('/auth/passkey/authenticate/finish', {
+          challenge_id: begin.challenge_id,
+          credential: assertionToJson(cred),
+        });
+        window.location = finish.next || '/';
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+
+    document.getElementById('pk-register').addEventListener('click', async () => {
+      const status = document.getElementById('pk-register-status');
+      status.textContent = '';
+      try {
+        const begin = await postJson('/auth/passkey/enrol/begin', {
+          enrolment_code: document.getElementById('pk-code').value,
+          name: document.getElementById('pk-name').value,
+        });
+        const cred = await navigator.credentials.create({ publicKey: creationOptions(begin.options.publicKey) });
+        await postJson('/auth/passkey/enrol/finish', {
+          challenge_id: begin.challenge_id,
+          credential: attestationToJson(cred),
+        });
+        status.textContent = 'passkey registered';
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    });
+  </script>
 {% endblock %}

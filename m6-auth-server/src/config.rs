@@ -11,6 +11,7 @@ struct RawConfig {
     rate_limit: Option<RateLimitConfig>,
     routes: Option<RawRoutesConfig>,
     password: Option<PasswordConfig>,
+    passkey: Option<RawPasskeyConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -24,6 +25,10 @@ struct TokensConfig {
     refresh_ttl: Option<u64>,
     issuer: Option<String>,
     audience: Option<String>,
+    /// The seconds a refresh token already rotated may be presented again and
+    /// still be answered with fresh tokens instead of judged reuse. The two
+    /// tabs that refresh at once race this window.
+    refresh_reuse_grace_secs: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -47,6 +52,34 @@ struct RawRoutesConfig {
 struct PasswordConfig {
     min_password_length: Option<u32>,
 }
+
+/// `[passkey]` — the WebAuthn relying party and the ceremony bounds.
+#[derive(Debug, Deserialize)]
+struct RawPasskeyConfig {
+    rp_id: Option<String>,
+    rp_origins: Option<Vec<String>>,
+    rp_origin: Option<String>,
+    rp_name: Option<String>,
+    passwordless: Option<bool>,
+    challenge_ttl: Option<u64>,
+}
+
+/// The parsed passkey settings.
+#[derive(Debug, Clone)]
+pub struct PasskeyConfig {
+    pub rp_id: String,
+    pub rp_origins: Vec<String>,
+    pub rp_name: String,
+    pub passwordless: bool,
+    pub challenge_ttl: u64,
+}
+
+/// The WebAuthn Level 3 recommended ceremony timeout: five minutes.
+pub const DEFAULT_CHALLENGE_TTL: u64 = 300;
+/// The seconds a refresh token already rotated may be presented again before
+/// the reuse detection treats it as theft. Two tabs that refresh at once land
+/// inside this window, and the racing one is answered rather than signed out.
+pub const DEFAULT_REFRESH_REUSE_GRACE_SECS: u64 = 10;
 
 /// `[routes]` — the paths this service serves and the pages it redirects to.
 /// All have defaults, so an existing config keeps today's paths.
@@ -140,16 +173,16 @@ fn validate_route_path(setting: &str, value: String) -> Result<String> {
 struct RateLimitConfig {
     max_attempts: Option<u32>,
     window_secs: Option<u64>,
-    account_max_attempts: Option<u32>,
-    account_lock_secs: Option<u64>,
+    account_delay_initial_secs: Option<u64>,
+    account_delay_max_secs: Option<u64>,
 }
 
-/// The account lock's two defaults: five consecutive failures lock the account
-/// for 24 hours. The lock lives in the auth database, so a restart forgets
-/// nothing, and it ends only when the time passes, a login succeeds after that,
-/// or `m6-auth-cli user unlock` clears it.
-pub const DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS: u32 = 5;
-pub const DEFAULT_ACCOUNT_LOCK_SECS: u64 = 86_400;
+/// The account lock's two defaults: each consecutive failed password doubles
+/// the delay from one second, capped at 15 minutes. The lock lives in the auth
+/// database, so a restart forgets nothing, and it ends when the delay passes,
+/// when a login succeeds, or when `m6-auth-cli user unlock` clears it.
+pub const DEFAULT_ACCOUNT_DELAY_INITIAL_SECS: u64 = 1;
+pub const DEFAULT_ACCOUNT_DELAY_MAX_SECS: u64 = 900;
 /// The smallest number of characters a new password may have, per NIST
 /// 800-63B. No composition rule beyond length is applied.
 pub const DEFAULT_MIN_PASSWORD_LENGTH: u32 = 12;
@@ -175,14 +208,22 @@ pub struct AuthConfig {
     /// Failed logins allowed per IP per `rate_limit_window_secs`.
     pub rate_limit_max_attempts: u32,
     pub rate_limit_window_secs: u64,
-    /// Consecutive failures that lock an account, and how long the lock lasts.
-    /// The lock is keyed by username and stored in the auth database, so it
-    /// survives a restart, unlike the per-IP budget.
-    pub account_lock_max_attempts: u32,
-    pub account_lock_secs: u64,
+    /// The growing per-account delay: the first failed password locks the
+    /// account for `account_delay_initial_secs`, each further consecutive
+    /// failure doubles it up to `account_delay_max_secs`. Keyed by username in
+    /// the auth database, so it survives a restart, unlike the per-IP budget.
+    pub account_delay_initial_secs: u64,
+    pub account_delay_max_secs: u64,
     /// The smallest number of characters a new password may have.
     pub min_password_length: u32,
+    /// The seconds a refresh token already rotated may be presented again
+    /// before the reuse detection treats it as theft.
+    pub refresh_reuse_grace_secs: u64,
     pub routes: Routes,
+    /// The WebAuthn relying party and the ceremony bounds, `None` when the
+    /// config names no `[passkey]` section, in which case the passkey routes
+    /// answer 404.
+    pub passkey: Option<PasskeyConfig>,
 }
 
 impl AuthConfig {
@@ -208,10 +249,14 @@ impl AuthConfig {
             refresh_ttl: None,
             issuer: None,
             audience: None,
+            refresh_reuse_grace_secs: None,
         });
 
         let access_ttl = tokens.access_ttl.unwrap_or(900);
         let refresh_ttl = tokens.refresh_ttl.unwrap_or(2_592_000);
+        let refresh_reuse_grace_secs = tokens
+            .refresh_reuse_grace_secs
+            .unwrap_or(DEFAULT_REFRESH_REUSE_GRACE_SECS);
 
         // The issuer is the deployment's name, taken from `[tokens] issuer`
         // and then from `[site] domain` in the site's `site.toml`. A config
@@ -243,8 +288,8 @@ impl AuthConfig {
         let rl = raw.rate_limit.unwrap_or(RateLimitConfig {
             max_attempts: None,
             window_secs: None,
-            account_max_attempts: None,
-            account_lock_secs: None,
+            account_delay_initial_secs: None,
+            account_delay_max_secs: None,
         });
         let rate_limit_max_attempts = rl
             .max_attempts
@@ -252,10 +297,12 @@ impl AuthConfig {
         let rate_limit_window_secs = rl
             .window_secs
             .unwrap_or(crate::rate_limit::DEFAULT_WINDOW_SECS);
-        let account_lock_max_attempts = rl
-            .account_max_attempts
-            .unwrap_or(DEFAULT_ACCOUNT_LOCK_MAX_ATTEMPTS);
-        let account_lock_secs = rl.account_lock_secs.unwrap_or(DEFAULT_ACCOUNT_LOCK_SECS);
+        let account_delay_initial_secs = rl
+            .account_delay_initial_secs
+            .unwrap_or(DEFAULT_ACCOUNT_DELAY_INITIAL_SECS);
+        let account_delay_max_secs = rl
+            .account_delay_max_secs
+            .unwrap_or(DEFAULT_ACCOUNT_DELAY_MAX_SECS);
 
         let routes = Routes::from_raw(raw.routes)?;
 
@@ -263,6 +310,8 @@ impl AuthConfig {
             .password
             .and_then(|p| p.min_password_length)
             .unwrap_or(DEFAULT_MIN_PASSWORD_LENGTH);
+
+        let passkey = parse_passkey(raw.passkey)?;
 
         Ok(AuthConfig {
             db_path,
@@ -274,12 +323,56 @@ impl AuthConfig {
             public_key_path,
             rate_limit_max_attempts,
             rate_limit_window_secs,
-            account_lock_max_attempts,
-            account_lock_secs,
+            account_delay_initial_secs,
+            account_delay_max_secs,
             min_password_length,
+            refresh_reuse_grace_secs,
             routes,
+            passkey,
         })
     }
+}
+
+/// Parse `[passkey]`, applying the defaults. `None` when the config names no
+/// `[passkey]` section, so a deployment that has not set passkeys up keeps the
+/// password login and no passkey route. The relying-party id and origin have
+/// no default: a passkey is bound to one site, and a default would mint
+/// passkeys for the wrong site. The id is checked against the origin when the
+/// ceremony engine is built, at start, not here.
+fn parse_passkey(raw: Option<RawPasskeyConfig>) -> Result<Option<PasskeyConfig>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let rp_id = raw
+        .rp_id
+        .ok_or_else(|| anyhow!("[passkey] rp_id is required: the relying-party id of the site"))?;
+    // `rp_origins` is the list a site that serves one name on several hosts
+    // names. The single `rp_origin` is accepted for a config written before the
+    // list existed and means the one-entry list.
+    let rp_origins = match (raw.rp_origins, raw.rp_origin) {
+        (Some(origins), None) => origins,
+        (None, Some(origin)) => vec![origin],
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "[passkey] names both rp_origins and rp_origin; keep only rp_origins"
+            ))
+        }
+        (None, None) => {
+            return Err(anyhow!(
+                "[passkey] rp_origins is required: the origins the ceremony runs on"
+            ))
+        }
+    };
+    if rp_id.is_empty() || rp_origins.is_empty() || rp_origins.iter().any(|o| o.is_empty()) {
+        return Err(anyhow!("[passkey] rp_id and rp_origins must not be empty"));
+    }
+    Ok(Some(PasskeyConfig {
+        rp_name: raw.rp_name.unwrap_or_else(|| rp_id.clone()),
+        passwordless: raw.passwordless.unwrap_or(false),
+        challenge_ttl: raw.challenge_ttl.unwrap_or(DEFAULT_CHALLENGE_TTL),
+        rp_id,
+        rp_origins,
+    }))
 }
 
 fn try_issuer_from_site_toml(site_toml: &Path) -> Option<String> {

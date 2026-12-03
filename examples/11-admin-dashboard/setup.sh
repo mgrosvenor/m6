@@ -23,7 +23,7 @@ mkdir -p /tmp/m6
 # ── User database ─────────────────────────────────────────────────────────────
 if [ ! -f $M6_DEV_HOME/11-admin-dashboard/auth.db ]; then
     echo "Creating admin user..."
-    m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --role admin --password admin
+    printf '%s\n' 'admin' | m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --role admin --password-stdin
 fi
 
 echo ""

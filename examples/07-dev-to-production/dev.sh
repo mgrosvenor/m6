@@ -15,7 +15,7 @@ export PATH="$M6/target/release:$PATH"
 # ── Auth database ─────────────────────────────────────────────────────────────
 if [ ! -f $M6_DEV_HOME/07-dev-to-production/auth.db ]; then
     echo "Creating admin user (password: admin)..."
-    m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --password admin
+    printf '%s\n' 'admin' | m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --password-stdin
     m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" group add editors
     m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" group member add editors admin
 fi

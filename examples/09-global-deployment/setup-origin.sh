@@ -57,10 +57,10 @@ sed -i "s/example.com/$DOMAIN/g" /etc/m6/m6-auth.conf
 # database exists (run the unit, then):
 #
 #   CONF=/etc/m6/m6-auth.conf
-#   m6-auth-cli $CONF user add publisher --role purge-write --password "$(openssl rand -hex 16)"
+#   openssl rand -hex 16 | m6-auth-cli $CONF user add publisher --role purge-write --password-stdin
 #   m6-auth-cli $CONF token create publisher --name publish --ttl-days 90 > /etc/m6/genid-write.token
 #   for node in edge-a edge-b edge-c edge-d edge-e; do
-#       m6-auth-cli $CONF user add "reader-$node" --role purge-read --password "$(openssl rand -hex 16)"
+#       openssl rand -hex 16 | m6-auth-cli $CONF user add "reader-$node" --role purge-read --password-stdin
 #       m6-auth-cli $CONF token create "reader-$node" --name "read-$node" --ttl-days 90   # copy to /etc/m6/purge-read on $node only
 #   done
 #   chown root:root /etc/m6/genid-write.token && chmod 600 /etc/m6/genid-write.token

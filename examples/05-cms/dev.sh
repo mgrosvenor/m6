@@ -32,7 +32,7 @@ info "Building render-cms..."
 # ── Auth database ─────────────────────────────────────────────────────────────
 if [ ! -f $M6_DEV_HOME/05-cms/auth.db ]; then
     info "Creating admin user (password: admin)..."
-    m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --password admin
+    printf '%s\n' 'admin' | m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add admin --password-stdin
     m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" group add editors
     m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" group member add editors admin
 fi

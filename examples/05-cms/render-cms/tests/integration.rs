@@ -451,6 +451,32 @@ fn auth_cli(cli: &Path, conf: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// [`auth_cli`] with the password piped on stdin, for a `user add` or
+/// `user passwd` that uses `--password-stdin`.
+fn auth_cli_stdin(cli: &Path, conf: &Path, args: &[&str], password: &str) -> String {
+    let mut child = Command::new(cli)
+        .arg(conf)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run m6-auth-cli {args:?}: {e}"));
+    child
+        .stdin
+        .take()
+        .expect("the stdin pipe")
+        .write_all(format!("{password}\n").as_bytes())
+        .expect("write the password");
+    let out = child.wait_with_output().expect("run m6-auth-cli");
+    assert!(
+        out.status.success(),
+        "m6-auth-cli {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 impl ServerStack {
     /// Start the full server stack on a copy of the site, with a certificate,
     /// auth keys, auth database and publisher token made here. Panics, naming
@@ -555,10 +581,11 @@ impl ServerStack {
 
         // The auth database: an editor to log in with, and a publisher whose
         // token render-cms sends with the `PURGE`.
-        auth_cli(
+        auth_cli_stdin(
             &m6_cli,
             &auth_conf,
-            &["user", "add", "admin", "--password", "admin"],
+            &["user", "add", "admin", "--password-stdin"],
+            "admin",
         );
         auth_cli(&m6_cli, &auth_conf, &["group", "add", "editors"]);
         auth_cli(
@@ -566,7 +593,7 @@ impl ServerStack {
             &auth_conf,
             &["group", "member", "add", "editors", "admin"],
         );
-        auth_cli(
+        auth_cli_stdin(
             &m6_cli,
             &auth_conf,
             &[
@@ -575,9 +602,9 @@ impl ServerStack {
                 "publisher",
                 "--role",
                 "purge-write",
-                "--password",
-                "publisher-pw",
+                "--password-stdin",
             ],
+            "publisher-pw",
         );
         let token = auth_cli(
             &m6_cli,
