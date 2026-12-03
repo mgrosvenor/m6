@@ -121,6 +121,15 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   Use `--password-stdin` or the prompt; passing the old flag is refused with that pointer.
 - The auth database gains `sessions_valid_after` on `users`, `used` and `rotated_at` on `refresh_tokens`, and `last_failure_at` on `account_locks`, applied automatically at the next start.
 
+### Fixed
+
+- **An HTTP/3 request reaches the backend with the client's authority in `Host`.**
+  HTTP/2 and HTTP/3 carry the origin in `:authority`, and the backend leg speaks `Host`, so the edge must translate one to the other.
+  The HTTP/2 miss path did, and the HTTP/3 ingress did not: it stripped the pseudo-headers and forwarded a request naming no origin, which reached the backend with a `Host` filled from the configured default domain.
+  A browser's login POST then worked over HTTP/2 and was answered 403 over HTTP/3 on a cache node, because the origin's cross-site check compared the backend's default-domain `Host` against the browser's `Origin`.
+  All three ingress paths now fill `Host` from `:authority` through the one function, so h1, h2 and h3 present the same `Host` to the backend, with and without a cache hop.
+  Verified by `the_backend_receives_the_clients_host_on_all_three_protocols` and `the_backend_receives_the_clients_host_through_one_cache_hop` in `m6-http/tests/host_consistency.rs`.
+
 ## 1.19.0, 2026-12-02
 
 **1.19.0-rc.3 released unchanged: configurable auth paths, a forced password change at first login, per-account login limits, the browser refresh flow, password input on stdin for `m6-auth-cli`, and request-derived values validated and escaped at every output.**

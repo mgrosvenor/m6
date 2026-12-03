@@ -4592,6 +4592,15 @@ fn handle_h3_request(
             fwd_headers.push((k.to_string(), v.to_string()));
         }
     }
+    // RFC 9113 8.3.1: HTTP/3 carries the origin in `:authority`, not `Host`.
+    // The pseudo-headers were stripped above, so the owned list must fill
+    // `Host` from `:authority` here, exactly as the HTTP/2 miss path does.
+    let authority = req.headers.iter().find_map(|h| {
+        (h.name() == b":authority")
+            .then(|| std::str::from_utf8(h.value()).ok())
+            .flatten()
+    });
+    m6_http_lib::forward::ensure_host(&mut fwd_headers, authority);
 
     let http_req = forward::HttpRequest {
         method,
