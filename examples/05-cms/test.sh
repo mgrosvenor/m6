@@ -364,6 +364,17 @@ check_contains "a wrong password redirects to /login with an error" \
 check_absent "a wrong password sets no session cookie" \
     "$(printf '%s\n' "$wrong" | grep '^set-cookie:' | grep 'session=' || true)" "session="
 
+# A wrong password locks the account for account_delay_initial_secs, which this
+# example sets to one second and doubles per consecutive failure. The real login
+# must wait for the lock to lift. Polling the login would record another
+# failure and grow the lock, so the wait is a single sleep of the declared delay
+# plus one second of margin, the same way the throttle section sleeps out its
+# window rather than encoding a machine's speed.
+account_delay=$(sed -n 's/^[[:space:]]*account_delay_initial_secs[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
+    "$SITE/configs/m6-auth.conf" | tail -1)
+account_delay=${account_delay:-1}
+sleep $(( account_delay + 1 ))
+
 # The real login. -c writes the jar, so the cookies are kept for what follows.
 rm -f "$JAR"
 lh=$(curl -sk --http1.1 -c "$JAR" -D - -o /dev/null -X POST "$BASE/auth/login" \
