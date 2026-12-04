@@ -50,28 +50,23 @@ Section 2 follows one read of the journal, and section 3 the one input that is a
 ## 2. The journal reader
 
 The journal is read once at start and once each poll interval.
-Each read starts a `journalctl` child that prints the last lines and exits, and its stdout is one more descriptor in the monitor's event loop.
+Each read starts a `journalctl` child that prints every entry after the reader's cursor and exits, and its stdout is one more descriptor in the monitor's event loop.
 
-`journal::Reader::open` starts `journalctl` with `--lines=<N>`, `--all`, `--output=json`, `--directory <journal_dir>`, and four matches: `M6_TYPE=perf`, `M6_TYPE=traffic`, `M6_TYPE=startup` and `M6_TYPE=shutdown`.
+`journal::Reader::open` starts `journalctl` with `--after-cursor=<cursor>`, `--all`, `--output=json`, `--directory <journal_dir>`, and four matches: `M6_TYPE=perf`, `M6_TYPE=traffic`, `M6_TYPE=startup` and `M6_TYPE=shutdown`.
 One child carries all four types.
 `M6_TYPE` is the journal field `m6-log` writes for every line under systemd, set from the line's own `type` (`m6-log/src/journal.rs`), so the child selects the types before any JSON is parsed.
 `--all` is there because JSON output nulls a field whose name and value reach 4096 bytes together, and a metrics document is about 6.4 KB.
-N is the larger of 200 and 14 for each `[[monitor.nodes]]` entry.
-A node writes about 7 matching lines a minute, 6 metrics documents at 10 seconds and 1 traffic document at 60, so 14 lines for each node cover at least two minutes of the whole fleet, which is more than two poll intervals at the default 30 seconds.
-Start-up lines share the window and shorten it a little, and the floor of 200 keeps a small fleet's window large enough to hold a start-up record.
-The count reads no clock of the monitor's, and the newest entries are chosen by the senders' clocks.
-The reads overlap, and each entry is taken once.
-A read that failed or was killed changes nothing for the next one.
-Known limits, for this release: the window is the newest N entries of every node merged and ordered by each sender's own clock, so it spans a period of each sender's time and holds no guaranteed share for each node.
-A node whose clock lags by more than the window's span is not read, and a node whose clock runs ahead, or that writes much faster than the others, fills the window and hides the rest.
-A poll interval over about two minutes on a fleet of more than 14 nodes is not covered, because the window holds about two minutes of the fleet.
-A start-up record older than the window is not read, and its absence is not a finding, so `--check` then skips that node's version, config-sha256, decided and completeness checks.
-A read per node is the planned fix.
+The cursor is the `__CURSOR` of the last entry the reader saw, so each read asks `journalctl` only for the entries after it and never for a whole-journal tail.
+The first read of a fresh monitor has no cursor, so it passes `--since=@<now minus journal_since_s>` instead, a lookback of a few minutes by default.
+`journal_since_s` reads the monitor's clock on that first read only, and every later read resumes from the saved cursor.
+The first read selects by each sender's own clock, so a node whose clock lags the monitor's by more than the lookback is not read on that first read; every later read resumes by cursor, which reads no clock, and catches it.
+The cursor is written to `journal_cursor_file` atomically at the end of each read, so a restart resumes where it stopped and no entry is read twice or missed.
+A read that failed or was killed persists the cursor it had reached, and the next read resumes from it.
 
 A read does not follow.
 `journalctl --follow` over a remote journal that two hosts upload into returns only one host's entries, whichever it started behind, and never the other's.
 The uploaders deliver their batches with different delays, so the lagging host's new entries are older than the follower's position and are never returned.
-The same command without `--follow` prints both hosts' entries every time, so the service reads the last lines and exits, the way `--check` always has.
+The same command without `--follow` prints both hosts' entries every time, so the service reads the entries after its cursor and exits, the way `--check` always has.
 
 The pipe is made non-blocking and registered under the `JOURNAL` token in `m6-monitor/src/main.rs`.
 The loop reads whole lines from it and hands each to `Poller::read_journal`, so the loop never waits on the child.
@@ -83,7 +78,7 @@ The loop never waits for the child: `Reader::retire` reaps it only when it has e
 It orders each node's documents by the entry's `__REALTIME_TIMESTAMP`, which a remote journal stores as the uploading node's own clock, so it orders the entries kept under one node name, which a node chooses in its own document.
 Nothing inside `MESSAGE` orders anything, because the node writes all of it.
 An entry without the field is counted as malformed, and an older entry read later does not replace a newer one.
-The reads overlap, so a start-up line that arrives again is counted once, by its recorded time and `seq`.
+A start-up line that arrives again, for example a replay the node wrote, is counted once, by its recorded time and `seq`.
 The same `ingest` call hands a `startup` or `shutdown` line to `journal::Startup`, which groups the several lines of one record by their shared `run_id`.
 
 A start-up record's node is the record's own `node` field.
@@ -95,7 +90,7 @@ The key the report shows is the node and the app, and the deploy's expectation f
 A record that reports no hostname is attributed to its app alone, and the check warns that a second host running the same app would be merged with it.
 
 A record is judged only when the monitor saw it from its first line.
-The read's `--lines` tail can start in the middle of a record, so a record whose first line seen is not `seq` 1 is counted in `Startup::cut` and neither shown nor judged.
+The first read's `--since` lookback can start in the middle of a record, so a record whose first line seen is not `seq` 1 is counted in `Startup::cut` and neither shown nor judged.
 A record that started before the monitor did is shown as the current run and is not judged for its completeness or its restarts, because the tail can cut its last lines as easily as its first.
 A record still arriving after `journal::INCOMPLETE_AFTER`, 120 seconds, is moved to the report's unfinished list, which is how a start that never finishes becomes a finding.
 
@@ -121,10 +116,11 @@ A node that cannot be reached finishes its poll at the `Health` step, so it carr
 The same reader serves the one-shot check: `Reader::once` starts one read, `Reader::drain` reads the pipe to its end, and `m6-monitor --check` reads with the built-in `journal_line` limit.
 A relative `journal_dir` resolves against the config file's directory under `--check`, and against the site directory in the service.
 
-A second reader serves the event series, and it is separate for one reason: its entries are `M6_TYPE=event`, and adding that type to the documents read would fill the `--lines` window with every service's operational lines and starve the metrics documents the digest is built from.
+A second reader serves the event series, and it is separate for one reason: its entries are `M6_TYPE=event`, and adding that type to the documents read would carry every service's operational lines into the read the digest is built from.
 `Reader::open_matching` selects by `SYSLOG_IDENTIFIER` and nothing else, so the two reads select disjoint sets of entries and cannot take each other's lines.
+The two readers keep one cursor each, both in the same `journal_cursor_file`, because a cursor is a position in one selection and the selections are disjoint.
 A reader with no configured identifier starts nothing, because `journalctl` with no match reads the whole journal.
-The two reads overlap in time, and an entry delivered twice counts once: each series keeps the newest `__REALTIME_TIMESTAMP` it has counted, and an entry at or below that is the same entry arriving again.
+An entry delivered twice, for example a replay, counts once: each series keeps the newest `__REALTIME_TIMESTAMP` it has counted, and an entry at or below that is the same entry arriving again.
 Section 5.3 describes the keys a deployment declares.
 
 Section 3 turns to the one input that is a request.
@@ -197,6 +193,8 @@ Table 3 lists the `[monitor]` keys, their defaults, and what each one decides.
 | `nodes` | required, at least one | the fleet, as `[[monitor.nodes]]` entries |
 | `timeout_ms` | 5000 | the deadline for each step of a node's poll |
 | `journal_dir` | `/var/log/journal/remote` | the directory each read opens, resolved against the site directory |
+| `journal_since_s` | 300, from 1 to 86400 | the lookback, in seconds, of a first read that has no cursor |
+| `journal_cursor_file` | `/var/lib/m6-monitor/journal-cursor` | the state file both readers' cursors are written to atomically, resolved against the site directory |
 | `history_file` | absent | the *SQLite* file that keeps the polls |
 | `history_max_mb` | 256, from 1 to 1048576 | the file's cap |
 | `one_certificate` | `false` | whether every node is expected to serve one certificate |

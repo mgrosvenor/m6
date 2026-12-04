@@ -11,7 +11,7 @@
 //! loop never looks a name up.
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use m6_core::client::TlsClient;
@@ -113,6 +113,19 @@ pub struct Fleet {
     /// source of a node's figures. The default is stock journal-remote's.
     #[serde(default = "default_journal_dir")]
     pub journal_dir: String,
+    /// Seconds of journal a read with no cursor takes, by wall clock. The
+    /// first read of a fresh monitor starts with `--since` this far back, and
+    /// every later read resumes with `--after-cursor`. Default 300, so a
+    /// first read covers several poll intervals and every node's cadence.
+    #[serde(default = "default_journal_since_s")]
+    pub journal_since_s: u64,
+    /// The state file the journal cursor is kept in: one JSON object holding
+    /// both reads' cursors, written atomically. An absolute path stays, and a
+    /// relative one resolves against the site directory. The default is the
+    /// monitor's state directory, which a unit gives with
+    /// `StateDirectory=m6-monitor`.
+    #[serde(default = "default_journal_cursor_file")]
+    pub journal_cursor_file: String,
     /// Whether this fleet is meant to serve one certificate. Default false.
     ///
     /// Read from `[monitor] one_certificate`. A fleet that runs one
@@ -227,6 +240,10 @@ pub fn poll_interval_s(get: impl Fn(&str) -> Option<u64>) -> u64 {
 /// probe timeout rounded up to whole seconds, in seconds.
 pub const MIN_HANDSHAKE_MARGIN_S: u64 = 180;
 
+/// The most seconds a first read may look back. Past a day a `--since` window
+/// is the whole journal again, which is exactly the scan this feature removes.
+const MAX_JOURNAL_SINCE_S: u64 = 86_400;
+
 fn default_tunnel_handshake_max_age_s() -> u64 {
     crate::digest::DEFAULT_TUNNEL_HANDSHAKE_AGE_S
 }
@@ -339,6 +356,16 @@ fn default_journal_dir() -> String {
     "/var/log/journal/remote".to_string()
 }
 
+/// How many seconds a first read looks back, by the monitor's clock.
+fn default_journal_since_s() -> u64 {
+    300
+}
+
+/// Where the journal cursor lives by default: the monitor's state directory.
+fn default_journal_cursor_file() -> String {
+    "/var/lib/m6-monitor/journal-cursor".to_string()
+}
+
 impl Fleet {
     /// The journal directory, resolved against the monitor's site directory.
     ///
@@ -359,6 +386,18 @@ impl Fleet {
             );
         }
         Ok(path)
+    }
+
+    /// The journal cursor's state file, resolved against the site directory
+    /// the way `journal_dir` is. The file is the monitor's own to write, so a
+    /// missing one is created on the first read that completes.
+    pub fn journal_cursor_path(&self, site_dir: &Path) -> PathBuf {
+        let path = PathBuf::from(&self.journal_cursor_file);
+        if path.is_absolute() {
+            path
+        } else {
+            site_dir.join(path)
+        }
     }
 
     /// The deploy's expectation file, resolved against the site directory.
@@ -395,6 +434,11 @@ impl Fleet {
         // for the reason every other config mistake is: a series that silently
         // matches nothing looks exactly like a service nobody calls.
         crate::events::validate(&fleet.event_series).map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !(1..=MAX_JOURNAL_SINCE_S).contains(&fleet.journal_since_s) {
+            anyhow::bail!(
+                "[monitor] journal_since_s must be from 1 to {MAX_JOURNAL_SINCE_S} seconds"
+            );
+        }
         // The top-level key, through the function the poller uses.
         let poll_interval_s = poll_interval_s(|k| {
             value
@@ -666,6 +710,45 @@ role = "cache"
             .unwrap_err()
             .to_string();
         assert!(error.contains("[monitor] journal_dir"), "{error}");
+    }
+
+    /// The lookback and the cursor file both default: a few minutes back and
+    /// the monitor's state directory, so a fresh read is bounded and later
+    /// reads resume from a persisted cursor.
+    #[test]
+    fn the_journal_lookback_and_cursor_file_have_defaults() {
+        let fleet =
+            load("[[monitor.nodes]]\nname = \"a\"\nurl = \"http://origin.example.com\"\n").unwrap();
+        assert_eq!(fleet.journal_since_s, 300);
+        assert_eq!(
+            fleet.journal_cursor_file,
+            "/var/lib/m6-monitor/journal-cursor"
+        );
+        assert_eq!(
+            fleet.journal_cursor_path(std::path::Path::new("/tmp")),
+            std::path::PathBuf::from("/var/lib/m6-monitor/journal-cursor")
+        );
+    }
+
+    /// A relative cursor file resolves against the site directory, and a
+    /// lookback outside the day is refused at load, the way the tunnel limit
+    /// is.
+    #[test]
+    fn the_journal_cursor_file_resolves_and_the_lookback_is_bounded() {
+        let fleet = load(
+            "[monitor]\njournal_cursor_file = \"cursor\"\n\n[[monitor.nodes]]\nname = \"a\"\nurl = \"http://origin.example.com\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            fleet.journal_cursor_path(std::path::Path::new("/srv/site")),
+            std::path::PathBuf::from("/srv/site/cursor")
+        );
+        for since in ["0", "86401"] {
+            let bad = load(&format!(
+                "[monitor]\njournal_since_s = {since}\n\n[[monitor.nodes]]\nname = \"a\"\nurl = \"http://origin.example.com\"\n"
+            ));
+            assert!(bad.is_err(), "journal_since_s = {since} must be refused");
+        }
     }
 
     fn load(text: &str) -> anyhow::Result<Fleet> {
