@@ -78,10 +78,12 @@
 #
 # ── Determinism ─────────────────────────────────────────────────────────────
 #
-# No `sleep`. Readiness is a bounded retry on the socket answering, and every
-# check has one expected value. If the socket never answers, the run stops with
-# the DEAD sentence below instead of scoring 0 of N, because a stack that is
-# not there must read as a failure and not as a partial pass.
+# No `sleep` for readiness. Readiness is a bounded retry on the socket answering,
+# and every check has one expected value. If the socket never answers, the run
+# stops with the DEAD sentence below instead of scoring 0 of N, because a stack
+# that is not there must read as a failure and not as a partial pass. The one
+# deliberate sleep is section 7's wait for the account lock to lift, which is a
+# declared delay read from the config, not an assumption about a machine's speed.
 set -uo pipefail
 
 SITE="$(cd "$(dirname "$0")" && pwd)"
@@ -286,6 +288,18 @@ check "POST /auth/login with a user that does not exist" "$CODE" "302"
 check "an unknown user is indistinguishable from a wrong password" \
     "$(hdr Location)|$(set_cookie_line session)" "$WRONG_LOCATION|"
 
+# The wrong password above locked the admin account for
+# account_delay_initial_secs, which this example sets to one second and doubles
+# per consecutive failure. The JSON login in section 7 must wait for the lock
+# to lift. Polling the login would record another failure and grow the lock, so
+# the wait is a single sleep of the declared delay plus one second of margin,
+# the same way the throttle section sleeps out its window rather than encoding
+# a machine's speed.
+account_delay=$(sed -n 's/^[[:space:]]*account_delay_initial_secs[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
+    "$SITE/configs/m6-auth.conf" | tail -1)
+account_delay=${account_delay:-1}
+sleep $(( account_delay + 1 ))
+
 # ── A refresh ────────────────────────────────────────────────────────────────
 
 section "5. The refresh cookie mints a new session"
@@ -363,8 +377,9 @@ check "POST /auth/refresh with a JSON body that does not verify" "$CODE" "401"
 
 section "8. The login throttle"
 
-# The window `Retry-After` counts down. `configs/m6-auth.conf` sets no
-# `[rate_limit]`, so this is the server's default of 900 s.
+# The window `Retry-After` counts down. `configs/m6-auth.conf` sets only the
+# account-delay keys, so the per-IP budget is still the server's default of
+# five failures per 900 s.
 window=$(sed -n 's/^[[:space:]]*window_secs[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' \
     "$SITE/configs/m6-auth.conf" | tail -1)
 [[ -n "$window" ]] || window=900
@@ -372,6 +387,12 @@ window=$(sed -n 's/^[[:space:]]*window_secs[[:space:]]*=[[:space:]]*\([0-9]*\).*
 login_form admin admin
 check "a correct password succeeds and clears the failure count" "$CODE" "302"
 
+# Each wrong password below locks the account for a growing delay, but a locked
+# account answers exactly like a wrong password (a 302 to the login page), so
+# the lock never changes these statuses. The five failures are counted against
+# the per-IP budget instead, and the sixth is refused 429 once the budget is
+# gone. The account lock grows with each attempt but caps at two seconds here,
+# so it does not outlast the run.
 throttle_started=$SECONDS
 throttled=0
 for _ in 1 2 3 4 5; do

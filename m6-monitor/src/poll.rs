@@ -296,8 +296,7 @@ pub struct Poller {
     latest: crate::journal::Latest,
     /// The event-series journal read. A second reader, selecting by
     /// `SYSLOG_IDENTIFIER`, so a service's event lines never enter the
-    /// documents read's window and the two readers cannot take each other's
-    /// lines.
+    /// documents read and the two readers cannot take each other's lines.
     pub events_journal: crate::journal::Reader,
     /// The one journal reader. The service starts a read each poll interval,
     /// and a check starts one and drains it; a read is never a follower. Its
@@ -372,14 +371,20 @@ impl Poller {
         dir: Result<std::path::PathBuf, String>,
         limit: &m6_core::limits::Limit,
         interval: Duration,
+        since: Duration,
+        slot: Option<crate::journal::CursorSlot>,
     ) {
         let identifiers = self.event_identifiers();
-        let nodes = self.nodes.len();
         self.events_journal = match (dir, self.latest.events.is_empty()) {
             (_, true) => crate::journal::Reader::idle(limit),
-            (Ok(dir), false) => {
-                crate::journal::Reader::open_matching(&dir, &identifiers, nodes, interval, limit)
-            }
+            (Ok(dir), false) => crate::journal::Reader::open_matching(
+                &dir,
+                &identifiers,
+                since,
+                interval,
+                limit,
+                slot,
+            ),
             (Err(reason), false) => crate::journal::Reader::unavailable(reason, limit),
         };
     }
@@ -409,8 +414,8 @@ impl Poller {
         &mut self,
         dir: Result<std::path::PathBuf, String>,
         limit: &m6_core::limits::Limit,
+        since: Duration,
     ) {
-        let nodes = self.nodes.len();
         // The directory is kept: the event-series read needs the same one, and
         // the documents read takes it by value below.
         let opened = match &dir {
@@ -418,7 +423,7 @@ impl Poller {
             Err(_) => None,
         };
         self.journal = match dir {
-            Ok(dir) => crate::journal::Reader::once(&dir, nodes, limit),
+            Ok(dir) => crate::journal::Reader::once(&dir, since, limit),
             Err(reason) => crate::journal::Reader::unavailable(reason, limit),
         };
         let Poller {
@@ -430,7 +435,7 @@ impl Poller {
         let identifiers = latest.events.identifiers();
         if let Some(dir) = opened.filter(|_| !identifiers.is_empty()) {
             let mut events =
-                crate::journal::Reader::once_matching(&dir, &identifiers, nodes, limit);
+                crate::journal::Reader::once_matching(&dir, &identifiers, since, limit);
             events.drain(|line| latest.ingest(line));
         }
     }
@@ -1557,6 +1562,8 @@ mod tests {
             history_file: None,
             history_max_mb: None,
             journal_dir: "/var/log/journal/remote".to_string(),
+            journal_since_s: 300,
+            journal_cursor_file: "/var/lib/m6-monitor/journal-cursor".to_string(),
             timeout_ms: 5_000,
             one_certificate: false,
             header_check: Vec::new(),
