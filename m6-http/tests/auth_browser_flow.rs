@@ -220,20 +220,29 @@ fn start_server() -> Server {
     .unwrap();
 
     // Seed the user through the CLI, the tool an operator uses, so the account
-    // carries the role the protected route requires.
-    let seed = Command::new(binary("m6-auth-cli"))
-        .arg(site.join("configs/m6-auth.conf"))
+    // carries the role the protected route requires. The password is piped in,
+    // the way the deploy does, because `--password <pw>` is removed.
+    let mut cmd = Command::new(binary("m6-auth-cli"));
+    cmd.arg(site.join("configs/m6-auth.conf"))
         .args([
             "user",
             "add",
             "alice",
             "--role",
             "admins",
-            "--password",
-            "right",
+            "--password-stdin",
         ])
-        .output()
-        .expect("run m6-auth-cli user add");
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn m6-auth-cli user add");
+    child
+        .stdin
+        .take()
+        .expect("the stdin pipe")
+        .write_all(b"right\n")
+        .expect("write the password");
+    let seed = child.wait_with_output().expect("run m6-auth-cli user add");
     assert!(
         seed.status.success(),
         "seed user failed: {}",

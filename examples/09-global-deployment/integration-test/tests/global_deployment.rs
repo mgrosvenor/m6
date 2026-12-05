@@ -516,6 +516,32 @@ fn auth_cli(cli: &Path, conf: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// [`auth_cli`] with the password piped on stdin, for a `user add` that uses
+/// `--password-stdin`.
+fn auth_cli_stdin(cli: &Path, conf: &Path, args: &[&str], password: &str) -> String {
+    let mut child = Command::new(cli)
+        .arg(conf)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("cannot run m6-auth-cli {args:?}: {e}"));
+    child
+        .stdin
+        .take()
+        .expect("the stdin pipe")
+        .write_all(format!("{password}\n").as_bytes())
+        .expect("write the password");
+    let out = child.wait_with_output().expect("run m6-auth-cli");
+    assert!(
+        out.status.success(),
+        "m6-auth-cli {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 // ── topology stack ────────────────────────────────────────────────────────────
 
 /// The processes this stack started. Killing them on drop is what makes a
@@ -650,10 +676,11 @@ impl GlobalStack {
         // token carries the write claim for PURGE and the read claim for
         // /m6/status.
         let auth_conf = site07.join("configs/m6-auth.conf");
-        auth_cli(
+        auth_cli_stdin(
             &m6_cli,
             &auth_conf,
-            &["user", "add", "admin", "--password", "admin"],
+            &["user", "add", "admin", "--password-stdin"],
+            "admin",
         );
         auth_cli(&m6_cli, &auth_conf, &["group", "add", "editors"]);
         auth_cli(
@@ -661,7 +688,7 @@ impl GlobalStack {
             &auth_conf,
             &["group", "member", "add", "editors", "admin"],
         );
-        auth_cli(
+        auth_cli_stdin(
             &m6_cli,
             &auth_conf,
             &[
@@ -672,9 +699,9 @@ impl GlobalStack {
                 "purge-write",
                 "--role",
                 "purge-read",
-                "--password",
-                "pw-for-tests",
+                "--password-stdin",
             ],
+            "pw-for-tests",
         );
         let token = auth_cli(
             &m6_cli,

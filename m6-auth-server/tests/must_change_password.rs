@@ -510,45 +510,48 @@ fn a_wrong_current_password_is_refused_and_counts_toward_the_lock() {
 }
 
 /// A blocked address answers 429 on the password route before the password is
-/// checked, the same as login. The account lock is raised out of the way so the
-/// per-IP budget is the limit that fires.
+/// checked, the same as login. A per-IP budget of one is exhausted by the first
+/// wrong current password, so a second account from the same address is 429
+/// before its account lock is ever consulted.
 #[test]
 fn a_blocked_address_gets_429_on_the_password_route() {
     let env = setup_test_env(
         "mc-throttle",
-        "[rate_limit]\nmax_attempts = 5\naccount_max_attempts = 1000\n",
+        "[rate_limit]\nmax_attempts = 1\nwindow_secs = 900\n",
     );
     seed_must_change_user(&env, "ivan", "correct_pass");
+    seed_must_change_user(&env, "irene", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    let session = login_for_session(&mut guard, &env, "ivan", "correct_pass");
+    let session_a = login_for_session(&mut guard, &env, "ivan", "correct_pass");
+    let session_b = login_for_session(&mut guard, &env, "irene", "correct_pass");
     let body =
         "current_password=wrong_pass&new_password=new_pass_123&new_password_confirm=new_pass_123&next=/members";
-    for _ in 0..5 {
-        let resp = form_request(
-            &mut guard,
-            &env.socket_path,
-            "/auth/password",
-            &format!("session={session}"),
-            body,
-        );
-        assert_eq!(
-            parse_status(&resp),
-            302,
-            "the first five failures are 302\n{resp}"
-        );
-    }
+
     let resp = form_request(
         &mut guard,
         &env.socket_path,
         "/auth/password",
-        &format!("session={session}"),
+        &format!("session={session_a}"),
+        body,
+    );
+    assert_eq!(
+        parse_status(&resp),
+        302,
+        "the first wrong password is 302\n{resp}"
+    );
+
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/password",
+        &format!("session={session_b}"),
         body,
     );
     assert_eq!(
         parse_status(&resp),
         429,
-        "the sixth failure is throttled\n{resp}"
+        "a second account from the same address is throttled\n{resp}"
     );
 }
 
@@ -684,8 +687,25 @@ fn log_lines(output: &str, message: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// A login failure names the username (cleaned) and whether the account
-/// exists, and the answer is the same either way.
+/// Wait until the service has written at least `expected` lines of `message`.
+///
+/// The log is buffered, so a line is not in [`Service::output`] the moment the
+/// response is out. Polling here closes that race, and returns the lines the
+/// caller asserts on, or the lines so far after the bound, so the assertion
+/// still reports what was missing.
+fn wait_for_log_lines(guard: &Service, message: &str, expected: usize) -> Vec<serde_json::Value> {
+    let deadline = std::time::Instant::now() + m6_core::testkit::STARTUP_BOUND;
+    loop {
+        let lines = log_lines(&guard.output(), message);
+        if lines.len() >= expected || std::time::Instant::now() >= deadline {
+            return lines;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// A login failure names the username (cleaned) only when the account exists,
+/// and says `known_user` either way; the answer is the same.
 #[test]
 fn a_login_failure_log_names_the_username_and_whether_it_exists() {
     let env = setup_test_env("log-login-fail", "");
@@ -709,7 +729,7 @@ fn a_login_failure_log_names_the_username_and_whether_it_exists() {
     );
     assert_eq!(parse_status(&ghost), 302, "{ghost}");
 
-    let lines = log_lines(&guard.output(), "login failure");
+    let lines = wait_for_log_lines(&guard, "login failure", 2);
     assert_eq!(lines.len(), 2, "one line per failure\n{}", guard.output());
     let real = lines
         .iter()
@@ -719,25 +739,30 @@ fn a_login_failure_log_names_the_username_and_whether_it_exists() {
     assert_eq!(real["fields"]["reason"], "invalid_credentials");
     let missing = lines
         .iter()
-        .find(|l| l["fields"]["username"] == "ghost")
+        .find(|l| l["fields"]["known_user"] == false)
         .expect("the missing user's failure line");
-    assert_eq!(missing["fields"]["known_user"], false);
+    assert!(
+        missing["fields"].get("username").is_none(),
+        "a missing user's username must not be logged: {}",
+        missing
+    );
 }
 
-/// A hostile username cannot forge fields or break the one-line shape: control
-/// characters are escaped and the value stays one field.
+/// A hostile username that names a real account is escaped into one log field,
+/// so control characters cannot forge fields or break the one-line shape.
 #[test]
 fn a_hostile_username_is_escaped_into_one_log_field() {
+    let hostile = "evil\r\n\t\0\u{1b}[31m\" ip=1.2.3.4";
     let env = setup_test_env("log-hostile", "");
+    seed_user(&env, hostile, "right_pass");
     let mut guard = spawn_server(&env);
 
-    let hostile = "evil\r\n\t\0\u{1b}[31m\" ip=1.2.3.4";
     let encoded = m6_core::request::url_encode(hostile);
     let body = format!("username={encoded}&password=x");
     let resp = form_request(&mut guard, &env.socket_path, "/auth/login", "", &body);
     assert_eq!(parse_status(&resp), 302, "{resp}");
 
-    let lines = log_lines(&guard.output(), "login failure");
+    let lines = wait_for_log_lines(&guard, "login failure", 1);
     assert_eq!(lines.len(), 1, "one line\n{}", guard.output());
     let username = lines[0]["fields"]["username"]
         .as_str()
@@ -775,28 +800,30 @@ fn a_hostile_username_is_escaped_into_one_log_field() {
     );
 }
 
-/// The failure that reaches the maximum logs "account locked", and every
-/// later attempt logs "login refused, account locked".
+/// One wrong password logs "account locked" with the delay, and a later
+/// attempt during the delay logs "login refused, account locked". The delay is
+/// set to a minute so the second attempt cannot race the lock's expiry.
 #[test]
 fn the_lock_and_the_refusal_are_logged() {
-    let env = setup_test_env("log-lock", "[rate_limit]\nwindow_secs = 0\n");
+    let env = setup_test_env(
+        "log-lock",
+        "[rate_limit]\nwindow_secs = 0\naccount_delay_initial_secs = 60\n",
+    );
     seed_user(&env, "bob", "correct_pass");
     let mut guard = spawn_server(&env);
 
-    for _ in 0..5 {
-        let resp = form_request(
-            &mut guard,
-            &env.socket_path,
-            "/auth/login",
-            "",
-            "username=bob&password=wrong_pass",
-        );
-        assert_eq!(parse_status(&resp), 302, "{resp}");
-    }
-    let locked = log_lines(&guard.output(), "account locked");
+    let resp = form_request(
+        &mut guard,
+        &env.socket_path,
+        "/auth/login",
+        "",
+        "username=bob&password=wrong_pass",
+    );
+    assert_eq!(parse_status(&resp), 302, "{resp}");
+    let locked = wait_for_log_lines(&guard, "account locked", 1);
     assert_eq!(locked.len(), 1, "one lock line\n{}", guard.output());
     assert_eq!(locked[0]["fields"]["username"], "bob");
-    assert_eq!(locked[0]["fields"]["lock_secs"], 86_400);
+    assert_eq!(locked[0]["fields"]["delay_secs"], 60);
 
     // A correct password is still refused, and the attempt is logged.
     let resp = form_request(
@@ -811,7 +838,7 @@ fn the_lock_and_the_refusal_are_logged() {
         302,
         "locked account is still 302\n{resp}"
     );
-    let refused = log_lines(&guard.output(), "login refused, account locked");
+    let refused = wait_for_log_lines(&guard, "login refused, account locked", 1);
     assert_eq!(refused.len(), 1, "one refusal line\n{}", guard.output());
     assert_eq!(refused[0]["fields"]["username"], "bob");
 }
@@ -834,7 +861,7 @@ fn a_password_change_failure_log_names_the_username() {
     );
     assert_eq!(parse_status(&resp), 302, "{resp}");
 
-    let lines = log_lines(&guard.output(), "password change failure");
+    let lines = wait_for_log_lines(&guard, "password change failure", 1);
     assert_eq!(lines.len(), 1, "one line\n{}", guard.output());
     assert_eq!(lines[0]["fields"]["username"], "carol");
     assert_eq!(lines[0]["fields"]["known_user"], true);

@@ -328,7 +328,7 @@ Production leaves `ca_file` out, so the system's certificate store is trusted.
 Mint the publisher token once the auth database exists, after the first start of `m6-auth`:
 
 ```bash
-m6-auth-cli /etc/m6/m6-auth.conf user add publisher --role genid-write --password "$(openssl rand -hex 16)"
+openssl rand -hex 16 | m6-auth-cli /etc/m6/m6-auth.conf user add publisher --role genid-write --password-stdin
 m6-auth-cli /etc/m6/m6-auth.conf token create publisher --name publish --ttl-days 90 > /etc/m6/genid-write.token
 chmod 600 /etc/m6/genid-write.token
 ```

@@ -205,6 +205,27 @@ fn write_host_if_absent(buf: &mut Vec<u8>, req: &HttpRequest, original_host: &st
     buf.extend_from_slice(b"\r\n");
 }
 
+/// Reconcile `:authority` with `Host` on an owned forwarded header list.
+///
+/// RFC 9113 8.3.1: `:authority` is HTTP/2 and HTTP/3's `Host`. A browser sends
+/// only `:authority`; the backend leg speaks HTTP/1.1, where `Host` is
+/// required (RFC 9110 7.2). Every ingress path that builds an owned header
+/// list must fill `Host` from `:authority` exactly once, through this function,
+/// or a request naming no explicit `Host` reaches the backend with the
+/// configured default domain instead of the client's origin.
+///
+/// `authority` is `None` when the request named none, and the caller's own
+/// fallback then applies elsewhere.
+pub fn ensure_host(headers: &mut Vec<(String, String)>, authority: Option<&str>) {
+    let Some(authority) = authority else {
+        return;
+    };
+    if m6_core::headers::contains(&headers[..], "host") {
+        return;
+    }
+    headers.push(("Host".to_string(), authority.to_string()));
+}
+
 /// Drop every client-supplied copy of a proxy-owned header.
 ///
 /// Call on ingress for each protocol, immediately after parsing and before

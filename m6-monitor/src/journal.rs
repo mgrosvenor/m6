@@ -13,26 +13,21 @@
 //! different delays, so the lagging host's new entries are older than the
 //! follower's position and are never returned. The same command without
 //! `--follow` prints both hosts' entries every time, so the service reads a
-//! count of lines and the child exits, the way `--check` always has.
+//! bounded set of entries and the child exits, the way `--check` always has.
 //!
-//! **A read's window is a count of lines.** Each read passes `--lines=N`, with
-//! `N = max(200, 14 x the number of [[monitor.nodes]] entries)`. A node writes
-//! about 7 matching lines a minute, 6 metrics documents at 10 seconds and 1
-//! traffic document at 60, so 14 lines for each node cover at least two minutes
-//! of the whole fleet, which is more than two poll intervals at the default 30
-//! seconds. Start-up lines share the window and shorten it a little, and 200 is
-//! the floor so a small fleet still holds a node's start-up record. The count
-//! reads no clock of the monitor's, and [`Latest`] and [`Startup`] take each entry
-//! once because the reads overlap.
+//! **A read resumes from a cursor.** Each read passes `--after-cursor` with the
+//! cursor of the last entry the reader saw, and reads only the entries after it.
+//! The first read of a fresh monitor has no cursor and passes `--since` with a
+//! lookback window (a few minutes by default) instead, so it never asks
+//! `journalctl` to scan a whole remote journal for a `--lines` tail. The cursor
+//! is the entry's own `__CURSOR` field, persisted atomically to a state file at
+//! the end of each read, so a restart resumes where it stopped and no entry is
+//! read twice or missed.
 //!
-//! **Known limits, for this release.** The window is the newest N entries of
-//! every node merged and ordered by each sender's own clock, so it spans a period
-//! of each sender's time and holds no guaranteed share for each node. A node whose
-//! clock lags by more than the window's span is not read. A node whose clock runs
-//! ahead, or that writes much faster than the others, is read and hides the rest. A poll interval
-//! over about two minutes on a fleet of more than 14 nodes is not covered. A
-//! start-up record older than the window is not read, and its absence is not a
-//! finding. A read per node is the planned fix.
+//! **The two reads keep one cursor each.** The documents read selects four
+//! `M6_TYPE`s and the event-series read selects `SYSLOG_IDENTIFIER`s, so their
+//! entries are disjoint and each reader advances its own cursor. Both live in
+//! one state file, under different keys.
 //!
 //! **A document is ordered by the journal's `__REALTIME_TIMESTAMP`.** For a
 //! remote journal that is the uploading node's own clock, which no application
@@ -51,12 +46,12 @@
 //! machine's hostname from its platform line otherwise. The app is the record's
 //! own `app` field. `_HOSTNAME` is never read for either.
 //!
-//! A record whose first line the read's window cut cannot be judged, so it is
-//! counted in [`Startup::cut`] and not shown. A record that started
+//! A record whose first line the first read's lookback cut cannot be judged,
+//! so it is counted in [`Startup::cut`] and not shown. A record that started
 //! before the monitor did is shown as the current run and is not judged for
 //! its completeness or its restarts, because the tail can cut its last lines
-//! as easily as its first. A line seen again in the next, overlapping read is
-//! counted once, by the journal's time for it and its `seq`.
+//! as easily as its first. A line delivered again, for example by a replay the
+//! node wrote, is counted once, by the journal's time for it and its `seq`.
 //!
 //! # The child
 //!
@@ -595,6 +590,16 @@ fn unix_ms(time: std::time::SystemTime) -> u64 {
         .as_millis() as u64
 }
 
+/// The Unix seconds a `--since` window begins at, for a reader with no cursor:
+/// the monitor's clock now, less the lookback.
+fn since_arg(since: Duration) -> u64 {
+    let now = m6_core::platform::wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    now.saturating_sub(since.as_secs())
+}
+
 /// One document and the time the journal recorded for the line that carried it.
 #[derive(Debug)]
 struct Document {
@@ -607,8 +612,8 @@ struct Document {
 
 /// The four `M6_TYPE`s the documents read asks for: the metrics and traffic
 /// documents, and the start-up and shutdown records. A service's own event
-/// lines are `M6_TYPE=event` and are read by a second reader instead, so this
-/// window is never filled with them.
+/// lines are `M6_TYPE=event` and are read by a second reader instead, so the
+/// documents read never carries them.
 fn document_matches() -> Vec<String> {
     ["perf", "traffic", "startup", "shutdown"]
         .iter()
@@ -653,11 +658,16 @@ impl Latest {
     }
 
     /// Read one `journalctl --output=json` line and keep what it carries.
-    pub fn ingest(&mut self, entry: &[u8]) {
+    ///
+    /// Returns the entry's `__CURSOR`, whatever else the entry is, so the
+    /// reader resumes after an entry it counted as malformed rather than
+    /// reading it again forever.
+    pub fn ingest(&mut self, entry: &[u8]) -> Option<String> {
         let Ok(entry) = serde_json::from_slice::<serde_json::Value>(entry) else {
             self.malformed += 1;
-            return;
+            return None;
         };
+        let cursor = entry["__CURSOR"].as_str().map(str::to_string);
         // The journal's own time for the entry, never a time inside MESSAGE,
         // which the node writes. An entry without it cannot be ordered.
         let Some(at) = entry["__REALTIME_TIMESTAMP"]
@@ -665,15 +675,15 @@ impl Latest {
             .and_then(|t| t.parse::<u64>().ok())
         else {
             self.malformed += 1;
-            return;
+            return cursor;
         };
         let Some(message) = entry["MESSAGE"].as_str() else {
             self.malformed += 1;
-            return;
+            return cursor;
         };
         let Ok(line) = serde_json::from_str::<serde_json::Value>(message) else {
             self.malformed += 1;
-            return;
+            return cursor;
         };
         // The event series see every line, whatever its type. A line whose
         // identifier is not configured is one failed lookup, and a line whose
@@ -683,16 +693,16 @@ impl Latest {
         self.events.ingest(&entry, &line, at);
         if matches!(line["type"].as_str(), Some("startup") | Some("shutdown")) {
             self.startup.ingest(&line, at);
-            return;
+            return cursor;
         }
         let document = match line["type"].as_str() {
             Some("perf") => &line["fields"]["perf"],
             Some("traffic") => &line["fields"]["traffic"],
-            _ => return,
+            _ => return cursor,
         };
         let Some(node) = document["node"].as_str().filter(|n| !n.is_empty()) else {
             self.unattributed += 1;
-            return;
+            return cursor;
         };
         // Keyed on the journal's time, not on the order this read delivered it
         // in. A later read can carry an older document, and it must not replace
@@ -702,6 +712,7 @@ impl Latest {
             Some("traffic") => keep_newest(&mut self.traffic, node, at, document),
             _ => {}
         }
+        cursor
     }
 
     /// The newest metrics document a node wrote, if the journal carried one.
@@ -734,8 +745,8 @@ impl Latest {
 /// Keep `value` for `node` unless the kept document was recorded later.
 ///
 /// An older entry read later leaves the newer one in place, which is what makes
-/// reading an overlapping window on every poll safe: the same documents arrive
-/// again in every read.
+/// a re-delivered entry safe: a replay the node wrote, or an out-of-order
+/// upload, must not replace the newer document already kept.
 fn keep_newest(
     documents: &mut BTreeMap<String, Document>,
     node: &str,
@@ -764,22 +775,90 @@ pub enum Event {
     Exited,
 }
 
-/// The fewest lines a read asks for, so a small fleet still holds a start-up
-/// record, which is 4 lines and the config files and sections.
-const MIN_LINES: usize = 200;
+/// Which cursor in the one state file a reader owns. The documents read and
+/// the event-series read select disjoint entries, so each advances its own
+/// cursor and both are kept in one file under different keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CursorKind {
+    Documents,
+    Events,
+}
 
-/// Lines a read asks for per configured node: a node writes about 7 matching
-/// lines a minute, so this is at least two minutes of the fleet.
-const LINES_PER_NODE: usize = 14;
+impl CursorKind {
+    fn key(self) -> &'static str {
+        match self {
+            CursorKind::Documents => "documents",
+            CursorKind::Events => "events",
+        }
+    }
+}
+
+/// Where one reader's cursor is kept: the state file, and which slot in it.
+#[derive(Clone, Debug)]
+pub struct CursorSlot {
+    path: PathBuf,
+    kind: CursorKind,
+}
+
+impl CursorSlot {
+    /// A slot in `path` for `kind`'s cursor.
+    pub fn new(path: PathBuf, kind: CursorKind) -> CursorSlot {
+        CursorSlot { path, kind }
+    }
+
+    /// The cursor this slot held, from the state file. `None` when the file is
+    /// absent, unreadable or holds no cursor for this slot.
+    pub fn load(&self) -> Option<String> {
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+        value.get(self.kind.key())?.as_str().map(str::to_string)
+    }
+}
+
+/// Persist `cursor` into `slot`, keeping the other reader's cursor. The file
+/// is read, this slot replaced, and the whole object written to a temp file
+/// and renamed, so a stop between the write and the rename leaves the previous
+/// file in place.
+fn store_cursor(slot: &CursorSlot, cursor: &str) {
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&slot.path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    map.insert(
+        slot.kind.key().to_string(),
+        serde_json::Value::String(cursor.to_string()),
+    );
+    let Ok(bytes) = serde_json::to_vec(&serde_json::Value::Object(map)) else {
+        return;
+    };
+    let _ = write_atomic(&slot.path, &bytes);
+}
+
+/// Write `bytes` to `path` atomically: to a temp file in the same directory,
+/// then rename over the target. The parent is created first, so the state
+/// directory does not have to exist before the first read.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)
+}
 
 /// The `journalctl` child of one read, and the line being assembled.
 ///
-/// A read starts a child that prints the last `--lines` entries and exits, and
-/// its stdout is one more non-blocking descriptor in the loop. At most one read
-/// starts per poll interval, a read still in flight is not started again, and
-/// a read in flight past the interval is killed. [`Reader::start_if_idle`] and
-/// [`Reader::expire`] are called on every pass of the loop and use the clock it
-/// already has.
+/// A read starts a child that prints every entry after the reader's cursor and
+/// exits, and its stdout is one more non-blocking descriptor in the loop. At
+/// most one read starts per poll interval, a read still in flight is not
+/// started again, and a read in flight past the interval is killed.
+/// [`Reader::start_if_idle`] and [`Reader::expire`] are called on every pass
+/// of the loop and use the clock it already has.
 pub struct Reader {
     /// The journal directory. `None` for a reader that has none to read, which
     /// starts nothing.
@@ -792,8 +871,13 @@ pub struct Reader {
     stdout: Option<File>,
     /// When the last read was started, for the spacing and the deadline.
     last_started: Option<Instant>,
-    /// The `--lines` count of each read.
-    window: usize,
+    /// The lookback a first read takes, when no cursor is known.
+    since: Duration,
+    /// The cursor to resume from: the last entry's `__CURSOR`, loaded from the
+    /// state file at start and advanced as each entry is read.
+    cursor: Option<String>,
+    /// Where this reader's cursor is persisted, and which slot is its own.
+    slot: Option<CursorSlot>,
     /// The journal matches this read asks for, as `journalctl` field matches.
     /// The documents reader asks for four `M6_TYPE`s. The event-series reader
     /// asks for `SYSLOG_IDENTIFIER`s and nothing else, so the two reads select
@@ -815,32 +899,45 @@ impl Reader {
     /// A reader with nothing started, the one place its fields are set.
     fn new(
         dir: Option<PathBuf>,
-        nodes: usize,
+        since: Duration,
         interval: Duration,
         limit: &Limit,
         stopped: Option<String>,
+        slot: Option<CursorSlot>,
     ) -> Reader {
-        Reader::with_matches(dir, nodes, interval, limit, stopped, document_matches())
+        Reader::with_matches(
+            dir,
+            since,
+            interval,
+            limit,
+            stopped,
+            slot,
+            document_matches(),
+        )
     }
 
     /// The same, asking for a different set of journal entries.
     fn with_matches(
         dir: Option<PathBuf>,
-        nodes: usize,
+        since: Duration,
         interval: Duration,
         limit: &Limit,
         stopped: Option<String>,
+        slot: Option<CursorSlot>,
         matches: Vec<String>,
     ) -> Reader {
+        let cursor = slot.as_ref().and_then(CursorSlot::load);
         Reader {
             dir,
             interval,
+            since,
+            cursor,
+            slot,
             matches,
             child: None,
             killed: false,
             stdout: None,
             last_started: None,
-            window: MIN_LINES.max(LINES_PER_NODE * nodes),
             line: Bounded::<u8>::new(limit),
             dropping: false,
             lines: 0,
@@ -852,21 +949,35 @@ impl Reader {
     /// A reader with no directory, before the service or the check opens the
     /// journal.
     pub fn idle(limit: &Limit) -> Reader {
-        Reader::new(None, 0, Duration::ZERO, limit, None)
+        Reader::new(None, Duration::ZERO, Duration::ZERO, limit, None, None)
     }
 
     /// A reader for a journal directory that could not be opened: it starts
     /// nothing on any tick, and `stopped` says why.
     pub fn unavailable(reason: String, limit: &Limit) -> Reader {
-        Reader::new(None, 0, Duration::ZERO, limit, Some(reason))
+        Reader::new(
+            None,
+            Duration::ZERO,
+            Duration::ZERO,
+            limit,
+            Some(reason),
+            None,
+        )
     }
 
     /// Start the first read of `dir`. A child that cannot start is not fatal:
     /// the reason is kept in `stopped`, and the next interval tries again.
     ///
-    /// `nodes` is the configured fleet size, which sets the `--lines` window.
-    pub fn open(dir: &Path, nodes: usize, interval: Duration, limit: &Limit) -> Reader {
-        let mut reader = Reader::new(Some(dir.to_path_buf()), nodes, interval, limit, None);
+    /// `since` is the lookback a first read takes, and `slot` where the cursor
+    /// is persisted, so a restart resumes from it.
+    pub fn open(
+        dir: &Path,
+        since: Duration,
+        interval: Duration,
+        limit: &Limit,
+        slot: Option<CursorSlot>,
+    ) -> Reader {
+        let mut reader = Reader::new(Some(dir.to_path_buf()), since, interval, limit, None, slot);
         reader.start(m6_core::platform::now());
         reader
     }
@@ -874,15 +985,14 @@ impl Reader {
     /// A second read that asks the journal for a different set of entries.
     ///
     /// The event-series reader uses this: it selects by `SYSLOG_IDENTIFIER`, so
-    /// a service's own event lines arrive here and never in the documents read,
-    /// and the `--lines` window the metrics documents depend on is untouched by
-    /// them.
+    /// a service's own event lines arrive here and never in the documents read.
     pub fn open_matching(
         dir: &Path,
         matches: &[String],
-        nodes: usize,
+        since: Duration,
         interval: Duration,
         limit: &Limit,
+        slot: Option<CursorSlot>,
     ) -> Reader {
         let matches: Vec<String> = matches
             .iter()
@@ -890,10 +1000,11 @@ impl Reader {
             .collect();
         let mut reader = Reader::with_matches(
             Some(dir.to_path_buf()),
-            nodes,
+            since,
             interval,
             limit,
             None,
+            slot,
             matches,
         );
         reader.start(m6_core::platform::now());
@@ -901,14 +1012,14 @@ impl Reader {
     }
 
     /// The same, one read for `--check`.
-    pub fn once_matching(dir: &Path, matches: &[String], nodes: usize, limit: &Limit) -> Reader {
-        Reader::open_matching(dir, matches, nodes, Duration::ZERO, limit)
+    pub fn once_matching(dir: &Path, matches: &[String], since: Duration, limit: &Limit) -> Reader {
+        Reader::open_matching(dir, matches, since, Duration::ZERO, limit, None)
     }
 
     /// One run for `--check`: the same read, and [`Reader::drain`] reads the
     /// pipe to its end.
-    pub fn once(dir: &Path, nodes: usize, limit: &Limit) -> Reader {
-        Reader::open(dir, nodes, Duration::ZERO, limit)
+    pub fn once(dir: &Path, since: Duration, limit: &Limit) -> Reader {
+        Reader::open(dir, since, Duration::ZERO, limit, None)
     }
 
     /// Start a read when none is in flight and an interval has passed since
@@ -954,7 +1065,7 @@ impl Reader {
     }
 
     /// Read a one-shot run to its end, handing every line to `each`.
-    pub fn drain(&mut self, mut each: impl FnMut(&[u8])) {
+    pub fn drain(&mut self, mut each: impl FnMut(&[u8]) -> Option<String>) {
         // A one-shot tool may wait, so its pipe is blocking here. The service
         // leaves the pipe non-blocking for its loop.
         let set = self
@@ -989,7 +1100,10 @@ impl Reader {
     /// removed from the reactor before [`Reader::retire`] closes it: a closed
     /// descriptor number can be given to the next socket, and deregistering it
     /// then would remove that socket instead.
-    pub fn read(&mut self, mut each: impl FnMut(&[u8])) -> Event {
+    ///
+    /// `each` returns the entry's `__CURSOR`, which this reader keeps so the
+    /// next read resumes after the last entry it saw.
+    pub fn read(&mut self, mut each: impl FnMut(&[u8]) -> Option<String>) -> Event {
         let mut chunk = [0u8; 8 * 1024];
         loop {
             let Some(stdout) = self.stdout.as_mut() else {
@@ -1014,7 +1128,9 @@ impl Reader {
                 self.push(&chunk[start..i]);
                 if !self.dropping {
                     self.lines += 1;
-                    each(self.line.as_bytes());
+                    if let Some(cursor) = each(self.line.as_bytes()) {
+                        self.cursor = Some(cursor);
+                    }
                     self.line.clear();
                 }
                 self.dropping = false;
@@ -1051,9 +1167,11 @@ impl Reader {
 
     /// The child is gone. A read that was not killed succeeded when journalctl
     /// exited with success, and any other exit, such as a directory it could
-    /// not read, is the reason.
+    /// not read, is the reason. The cursor is persisted whatever the outcome,
+    /// so a killed read loses nothing it already delivered.
     fn conclude(&mut self, status: std::io::Result<ExitStatus>) {
         self.child = None;
+        self.persist_cursor();
         if std::mem::take(&mut self.killed) {
             return;
         }
@@ -1064,10 +1182,27 @@ impl Reader {
         };
     }
 
+    /// Persist the reader's cursor, when it has one and a slot to put it in.
+    ///
+    /// One small atomic write per completed read: the file holds both readers'
+    /// cursors, and [`store_cursor`] keeps the other reader's slot.
+    fn persist_cursor(&self) {
+        let Some(slot) = &self.slot else {
+            return;
+        };
+        let Some(cursor) = &self.cursor else {
+            return;
+        };
+        store_cursor(slot, cursor);
+    }
+
     /// Append part of the line being assembled.
     ///
     /// Past the limit the line is dropped and counted, and its remaining bytes
-    /// are ignored until its newline, so the next line starts clean.
+    /// are ignored until its newline, so the next line starts clean. A dropped
+    /// line carries no cursor, so it and the entries after it are read again
+    /// next time; a line past the limit is pathological and the drop is
+    /// bounded by the limit.
     fn push(&mut self, bytes: &[u8]) {
         if self.dropping || bytes.is_empty() {
             return;
@@ -1079,20 +1214,26 @@ impl Reader {
         }
     }
 
-    /// The one `journalctl` command: the last `window` entries of the four
-    /// types it reads, all on one child.
+    /// The one `journalctl` command: every entry after the reader's cursor,
+    /// or the last `since` window on a first read with no cursor, all on one
+    /// child.
     ///
-    /// The count reads no clock of the monitor's, but the newest entries are
-    /// chosen by the senders' clocks, so a node whose clock lags past the window
-    /// is not read. It is sized in [`MIN_LINES`] and [`LINES_PER_NODE`], and
-    /// covers about two minutes of the fleet when every node writes at the same
-    /// rate. The read does not follow: a follower over a remote
-    /// journal that two hosts upload into shows one host's entries and never the
-    /// other's.
+    /// The read does not follow: a follower over a remote journal that two
+    /// hosts upload into shows one host's entries and never the other's. The
+    /// cursor is the entry's own `__CURSOR`, and the `--since` time reads the
+    /// monitor's clock only on a first read, so no read asks `journalctl` to
+    /// scan the whole journal for a `--lines` tail.
     fn command(&self) -> Command {
         let mut command = Command::new("journalctl");
+        match &self.cursor {
+            Some(cursor) => {
+                command.arg(format!("--after-cursor={cursor}"));
+            }
+            None => {
+                command.arg(format!("--since=@{}", since_arg(self.since)));
+            }
+        }
         command
-            .arg(format!("--lines={}", self.window))
             // JSON output prints a field null when its name and value reach 4096 bytes
             // together, which for MESSAGE is a value of 4088. A metrics document is about
             // 6.4 KB, so every one of them would arrive null. A null is no MESSAGE, which this
@@ -1178,12 +1319,15 @@ mod tests {
     use super::*;
 
     /// One entry as `journalctl --output=json` prints it, recorded at `at`.
+    /// The cursor is derived from `at`, so two entries with different times
+    /// have different positions.
     fn line_at(value: serde_json::Value, at: u64) -> Vec<u8> {
         serde_json::to_vec(&serde_json::json!({
             "MESSAGE": value.to_string(),
             "M6_TYPE": value["type"],
             "_HOSTNAME": "build",
             "__REALTIME_TIMESTAMP": at.to_string(),
+            "__CURSOR": format!("c={at}"),
         }))
         .unwrap()
     }
@@ -1241,9 +1385,9 @@ mod tests {
         assert_eq!(latest.nodes_with_perf(), 1);
     }
 
-    /// A later read can carry an older entry: the uploader delivered it out of
-    /// order, or the window overlaps the last one. The newer document already
-    /// kept must stay.
+    /// A later read can carry an older entry: the uploader delivered it out
+    /// of order, or a replay the node wrote redelivered it. The newer document
+    /// already kept must stay.
     #[test]
     fn an_older_entry_read_later_does_not_replace_a_newer_one() {
         let mut latest = Latest::new();
@@ -1335,7 +1479,11 @@ mod tests {
         let mut reader = running("printf 'one\\n'; exit 3", Duration::from_secs(30));
         let fd = reader.fd().expect("the pipe");
         let mut lines = 0;
-        while reader.read(|_| lines += 1) != Event::Exited {}
+        while reader.read(|_| {
+            lines += 1;
+            None
+        }) != Event::Exited
+        {}
         assert_eq!(lines, 1);
         assert_eq!(reader.fd(), Some(fd), "the descriptor is still open");
         reader.retire();
@@ -1350,9 +1498,10 @@ mod tests {
     fn running(script: &str, interval: Duration) -> Reader {
         let mut reader = Reader::new(
             Some(PathBuf::from("/var/empty/journal")),
-            1,
+            Duration::from_secs(300),
             interval,
             &Limit::builtin(&m6_core::limits::JOURNAL_LINE),
+            None,
             None,
         );
         let mut child = m6_core::platform::process::spawn(
@@ -1403,32 +1552,41 @@ mod tests {
     fn a_one_shot_read_that_ends_normally_is_not_unavailable() {
         let mut reader = running("printf 'one\\ntwo\\n'", Duration::ZERO);
         let mut lines = 0;
-        reader.drain(|_| lines += 1);
+        reader.drain(|_| {
+            lines += 1;
+            None
+        });
         assert_eq!(lines, 2);
         assert_eq!(reader.stopped, None);
 
         let mut failed = running("exit 3", Duration::ZERO);
-        failed.drain(|_| {});
+        failed.drain(|_| None);
         let reason = failed.stopped.clone().expect("a failed run is the reason");
         assert!(reason.contains('3'), "{reason}");
     }
 
-    /// The read does not follow, has no `--since`, and carries `--lines=N` as
-    /// one argument: three nodes sit under the floor of 200.
+    /// A first read has all four types on one child, does not follow, asks
+    /// `journalctl` for no `--lines` tail, and reads a `--since` window
+    /// because it has no cursor yet.
     #[test]
-    fn the_one_read_has_all_four_types_lines_and_does_not_follow() {
+    fn a_first_read_has_four_types_and_reads_since_not_lines() {
         let reader = Reader::new(
             Some(PathBuf::from("/var/empty/journal")),
-            3,
+            Duration::from_secs(300),
             Duration::from_secs(30),
             &Limit::builtin(&m6_core::limits::JOURNAL_LINE),
+            None,
             None,
         );
         let command = reader.command();
         let args: Vec<std::ffi::OsString> = command.get_args().map(|a| a.to_os_string()).collect();
-        let types: Vec<String> = args
+        let text: Vec<String> = args
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let types: Vec<&str> = text
+            .iter()
+            .map(String::as_str)
             .filter(|a| a.starts_with("M6_TYPE="))
             .collect();
         assert_eq!(
@@ -1441,22 +1599,22 @@ mod tests {
             ],
             "four types on one child"
         );
-        let text: Vec<String> = args
-            .iter()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
         assert!(
             text.iter().all(|a| a != "--follow" && !a.starts_with("-f")),
-            "a read prints its window and exits: {text:?}"
+            "a read prints its entries and exits: {text:?}"
         );
         assert!(
-            text.iter().all(|a| !a.starts_with("--since")),
-            "the window reads no clock: {text:?}"
+            text.iter().all(|a| !a.starts_with("--lines")),
+            "a read never asks for a --lines tail: {text:?}"
         );
         assert_eq!(
-            text.iter().filter(|a| *a == "--lines=200").count(),
+            text.iter().filter(|a| a.starts_with("--since=@")).count(),
             1,
-            "one --lines, as one argument: {text:?}"
+            "a first read asks for one --since window: {text:?}"
+        );
+        assert!(
+            text.iter().all(|a| !a.starts_with("--after-cursor")),
+            "a reader with no cursor does not resume: {text:?}"
         );
         assert_eq!(
             args.iter().filter(|a| *a == "--directory").count(),
@@ -1486,9 +1644,10 @@ mod tests {
         let limit = Limit::builtin(&m6_core::limits::JOURNAL_LINE);
         let reader = Reader::with_matches(
             Some(PathBuf::from("/var/empty")),
-            3,
+            Duration::from_secs(300),
             Duration::ZERO,
             &limit,
+            None,
             None,
             vec![
                 "SYSLOG_IDENTIFIER=example-app".to_string(),
@@ -1515,9 +1674,10 @@ mod tests {
         // series list cannot turn into a read of the whole journal.
         let mut none = Reader::with_matches(
             Some(PathBuf::from("/var/empty")),
-            3,
+            Duration::from_secs(300),
             Duration::ZERO,
             &limit,
+            None,
             None,
             Vec::new(),
         );
@@ -1527,35 +1687,127 @@ mod tests {
         );
     }
 
-    /// The window is the floor or fourteen lines a node, whichever is larger: three
-    /// nodes ask for the floor, forty ask for 560, and 560 is two minutes of seven
-    /// lines a minute for every node, which is the requirement the docs state.
+    /// A reader whose slot already holds a cursor resumes from it, and does
+    /// not ask for a `--since` window or a `--lines` tail.
     #[test]
-    fn the_window_is_the_larger_of_the_floor_and_fourteen_lines_a_node() {
-        let limit = Limit::builtin(&m6_core::limits::JOURNAL_LINE);
-        let args = |nodes| {
-            let reader = Reader::new(
-                Some(PathBuf::from("/var/empty")),
-                nodes,
-                Duration::ZERO,
-                &limit,
-                None,
-            );
-            reader
-                .command()
-                .get_args()
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
-        assert!(args(3).contains(&"--lines=200".to_string()), "the floor");
-        assert!(
-            args(14).contains(&"--lines=200".to_string()),
-            "14 x 14 is under it"
+    fn a_reader_with_a_cursor_reads_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cursor");
+        std::fs::write(&path, r#"{"documents":"c=1","events":"e=9"}"#).unwrap();
+        let reader = Reader::new(
+            Some(PathBuf::from("/var/empty/journal")),
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            &Limit::builtin(&m6_core::limits::JOURNAL_LINE),
+            None,
+            Some(CursorSlot::new(path, CursorKind::Documents)),
         );
-        assert!(args(40).contains(&"--lines=560".to_string()), "14 x 40");
-        // Two minutes of 7 lines a minute for each node, past two 30 s polls.
-        let lines = |nodes: usize| MIN_LINES.max(LINES_PER_NODE * nodes);
-        assert!(lines(40) >= 40 * 7 * 2);
+        let text: Vec<String> = reader
+            .command()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            text.iter().any(|a| a == "--after-cursor=c=1"),
+            "the saved cursor is resumed: {text:?}"
+        );
+        assert!(
+            text.iter()
+                .all(|a| !a.starts_with("--since") && !a.starts_with("--lines")),
+            "a reader with a cursor reads neither a window nor a tail: {text:?}"
+        );
+    }
+
+    /// The cursor the callback returns is the one the reader keeps, and it
+    /// advances to the last entry read.
+    #[test]
+    fn the_cursor_advances_as_entries_are_read() {
+        let mut reader = running("printf 'one\\ntwo\\n'", Duration::ZERO);
+        let mut seen = Vec::new();
+        while reader.read(|line| {
+            seen.push(String::from_utf8_lossy(line).into_owned());
+            Some(format!("cursor-{}", seen.len()))
+        }) != Event::Exited
+        {}
+        assert_eq!(seen, ["one", "two"]);
+        assert_eq!(
+            reader.cursor.as_deref(),
+            Some("cursor-2"),
+            "the reader keeps the last entry's cursor"
+        );
+    }
+
+    /// A completed read persists its cursor to the state file, and a fresh
+    /// reader built over the same slot resumes from it, so the entries between
+    /// a stop and a restart are read and nothing before them is repeated.
+    #[test]
+    fn the_cursor_persists_and_a_restart_resumes_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal-cursor");
+        let slot = CursorSlot::new(path, CursorKind::Documents);
+        // The first run reads one entry and ends, so its cursor is persisted.
+        let mut first = running("printf '{\"__CURSOR\":\"c=10\"}\\n'", Duration::ZERO);
+        first.slot = Some(slot.clone());
+        while first.read(|_| Some("c=10".to_string())) != Event::Exited {}
+        first.retire();
+        reaped(&mut first);
+
+        // A restart over the same slot resumes after the saved cursor.
+        let reader = Reader::new(
+            Some(PathBuf::from("/var/empty/journal")),
+            Duration::from_secs(300),
+            Duration::from_secs(30),
+            &Limit::builtin(&m6_core::limits::JOURNAL_LINE),
+            None,
+            Some(slot),
+        );
+        let text: Vec<String> = reader
+            .command()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            text.iter().any(|a| a == "--after-cursor=c=10"),
+            "the restart resumes from the saved cursor: {text:?}"
+        );
+        assert!(
+            text.iter().all(|a| !a.starts_with("--since")),
+            "the restart does not fall back to a window: {text:?}"
+        );
+    }
+
+    /// The two readers share one state file: writing one cursor keeps the
+    /// other's slot, so each loads its own after a restart.
+    #[test]
+    fn the_cursor_file_holds_both_readers_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal-cursor");
+        store_cursor(
+            &CursorSlot::new(path.clone(), CursorKind::Documents),
+            "c-doc",
+        );
+        store_cursor(&CursorSlot::new(path.clone(), CursorKind::Events), "c-ev");
+        assert_eq!(
+            CursorSlot::new(path.clone(), CursorKind::Documents)
+                .load()
+                .as_deref(),
+            Some("c-doc")
+        );
+        assert_eq!(
+            CursorSlot::new(path, CursorKind::Events).load().as_deref(),
+            Some("c-ev")
+        );
+    }
+
+    /// `ingest` returns each entry's own `__CURSOR`, whatever else the entry
+    /// is, so the reader advances past an entry it counted as malformed.
+    #[test]
+    fn ingest_returns_the_entries_cursor() {
+        let mut latest = Latest::new();
+        let first = latest.ingest(&line_at(document("perf", "origin"), 1_000));
+        let second = latest.ingest(&line_at(document("perf", "origin"), 2_000));
+        assert_eq!(first.as_deref(), Some("c=1000"));
+        assert_eq!(second.as_deref(), Some("c=2000"));
     }
 
     /// A read killed at its deadline does not poison the next one: its child
@@ -1596,7 +1848,7 @@ mod tests {
     #[test]
     fn a_read_starts_at_most_once_per_interval() {
         let mut reader = running("exit 0", Duration::from_secs(30));
-        reader.drain(|_| {});
+        reader.drain(|_| None);
         let before = m6_core::platform::now();
         reader.last_started = Some(before);
         assert!(!reader.start_if_idle(before + Duration::from_secs(29)));
@@ -1796,8 +2048,8 @@ mod tests {
             line_at(value, at + seq)
         })
         .collect();
-        // The first read ends partway through the record, and the next read's
-        // window reaches back over what the first one carried.
+        // The first read ends partway through the record, and the next read
+        // redelivers what the first one carried, the way a replay does.
         for entry in &entries[..2] {
             latest.ingest(entry);
         }

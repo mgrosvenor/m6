@@ -62,8 +62,8 @@ An unknown entity or command also exits 2, after the config file is read and the
 
 `--json` on an `ls` command prints JSON in place of the table.
 
-`user add` and `user passwd` also take `--password <pw>` or `--password-stdin` to supply the password without a prompt.
-Section 4 gives the rules for both flags.
+`user add` and `user passwd` also take `--password-stdin` to supply the password without a prompt.
+Section 4 gives the rule for the flag.
 
 ## 3. The config file
 
@@ -100,26 +100,26 @@ Take from it that `add` sets the roles at creation and `roles` reads and changes
 | command | what it does |
 |---|---|
 | `user ls [--json]` | lists every user as USERNAME, ROLES and CREATED |
-| `user add <username> [--role <role>]... [--password <pw> \| --password-stdin] [--must-change-password]` | creates a user and takes the password from a flag, stdin or a prompt |
+| `user add <username> [--role <role>]... [--password-stdin] [--must-change-password]` | creates a user and takes the password from stdin or a prompt |
 | `user del <username>` | deletes a user and the rows that belong to them |
-| `user passwd <username> [--password <pw> \| --password-stdin]` | sets a new password, revokes the user's refresh tokens, and takes the password from a flag, stdin or a prompt |
+| `user passwd <username> [--password-stdin]` | sets a new password, revokes the user's refresh tokens and every session token, and takes the password from stdin or a prompt |
 | `user unlock <username>` | ends the account's login lock and resets its failure count |
 | `user roles <username> [--set <role>]... [--unset <role>]...` | prints the roles, or adds and removes them |
+| `user passkey-enrol <username> [--ttl-secs <n>]` | prints a single-use passkey enrolment code, stored only as its hash |
 
-**Table 3: the six user commands and what each one does.**
+**Table 3: the seven user commands and what each one does.**
 
 `user add` fails with exit 1 when the username is taken, and its message names that user.
 
 `user add --must-change-password` sets the `must_change_password` flag, so the user's first login issues a normal session and sends them to the change page, where `POST /auth/password` completes the change. Until then the session is refused everywhere but the change page.
 [`m6-auth.md`](m6-auth.md) section 5.6 owns the password route.
 
-`user add` and `user passwd` take the password from one of three sources, and the three are mutually exclusive.
-`--password <pw>` supplies the password and skips the prompt.
-It puts the password in the process arguments, where the shell history and `ps` show it, so use it in a script whose history and process list are both controlled.
+`user add` and `user passwd` take the password from one of two sources.
 `--password-stdin` reads one line from standard input and strips the trailing newline, the way `docker login --password-stdin` does.
 The line is never echoed or logged, so a script pipes the password in without it reaching the process arguments, the shell history or `ps`.
-An empty line is refused, and the flag cannot be combined with `--password`.
-With neither flag, the command prompts for the password twice.
+An empty line is refused.
+With the flag absent, the command prompts for the password twice.
+The `--password <pw>` flag was removed in 1.20.0: a password on the command line is visible in `ps` and shell history, and passing it is refused with the pointer to `--password-stdin` or the prompt.
 
 Roles are free text.
 Neither m6-auth-cli nor the m6-auth library validates a role, so a mistyped name creates a new role silently.
@@ -132,7 +132,9 @@ Both flags may repeat and may be combined in one command.
 `user del` removes the user row, and the schema removes the user's memberships, refresh tokens, API token records and account lock row with it.
 m6-auth-server answers `POST /check` 401 for a deleted user, so a JWT issued to that user is refused at once, before its `exp`.
 
-`user passwd` revokes every refresh token of that user after the password changes, so a believed stolen session ends with the password change.
+`user passwd` revokes every refresh token and every session token of that user after the password changes, so a believed stolen session ends with the password change.
+
+`user passkey-enrol` prints one 256-bit code once, stores only its SHA-256 hash, and the code expires after 900 seconds by default, or after `--ttl-secs`. The operator hands the code to the user out of band, and the user redeems it in the register-begin route to register one passkey.
 `user unlock` clears a login lock the service set after too many consecutive failures, and resets the failure count, so the user can log in again without waiting for the lock to expire.
 Both commands also write one audit line to stdout, naming the username and never the password, which [`m6-auth.md`](m6-auth.md) section 11.3 lists with the service's other log events.
 
@@ -253,6 +255,6 @@ m6-auth-cli configs/m6-auth.conf group member add editors admin
 ```
 
 `user add` prompts for the password twice, so the block runs interactively.
-A script can pass `--password` instead, with the warning in section 4.
+A script pipes the password through `--password-stdin` instead, with the rule in section 4.
 Start m6-auth-server after the database exists.
 Example 04 in [`m6-user-guide.md`](m6-user-guide.md) wraps the same steps in a setup script.

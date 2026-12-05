@@ -1,5 +1,6 @@
 pub mod build_info;
 pub mod jwt;
+pub mod webauthn;
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
@@ -51,13 +52,37 @@ pub struct ApiToken {
     pub expires_at: i64,
 }
 
+/// One passkey row: the credential id, the user's label, the serialised
+/// WebAuthn `Passkey` and the creation time.
+///
+/// The serialised `Passkey` holds the public key, the sign counter and the
+/// transports. The credential id is the row key, and the user id is the
+/// WebAuthn user handle, which the account's own UUID.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PasskeyRecord {
+    pub cred_id: String,
+    pub name: String,
+    pub credential: String,
+    pub created_at: i64,
+}
+
 /// One account's lock state: how many consecutive failures it has, and the
 /// Unix time the lock ends (0 when not locked). Stored in `account_locks`, so
 /// a restart forgets nothing.
+///
+/// The lock is a growing delay, not a fixed 24 hours: each consecutive failure
+/// doubles the delay from `[rate_limit] account_delay_initial_secs` up to
+/// `account_delay_max_secs`. A correct password clears the count, so the
+/// owner's own address can always get back in after the short window, and an
+/// attacker cannot hold the account shut for a day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccountLock {
     pub failures: u32,
     pub locked_until: i64,
+    /// The Unix time of the most recent recorded failure. A failure within
+    /// `account_delay_max_secs` of this is consecutive; one after the whole
+    /// window has passed restarts the series.
+    pub last_failure_at: i64,
 }
 
 impl AccountLock {
@@ -65,6 +90,19 @@ impl AccountLock {
     pub fn is_locked(&self, now: i64) -> bool {
         self.locked_until > now
     }
+}
+
+/// The delay one failed password buys: `initial_secs` doubled per consecutive
+/// failure, capped at `max_secs`. `failures` is the count this failure brings
+/// the account to, so the first failure delays one interval, the second two,
+/// the third four and so on. The doubling is a saturating shift, so a count
+/// past 63 cannot wrap the cap into a short lock.
+fn progressive_delay(initial_secs: u64, max_secs: u64, failures: u32) -> u64 {
+    let initial = initial_secs.max(1);
+    let cap = max_secs.max(initial);
+    let shift = failures.saturating_sub(1).min(63);
+    let doubled = initial.saturating_mul(1u64 << shift);
+    doubled.min(cap)
 }
 
 // ── Error type ───────────────────────────────────────────────────────────────
@@ -85,6 +123,9 @@ pub enum AuthError {
 
     #[error("api token not found: {0}")]
     ApiTokenNotFound(String),
+
+    #[error("passkey not found: {0}")]
+    PasskeyNotFound(String),
 
     #[error("roles column for user {0} is not valid JSON: {1}")]
     Roles(String, serde_json::Error),
@@ -132,7 +173,8 @@ CREATE TABLE IF NOT EXISTS users (
     password   TEXT NOT NULL,
     roles      TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    must_change_password INTEGER NOT NULL DEFAULT 0
+    must_change_password INTEGER NOT NULL DEFAULT 0,
+    sessions_valid_after INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS groups (
@@ -149,7 +191,9 @@ CREATE TABLE IF NOT EXISTS memberships (
 CREATE TABLE IF NOT EXISTS refresh_tokens (
     token_hash TEXT PRIMARY KEY,
     user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    used       INTEGER NOT NULL DEFAULT 0,
+    rotated_at INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS api_tokens (
@@ -162,9 +206,28 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 );
 
 CREATE TABLE IF NOT EXISTS account_locks (
-    user_id      TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    failures     INTEGER NOT NULL DEFAULT 0,
-    locked_until INTEGER NOT NULL DEFAULT 0
+    user_id         TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    failures        INTEGER NOT NULL DEFAULT 0,
+    locked_until    INTEGER NOT NULL DEFAULT 0,
+    last_failure_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS passkeys (
+    cred_id     TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    credential  TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS passkeys_user_id ON passkeys(user_id);
+
+CREATE TABLE IF NOT EXISTS enrolment_codes (
+    code_hash  TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at    INTEGER
 );
 ";
 
@@ -184,6 +247,46 @@ fn migrate(conn: &Connection) -> Result<()> {
     if !names.iter().any(|n| n == "must_change_password") {
         conn.execute(
             "ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !names.iter().any(|n| n == "sessions_valid_after") {
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN sessions_valid_after INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let mut refresh_names = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(refresh_tokens)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            refresh_names.push(name?);
+        }
+    }
+    if !refresh_names.iter().any(|n| n == "used") {
+        conn.execute(
+            "ALTER TABLE refresh_tokens ADD COLUMN used INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !refresh_names.iter().any(|n| n == "rotated_at") {
+        conn.execute(
+            "ALTER TABLE refresh_tokens ADD COLUMN rotated_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    let mut lock_names = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(account_locks)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in rows {
+            lock_names.push(name?);
+        }
+    }
+    if !lock_names.iter().any(|n| n == "last_failure_at") {
+        conn.execute(
+            "ALTER TABLE account_locks ADD COLUMN last_failure_at INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
     }
@@ -515,6 +618,31 @@ impl Db {
         Ok(exists)
     }
 
+    /// The Unix time every session token minted before it is refused at
+    /// `/check`. A logout, a password change and `sessions revoke-all` bump it,
+    /// which is what lets a stolen session cookie be ended without rotating
+    /// the signing key.
+    pub fn user_sessions_valid_after(&self, user_id: &str) -> Result<i64> {
+        let value: i64 = self.0.query_row(
+            "SELECT sessions_valid_after FROM users WHERE id = ?1",
+            params![user_id],
+            |row| row.get(0),
+        )?;
+        Ok(value)
+    }
+
+    /// End every session token minted before now for one user, by moving
+    /// `sessions_valid_after` to the current time. The refresh tokens of that
+    /// user are not touched here: each caller decides whether they go too.
+    pub fn sessions_revoke_for_user(&self, user_id: &str) -> Result<()> {
+        let now = crate::jwt::now_secs();
+        self.0.execute(
+            "UPDATE users SET sessions_valid_after = ?1 WHERE id = ?2",
+            params![now, user_id],
+        )?;
+        Ok(())
+    }
+
     pub fn user_delete(&self, username: &str) -> Result<()> {
         let n = self
             .0
@@ -551,6 +679,22 @@ impl Db {
         let n = self.0.execute(
             "UPDATE users SET password = ?1, must_change_password = 0 WHERE username = ?2",
             params![hash, username],
+        )?;
+        if n == 0 {
+            return Err(AuthError::UserNotFound(username.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Clear the account's password, making it a passwordless account, for a
+    /// fixture that drives the passkey-assertion second factor. Only the
+    /// fixture crates see this, so a production build cannot make an account
+    /// passwordless.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn user_clear_password(&self, username: &str) -> Result<()> {
+        let n = self.0.execute(
+            "UPDATE users SET password = '' WHERE username = ?1",
+            params![username],
         )?;
         if n == 0 {
             return Err(AuthError::UserNotFound(username.to_string()));
@@ -608,6 +752,20 @@ impl Db {
             }
             Err(e) => Err(AuthError::Db(e)),
         }
+    }
+
+    /// Whether the account stores a password. A passwordless account stores an
+    /// empty hash; every account stores one until a future release adds such
+    /// accounts. The passkey write routes use this to choose the second factor:
+    /// the current password for an account that has one, else an assertion from
+    /// an already-registered passkey.
+    pub fn user_has_password(&self, username: &str) -> Result<bool> {
+        let hash: String = self.0.query_row(
+            "SELECT password FROM users WHERE username = ?1",
+            params![username],
+            |row| row.get(0),
+        )?;
+        Ok(!hash.is_empty())
     }
 
     // ── Group ops ────────────────────────────────────────────────────────────
@@ -772,6 +930,54 @@ impl Db {
         }
     }
 
+    /// The user a refresh token names, whether it was already used and when it
+    /// was rotated, for a token that still exists and has not expired. `None`
+    /// for a token that does not exist or has expired.
+    pub fn refresh_token_get(&self, token_hash: &str) -> Result<Option<(String, bool, i64)>> {
+        let now = crate::jwt::now_secs();
+
+        let result = self.0.query_row(
+            "SELECT user_id, used, rotated_at FROM refresh_tokens WHERE token_hash = ?1 AND expires_at > ?2",
+            params![token_hash, now],
+            |row| Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, bool>(1)?,
+                row.get::<_, i64>(2)?,
+            )),
+        );
+
+        match result {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AuthError::Db(e)),
+        }
+    }
+
+    /// Rotate a refresh token: mark the presented one used, record when it was
+    /// rotated and store its replacement. One transaction, so a reuse racing a
+    /// rotation cannot see a half-written pair.
+    pub fn refresh_token_rotate(
+        &self,
+        old_hash: &str,
+        new_hash: &str,
+        user_id: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        let now = crate::jwt::now_secs();
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE refresh_tokens SET used = 1, rotated_at = ?2 WHERE token_hash = ?1",
+            params![old_hash, now],
+        )?;
+        tx.execute(
+            "INSERT INTO refresh_tokens (token_hash, user_id, expires_at, used)
+             VALUES (?1, ?2, ?3, 0)",
+            params![new_hash, user_id, expires_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn refresh_token_revoke(&self, token_hash: &str) -> Result<()> {
         self.0.execute(
             "DELETE FROM refresh_tokens WHERE token_hash = ?1",
@@ -788,16 +994,20 @@ impl Db {
         Ok(())
     }
 
-    /// Delete every refresh-token row, for the key-rotation step.
+    /// Delete every refresh-token row and end every session token minted so
+    /// far, the `sessions revoke-all` gesture.
     ///
-    /// This is the interim form of the auth API design's `sessions revoke-all`.
-    /// The auth generation, the new epoch and list key, and the acknowledgement
-    /// from every cache arrive with the token-rules step. At this tip no node
-    /// holds a decision list, so this deletion is the whole effect of
-    /// `revoke-all` on refresh tokens. One DELETE is one transaction, and it
-    /// returns the number of rows it removed.
+    /// A session token is refused at `/check` when its `iat` is older than the
+    /// user's `sessions_valid_after`, so moving that timestamp forward for
+    /// every user is what ends the access tokens; deleting the refresh rows is
+    /// what stops new ones being minted. One transaction, and the number of
+    /// refresh rows removed is returned.
     pub fn sessions_revoke_all(&self) -> Result<usize> {
-        let deleted = self.0.execute("DELETE FROM refresh_tokens", [])?;
+        let now = crate::jwt::now_secs();
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute("UPDATE users SET sessions_valid_after = ?1", params![now])?;
+        let deleted = tx.execute("DELETE FROM refresh_tokens", [])?;
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -899,13 +1109,14 @@ impl Db {
     /// not locked and carries no failures.
     pub fn account_lock_status(&self, username: &str) -> Result<AccountLock> {
         let result = self.0.query_row(
-            "SELECT a.failures, a.locked_until FROM account_locks a
+            "SELECT a.failures, a.locked_until, a.last_failure_at FROM account_locks a
              JOIN users u ON u.id = a.user_id WHERE u.username = ?1",
             params![username],
             |row| {
                 Ok(AccountLock {
                     failures: row.get::<_, u32>(0)?,
                     locked_until: row.get::<_, i64>(1)?,
+                    last_failure_at: row.get::<_, i64>(2)?,
                 })
             },
         );
@@ -914,31 +1125,42 @@ impl Db {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(AccountLock {
                 failures: 0,
                 locked_until: 0,
+                last_failure_at: 0,
             }),
             Err(e) => Err(AuthError::Db(e)),
         }
     }
 
-    /// Record one failed login and return the account's new lock state. When
-    /// the failures reach `max_attempts`, the account locks until
-    /// `now + lock_secs`. A username with no user row is not recorded, so a
-    /// missing username never gains a lock row.
+    /// Record one failed password and return the account's new lock state.
+    ///
+    /// The delay doubles per consecutive failure from `initial_secs`, capped at
+    /// `max_secs`. A failure is consecutive when it arrives within
+    /// `max_secs` of the previous failure, so a caller that waits out each
+    /// growing lock still climbs, while a trickle slower than the whole cap
+    /// window restarts at one. A username with no user row is not recorded, so
+    /// a missing username never gains a lock row.
     pub fn account_lock_record_failure(
         &self,
         username: &str,
-        max_attempts: u32,
-        lock_secs: i64,
+        initial_secs: u64,
+        max_secs: u64,
     ) -> Result<AccountLock> {
         let now = crate::jwt::now_secs();
-        let lock_until = now + lock_secs;
+        let current = self.account_lock_status(username)?;
+        let failures = if current.last_failure_at > 0
+            && now.saturating_sub(current.last_failure_at) <= max_secs as i64
+        {
+            current.failures.saturating_add(1)
+        } else {
+            1
+        };
+        let delay = progressive_delay(initial_secs, max_secs, failures);
+        let locked_until = now + delay as i64;
         self.0.execute(
-            "INSERT INTO account_locks (user_id, failures, locked_until)
-             SELECT id, 1, CASE WHEN ?2 <= 1 THEN ?3 ELSE 0 END
-             FROM users WHERE username = ?1
-             ON CONFLICT(user_id) DO UPDATE SET
-                 failures = failures + 1,
-                 locked_until = CASE WHEN failures + 1 >= ?2 THEN ?3 ELSE locked_until END",
-            params![username, max_attempts as i64, lock_until],
+            "INSERT INTO account_locks (user_id, failures, locked_until, last_failure_at)
+             SELECT id, ?2, ?3, ?4 FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET failures = ?2, locked_until = ?3, last_failure_at = ?4",
+            params![username, failures as i64, locked_until, now],
         )?;
         self.account_lock_status(username)
     }
@@ -959,15 +1181,132 @@ impl Db {
 
     /// Set an account's lock end directly, so a test can walk a lock's expiry
     /// without sleeping. Testkit only.
+    /// Set an account's lock end and its previous-failure time directly, so a
+    /// test can walk a lock's expiry and the cap window without sleeping. The
+    /// failure count is preserved, so a test that only wants the time to move
+    /// keeps the series it built. Testkit only.
     #[cfg(any(test, feature = "testkit"))]
     pub fn account_lock_set_locked_until(&self, username: &str, locked_until: i64) -> Result<()> {
         self.0.execute(
-            "INSERT INTO account_locks (user_id, failures, locked_until)
-             SELECT id, 1, ?2 FROM users WHERE username = ?1
-             ON CONFLICT(user_id) DO UPDATE SET locked_until = ?2",
+            "INSERT INTO account_locks (user_id, failures, locked_until, last_failure_at)
+             SELECT id, 0, ?2, ?2 FROM users WHERE username = ?1
+             ON CONFLICT(user_id) DO UPDATE SET locked_until = ?2, last_failure_at = ?2",
             params![username, locked_until],
         )?;
         Ok(())
+    }
+
+    // ── Passkey ops ───────────────────────────────────────────────────────────
+
+    /// Store one passkey against an account. The `credential` field is the
+    /// serialised WebAuthn `Passkey`, and the caller serialises and deserialises
+    /// it through [`crate::webauthn`], so the storage layer never reads the
+    /// public key or the counter it holds.
+    pub fn passkey_store(
+        &self,
+        cred_id: &str,
+        user_id: &str,
+        name: &str,
+        credential: &str,
+    ) -> Result<()> {
+        let created_at = crate::jwt::now_secs();
+        self.0.execute(
+            "INSERT INTO passkeys (cred_id, user_id, name, credential, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![cred_id, user_id, name, credential, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// Whether any account already holds this credential id. The finish route
+    /// refuses a second registration of the same id, as the WebAuthn
+    /// specification requires.
+    pub fn passkey_cred_id_exists(&self, cred_id: &str) -> Result<bool> {
+        let exists: bool = self.0.query_row(
+            "SELECT EXISTS(SELECT 1 FROM passkeys WHERE cred_id = ?1)",
+            params![cred_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// One account's passkeys, newest first.
+    pub fn passkey_list(&self, user_id: &str) -> Result<Vec<PasskeyRecord>> {
+        let mut stmt = self.0.prepare(
+            "SELECT cred_id, name, credential, created_at FROM passkeys
+             WHERE user_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![user_id], |row| {
+            Ok(PasskeyRecord {
+                cred_id: row.get(0)?,
+                name: row.get(1)?,
+                credential: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })?;
+        let records: std::result::Result<Vec<PasskeyRecord>, rusqlite::Error> = rows.collect();
+        Ok(records?)
+    }
+
+    /// Replace the serialised `Passkey` for one credential id, after an
+    /// authentication advanced the counter or the backup state.
+    pub fn passkey_update_credential(&self, cred_id: &str, credential: &str) -> Result<()> {
+        let n = self.0.execute(
+            "UPDATE passkeys SET credential = ?2 WHERE cred_id = ?1",
+            params![cred_id, credential],
+        )?;
+        if n == 0 {
+            return Err(AuthError::PasskeyNotFound(cred_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Remove one passkey, returning whether a row was removed.
+    pub fn passkey_delete(&self, cred_id: &str) -> Result<bool> {
+        let n = self
+            .0
+            .execute("DELETE FROM passkeys WHERE cred_id = ?1", params![cred_id])?;
+        Ok(n > 0)
+    }
+
+    // ── Enrolment code ops ───────────────────────────────────────────────────
+
+    /// Store an enrolment code's hash for one account, expiring at `expires_at`.
+    pub fn enrolment_code_issue(
+        &self,
+        user_id: &str,
+        code_hash: &str,
+        expires_at: i64,
+    ) -> Result<()> {
+        let created_at = crate::jwt::now_secs();
+        self.0.execute(
+            "INSERT INTO enrolment_codes (code_hash, user_id, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![code_hash, user_id, created_at, expires_at],
+        )?;
+        Ok(())
+    }
+
+    /// Redeem an enrolment code: mark it used and return the account it names.
+    ///
+    /// One `UPDATE ... RETURNING` statement, so the check for an unused and
+    /// unexpired row and the mark are one step, and a second redemption of the
+    /// same code finds no row and returns `None`. An expired or absent code
+    /// returns `None` the same way, so the two are not told apart.
+    pub fn enrolment_code_redeem(&self, code_hash: &str) -> Result<Option<String>> {
+        let now = crate::jwt::now_secs();
+        let result = self.0.query_row(
+            "UPDATE enrolment_codes SET used_at = ?1
+             WHERE code_hash = ?2 AND used_at IS NULL AND expires_at > ?1
+             RETURNING user_id",
+            params![now, code_hash],
+            |row| row.get::<_, String>(0),
+        );
+        match result {
+            Ok(user_id) => Ok(Some(user_id)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(AuthError::Db(e)),
+        }
     }
 
     // ── Private helpers ──────────────────────────────────────────────────────
@@ -1755,30 +2094,49 @@ mod tests {
         assert_eq!(lock.failures, 0);
     }
 
-    /// Five failures lock the account for `lock_secs`, and a correct password
+    /// The delay doubles per failure and stops at the cap: with an initial of
+    /// one second and a cap of eight it is 1, 2, 4, 8, 8.
+    #[test]
+    fn test_progressive_delay_doubles_and_caps() {
+        assert_eq!(progressive_delay(1, 8, 1), 1);
+        assert_eq!(progressive_delay(1, 8, 2), 2);
+        assert_eq!(progressive_delay(1, 8, 3), 4);
+        assert_eq!(progressive_delay(1, 8, 4), 8);
+        assert_eq!(progressive_delay(1, 8, 5), 8);
+        assert_eq!(progressive_delay(1, 900, 11), 900, "1024 is capped");
+        assert_eq!(progressive_delay(5, 900, 1), 5);
+        assert_eq!(
+            progressive_delay(0, 0, 1),
+            1,
+            "the initial is floored at one"
+        );
+        assert_eq!(
+            progressive_delay(1, 900, 100),
+            900,
+            "a huge count must not overflow the cap"
+        );
+    }
+
+    /// Each failure locks the account, the count grows, and a correct password
     /// clears the count.
     #[test]
-    fn test_account_lock_records_failures_and_clear_resets() {
+    fn test_account_lock_doubles_the_delay_and_clear_resets() {
         let (db, _f) = tmp_db();
         db.user_create_test("alice", "pass", &[]).expect("user");
-        for i in 1..=5 {
+        for i in 1..=5u32 {
             let lock = db
-                .account_lock_record_failure("alice", 5, 86400)
+                .account_lock_record_failure("alice", 1, 8)
                 .expect("record");
             assert_eq!(lock.failures, i, "failure {i} must be recorded");
-            if i < 5 {
-                assert!(
-                    !lock.is_locked(crate::jwt::now_secs()),
-                    "failure {i} must not lock the account"
-                );
-            }
+            // `locked_until` is `last_failure_at + delay`, and the delay is at
+            // least one second, so this is true without a fresh clock read that
+            // could cross the second boundary and make the first one-second
+            // lock look expired.
+            assert!(
+                lock.locked_until > lock.last_failure_at,
+                "failure {i} must lock the account"
+            );
         }
-        assert!(
-            db.account_lock_status("alice")
-                .expect("status")
-                .is_locked(crate::jwt::now_secs()),
-            "the fifth failure must lock the account"
-        );
 
         db.account_lock_clear("alice").expect("clear");
         let lock = db.account_lock_status("alice").expect("status");
@@ -1786,15 +2144,59 @@ mod tests {
         assert_eq!(lock.failures, 0, "a success clears the count");
     }
 
+    /// A failure after the whole cap window has passed restarts the count at
+    /// one, so a trickle slower than the cap never climbs past the base delay.
+    #[test]
+    fn test_account_lock_restarts_after_the_window_passes() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        for _ in 0..3 {
+            db.account_lock_record_failure("alice", 1, 64)
+                .expect("record");
+        }
+        assert_eq!(db.account_lock_status("alice").expect("status").failures, 3);
+        // Move the previous failure past the 64-second cap window and fail once
+        // more: the series restarts.
+        db.account_lock_set_locked_until("alice", crate::jwt::now_secs() - 65)
+            .expect("age the failure past the window");
+        let lock = db
+            .account_lock_record_failure("alice", 1, 64)
+            .expect("record");
+        assert_eq!(
+            lock.failures, 1,
+            "a failure after the whole window restarts at one"
+        );
+    }
+
+    /// A failure after the growing lock has ended but still inside the cap
+    /// window is consecutive: the series keeps climbing, so an attacker who
+    /// waits out each short lock cannot reset the count to one every time.
+    #[test]
+    fn test_account_lock_keeps_climbing_after_the_lock_but_inside_the_window() {
+        let (db, _f) = tmp_db();
+        db.user_create_test("alice", "pass", &[]).expect("user");
+        db.account_lock_record_failure("alice", 1, 64)
+            .expect("the first failure");
+        // The one-second lock has ended, but the previous failure is still
+        // inside the 64-second window.
+        db.account_lock_set_locked_until("alice", crate::jwt::now_secs() - 2)
+            .expect("expire the lock only");
+        let lock = db
+            .account_lock_record_failure("alice", 1, 64)
+            .expect("record");
+        assert_eq!(
+            lock.failures, 2,
+            "a failure inside the window continues the series"
+        );
+    }
+
     /// `account_lock_unlock` ends the lock and resets the count.
     #[test]
     fn test_account_lock_unlock() {
         let (db, _f) = tmp_db();
         db.user_create_test("alice", "pass", &[]).expect("user");
-        for _ in 0..5 {
-            db.account_lock_record_failure("alice", 5, 86400)
-                .expect("record");
-        }
+        db.account_lock_record_failure("alice", 1, 64)
+            .expect("record");
         assert!(db
             .account_lock_status("alice")
             .expect("status")
@@ -1803,6 +2205,48 @@ mod tests {
         let lock = db.account_lock_status("alice").expect("status");
         assert!(!lock.is_locked(crate::jwt::now_secs()));
         assert_eq!(lock.failures, 0);
+    }
+
+    // ── Session revocation ───────────────────────────────────────────────────
+
+    /// A fresh account accepts every session token (the timestamp is zero), and
+    /// `sessions_revoke_for_user` moves it to now.
+    #[test]
+    fn test_sessions_revoke_for_user_bumps_the_timestamp() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("user");
+        let before = db
+            .user_sessions_valid_after(&user.id)
+            .expect("read the timestamp");
+        assert_eq!(before, 0, "a fresh account must accept every session");
+
+        db.sessions_revoke_for_user(&user.id).expect("revoke");
+        let after = db
+            .user_sessions_valid_after(&user.id)
+            .expect("read the timestamp");
+        assert!(
+            after > 0 && after >= crate::jwt::now_secs() - 1,
+            "the timestamp must move to now, got {after}"
+        );
+    }
+
+    /// `sessions_revoke_all` moves every user's timestamp and deletes every
+    /// refresh row.
+    #[test]
+    fn test_sessions_revoke_all_ends_every_session_and_refresh_row() {
+        let (db, _f) = tmp_db();
+        let alice = db.user_create_test("alice", "pass", &[]).expect("user");
+        let bob = db.user_create_test("bob", "pass", &[]).expect("user");
+        db.refresh_token_store(&alice.id, "hash-a", i64::MAX)
+            .expect("store");
+        db.refresh_token_store(&bob.id, "hash-b", i64::MAX)
+            .expect("store");
+
+        let deleted = db.sessions_revoke_all().expect("revoke all");
+        assert_eq!(deleted, 2, "both refresh rows must be deleted");
+        assert!(db.user_sessions_valid_after(&alice.id).expect("read") > 0);
+        assert!(db.user_sessions_valid_after(&bob.id).expect("read") > 0);
+        assert!(db.refresh_token_verify("hash-a").expect("verify").is_none());
     }
 
     #[test]
@@ -1865,5 +2309,166 @@ mod tests {
             !AuthError::UserNotFound("alice".to_string()).is_busy(),
             "an answered row is not a lock"
         );
+    }
+
+    // ── Passkey storage ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_passkey_stores_lists_and_deletes() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.passkey_store("cred-1", &user.id, "phone", "{\"k\":1}")
+            .expect("store");
+
+        assert!(db.passkey_cred_id_exists("cred-1").expect("exists"));
+        assert!(
+            !db.passkey_cred_id_exists("cred-2").expect("absent"),
+            "an unknown credential id is absent"
+        );
+
+        let list = db.passkey_list(&user.id).expect("list");
+        assert_eq!(list.len(), 1, "one row: {list:?}");
+        assert_eq!(list[0].cred_id, "cred-1");
+        assert_eq!(list[0].name, "phone");
+        assert_eq!(list[0].credential, "{\"k\":1}");
+
+        assert!(db.passkey_delete("cred-1").expect("delete"));
+        assert!(!db.passkey_delete("cred-1").expect("delete again"), "gone");
+        assert!(db.passkey_list(&user.id).expect("list").is_empty());
+    }
+
+    #[test]
+    fn a_passkey_update_changes_the_credential_and_names_an_absent_one() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.passkey_store("cred-1", &user.id, "phone", "{\"counter\":0}")
+            .expect("store");
+
+        db.passkey_update_credential("cred-1", "{\"counter\":1}")
+            .expect("update");
+        assert_eq!(
+            db.passkey_list(&user.id).expect("list")[0].credential,
+            "{\"counter\":1}",
+            "the counter advanced"
+        );
+
+        let err = db
+            .passkey_update_credential("absent", "{}")
+            .expect_err("an absent credential id");
+        assert!(matches!(err, AuthError::PasskeyNotFound(_)), "{err:?}");
+    }
+
+    /// Deleting a user removes their passkeys through the foreign key.
+    #[test]
+    fn deleting_a_user_removes_their_passkeys() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.passkey_store("cred-1", &user.id, "phone", "{}")
+            .expect("store");
+        db.user_delete("alice").expect("delete");
+        assert!(
+            !db.passkey_cred_id_exists("cred-1").expect("exists"),
+            "the cascade removed the passkey"
+        );
+    }
+
+    // ── Enrolment codes ───────────────────────────────────────────────────────
+
+    #[test]
+    fn an_enrolment_code_redeems_once() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        let now = crate::jwt::now_secs();
+        db.enrolment_code_issue(&user.id, "hash-1", now + 900)
+            .expect("issue");
+
+        assert_eq!(
+            db.enrolment_code_redeem("hash-1")
+                .expect("redeem")
+                .as_deref(),
+            Some(user.id.as_str()),
+            "the first redemption names the account"
+        );
+        assert!(
+            db.enrolment_code_redeem("hash-1")
+                .expect("redeem")
+                .is_none(),
+            "the second redemption is refused"
+        );
+    }
+
+    #[test]
+    fn an_expired_enrolment_code_is_refused() {
+        let (db, _f) = tmp_db();
+        let user = db.user_create_test("alice", "pass", &[]).expect("create");
+        db.enrolment_code_issue(&user.id, "hash-1", 1)
+            .expect("issue");
+        assert!(
+            db.enrolment_code_redeem("hash-1")
+                .expect("redeem")
+                .is_none(),
+            "an expired code answers none"
+        );
+    }
+
+    #[test]
+    fn an_unknown_enrolment_code_is_refused() {
+        let (db, _f) = tmp_db();
+        assert!(
+            db.enrolment_code_redeem("absent")
+                .expect("redeem")
+                .is_none(),
+            "an unknown code answers none"
+        );
+    }
+
+    // ── The WebAuthn engine ────────────────────────────────────────────────────
+
+    #[test]
+    fn the_webauthn_engine_refuses_a_wrong_relying_party_id() {
+        let err = crate::webauthn::Webauthn::new(
+            "evil.example.net",
+            &["https://example.com".to_string()],
+            "example.com",
+        )
+        .expect_err("the rp_id is not an effective domain of the origin");
+        assert!(err.to_string().contains("rp_id"), "{err}");
+    }
+
+    #[test]
+    fn the_webauthn_engine_accepts_a_valid_pair() {
+        let wauthn = crate::webauthn::Webauthn::new(
+            "example.com",
+            &["https://example.com".to_string()],
+            "example.com",
+        )
+        .expect("a valid rp id and origin");
+        let origins = wauthn.allowed_origins();
+        assert_eq!(origins.len(), 1, "one allowed origin");
+        assert_eq!(origins[0].as_str(), "https://example.com/");
+    }
+
+    #[test]
+    fn the_webauthn_engine_accepts_every_origin_in_the_list() {
+        let wauthn = crate::webauthn::Webauthn::new(
+            "example.com",
+            &[
+                "https://example.com".to_string(),
+                "https://sub.example.com".to_string(),
+            ],
+            "example.com",
+        )
+        .expect("a valid rp id and a list of origins");
+        let origins = wauthn.allowed_origins();
+        assert_eq!(origins.len(), 2, "two allowed origins");
+        assert_eq!(origins[0].as_str(), "https://example.com/");
+        assert_eq!(origins[1].as_str(), "https://sub.example.com/");
+    }
+
+    #[test]
+    fn the_webauthn_engine_refuses_an_empty_origin_list() {
+        let err = crate::webauthn::Webauthn::new("example.com", &[], "example.com")
+            .expect_err("an empty origin list is refused");
+        assert!(err.to_string().contains("rp_origins"), "{err}");
     }
 }

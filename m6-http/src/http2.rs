@@ -427,11 +427,7 @@ impl<'a> H2Request<'a> {
         for (k, v) in self.headers.forwarded() {
             headers.push((k.to_string(), v.to_string()));
         }
-        if let Some(authority) = self.headers.authority {
-            if !m6_core::headers::contains(&headers[..], "host") {
-                headers.push(("Host".to_string(), authority.to_string()));
-            }
-        }
+        crate::forward::ensure_host(&mut headers, self.headers.authority);
         HttpRequest {
             method: self.method.to_string(),
             path: self.path.to_string(),

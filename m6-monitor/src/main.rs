@@ -219,9 +219,6 @@ fn run_service() -> Result<()> {
     let nodes = fleet
         .resolve(&tls)
         .unwrap_or_else(|e| fail("resolving the fleet", format!("{e:#}")));
-    // The journal read's `--lines` window follows the fleet count, so it is
-    // taken before the fleet moves into the poller.
-    let node_count = nodes.len();
     m6_core::ndjson::set_page_limit(site.limits().get(&m6_core::limits::NDJSON_PAGE));
     let nameserver = m6_core::dns::nameserver()
         .unwrap_or_else(|e| fail("reading the resolver configuration", e));
@@ -258,20 +255,42 @@ fn run_service() -> Result<()> {
     // A directory that is not there is said once and reported as a fault,
     // never a refusal to start: the monitor's own page and check still run.
     let journal_limit = site.limits().get(&m6_core::limits::JOURNAL_LINE).clone();
+    let since = Duration::from_secs(fleet.journal_since_s);
     // One answer for both readers: the documents read and the event-series
     // read are given the same directory, and the same reason when it is not
     // there, so the page cannot report one of them working and the other not.
     let journal_dir = fleet
         .journal_path(site.site_dir())
         .map_err(|e| format!("{e:#}"));
+    // The two readers persist their cursors in one state file, each under its
+    // own key, so a restart resumes where it stopped.
+    let cursor_file = fleet.journal_cursor_path(site.site_dir());
     poller.journal = match &journal_dir {
-        Ok(dir) => journal::Reader::open(dir, node_count, interval, &journal_limit),
+        Ok(dir) => journal::Reader::open(
+            dir,
+            since,
+            interval,
+            &journal_limit,
+            Some(journal::CursorSlot::new(
+                cursor_file.clone(),
+                journal::CursorKind::Documents,
+            )),
+        ),
         Err(reason) => {
             m6_core::log::error!(error = %reason, "the journal cannot be read");
             journal::Reader::unavailable(reason.clone(), &journal_limit)
         }
     };
-    poller.open_event_read(journal_dir, &journal_limit, interval);
+    poller.open_event_read(
+        journal_dir,
+        &journal_limit,
+        interval,
+        since,
+        Some(journal::CursorSlot::new(
+            cursor_file,
+            journal::CursorKind::Events,
+        )),
+    );
 
     let ceiling = raise_fd_limit().unwrap_or_else(|e| fail("raising the open file limit", e));
     if ceiling == 0 {
@@ -705,9 +724,10 @@ fn run_service() -> Result<()> {
     history.flush();
     #[cfg(feature = "count-allocations")]
     eprintln!("{client_allocs} allocation(s) in the client arm outside table growth");
-    // The journal's child is killed here, so no `journalctl` outlives the
-    // monitor.
+    // The journal's children are killed here, so no `journalctl` outlives the
+    // monitor, and each reader's cursor is persisted before the process ends.
     poller.journal.retire();
+    poller.events_journal.retire();
     // Reaching here means nothing accepted is left, or the drain deadline
     // passed and the warning already named how many were. `complete` removes
     // the socket and logs the line.
@@ -1138,6 +1158,7 @@ fn run_check(config_path: &Path) -> Result<()> {
             .journal_path(config_path.parent().unwrap_or(Path::new(".")))
             .map_err(|e| format!("{e:#}")),
         &limit,
+        Duration::from_secs(fleet.journal_since_s),
     );
     let mut out = poller.out();
     let polled = poll::drive_to_end(&mut poller, &mut out, None)?;

@@ -375,11 +375,14 @@ Take from it that every foreign key cascades from a user or a group, so a delete
 | `memberships` | one row per user in a group, keyed by `(user_id, group_id)` | `user_delete` or `group_delete` |
 | `refresh_tokens` | one row per refresh token, keyed by its hash | `user_delete`, or a revoke call |
 | `api_tokens` | one row per API token, keyed by its id, with a unique hash | `user_delete`, or `api_token_revoke` |
+| `passkeys` | one row per WebAuthn credential, keyed by its credential id, with the serialised `Passkey` | `user_delete`, or `passkey_delete` |
+| `enrolment_codes` | one row per single-use enrolment code, keyed by its hash | `user_delete` |
 
-**Table 9: the five tables, what each one holds and what removes its rows.**
+**Table 9: the seven tables, what each one holds and what removes its rows.**
 The cascade depends on the `foreign_keys` pragma in Table 2.
 
 `api_tokens.token_hash` has a UNIQUE constraint, so one token cannot be stored twice.
+The passkey and enrolment operations follow the same shape as the token tables: `passkey_store`, `passkey_cred_id_exists`, `passkey_list`, `passkey_update_credential` and `passkey_delete`, and `enrolment_code_issue` and `enrolment_code_redeem`. The `webauthn` module owns the ceremony, the way `jwt` owns the token engine, and `m6-auth-server` calls it behind its routes.
 
 Section 8 puts these tables and the operations together in a renderer.
 

@@ -163,6 +163,11 @@ pub const REQUEST_DICT: LimitSpec = count("request_dict", 32, 4096);
 pub const REFRESH_QUEUE: LimitSpec = count("refresh_queue", 16, 4096);
 /// Client addresses the per-address request counter tracks.
 pub const RATE_LIMIT_ADDRESSES: LimitSpec = count("rate_limit_addresses", 1024, 50_000);
+/// Outstanding WebAuthn ceremonies a login process holds in memory between the
+/// begin and finish halves. Each is one challenge, bounded so an abandoned
+/// begin cannot grow the process without end. The expiry comes from the
+/// `[passkey] challenge_ttl` config, not this limit.
+pub const CHALLENGES: LimitSpec = count("challenges", 128, 4096);
 /// The response cache's memory. A cache holds what fits and evicts expired
 /// entries first, then the least recently read, so `start` is the bound a
 /// default config gets and `max` is the ceiling an operator may raise it to.
@@ -206,6 +211,7 @@ pub const KNOWN: &[LimitSpec] = &[
     REFRESH_QUEUE,
     REQUEST_DICT,
     RATE_LIMIT_ADDRESSES,
+    CHALLENGES,
     CACHE_BYTES,
     HISTORY_QUEUE,
     JOURNAL_LINE,

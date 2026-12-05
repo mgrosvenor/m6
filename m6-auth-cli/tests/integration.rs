@@ -168,15 +168,17 @@ fn stderr(o: &Output) -> String {
 #[test]
 fn test_bootstrap_user_add() {
     let env = TestEnv::new();
-    let out = env.run(&[
-        "user",
-        "add",
-        "admin",
-        "--role",
-        "admin",
-        "--password",
-        "secret",
-    ]);
+    let out = env.run_stdin(
+        &[
+            "user",
+            "add",
+            "admin",
+            "--role",
+            "admin",
+            "--password-stdin",
+        ],
+        "secret\n",
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }
 
@@ -185,14 +187,16 @@ fn test_bootstrap_user_add() {
 #[test]
 fn test_user_add_must_change_password() {
     let env = TestEnv::new();
-    let out = env.run(&[
-        "user",
-        "add",
-        "alice",
-        "--password",
-        "first",
-        "--must-change-password",
-    ]);
+    let out = env.run_stdin(
+        &[
+            "user",
+            "add",
+            "alice",
+            "--password-stdin",
+            "--must-change-password",
+        ],
+        "first\n",
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 
     let db = m6_auth::Db::open(&env.db_path()).expect("open db");
@@ -269,19 +273,17 @@ fn test_user_add_password_stdin_rejects_an_empty_password() {
     );
 }
 
-/// `--password` and `--password-stdin` name two sources for one password, so
-/// the command refuses both together before reading stdin.
+/// The `--password <pw>` flag was removed: a password on the command line is
+/// visible in `ps` and shell history. Passing it is refused with the pointer to
+/// `--password-stdin` or the prompt.
 #[test]
-fn test_user_add_password_and_password_stdin_are_mutually_exclusive() {
+fn test_user_add_rejects_the_removed_password_flag() {
     let env = TestEnv::new();
-    let out = env.run_stdin(
-        &["user", "add", "bob", "--password", "x", "--password-stdin"],
-        "y\n",
-    );
+    let out = env.run(&["user", "add", "bob", "--password", "x"]);
     assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
     assert!(
-        stderr(&out).contains("mutually exclusive"),
-        "expected a mutual-exclusion error, got: {}",
+        stderr(&out).contains("--password-stdin"),
+        "the error must point at --password-stdin, got: {}",
         stderr(&out)
     );
 }
@@ -343,15 +345,18 @@ fn test_bootstrap_group_member_ls_shows_admin() {
 fn test_full_bootstrap_sequence() {
     let env = TestEnv::new();
 
-    env.run_ok(&[
-        "user",
-        "add",
-        "admin",
-        "--role",
-        "admin",
-        "--password",
-        "secret",
-    ]);
+    let out = env.run_stdin(
+        &[
+            "user",
+            "add",
+            "admin",
+            "--role",
+            "admin",
+            "--password-stdin",
+        ],
+        "secret\n",
+    );
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 
     env.run_ok(&["group", "add", "editors"]);
 
@@ -378,7 +383,7 @@ fn test_full_bootstrap_sequence() {
 fn test_user_add_duplicate_exits_1() {
     let env = TestEnv::new();
     env.seed("alice", "pass1", &[]);
-    let out = env.run(&["user", "add", "alice", "--password", "pass2"]);
+    let out = env.run_stdin(&["user", "add", "alice", "--password-stdin"], "pass2\n");
     assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
     let err = stderr(&out);
     assert!(
@@ -495,7 +500,10 @@ fn test_group_ls_table_format() {
 fn test_user_passwd() {
     let env = TestEnv::new();
     env.seed("alice", "old", &[]);
-    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    let out = env.run_stdin(
+        &["user", "passwd", "alice", "--password-stdin"],
+        "newpass\n",
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }
 
@@ -513,7 +521,10 @@ fn test_user_passwd_revokes_refresh_tokens() {
         .expect("store a refresh token");
     drop(db);
 
-    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    let out = env.run_stdin(
+        &["user", "passwd", "alice", "--password-stdin"],
+        "newpass\n",
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 
     let db = m6_auth::Db::open(&env.db_path()).expect("open db");
@@ -531,18 +542,16 @@ fn test_user_unlock_clears_the_lock() {
     let env = TestEnv::new();
     env.seed("alice", "pw", &[]);
 
-    // Lock the account through the library, the way five wrong logins would.
+    // Lock the account through the library, the way wrong logins would.
     {
         let db = m6_auth::Db::open(&env.db_path()).expect("open db");
-        for _ in 0..5 {
-            db.account_lock_record_failure("alice", 5, 86400)
-                .expect("record");
-        }
+        db.account_lock_record_failure("alice", 1, 900)
+            .expect("record");
         assert!(
             db.account_lock_status("alice")
                 .expect("status")
                 .is_locked(m6_auth::jwt::now_secs()),
-            "five failures must lock the account"
+            "a failure must lock the account"
         );
     }
 
@@ -562,7 +571,10 @@ fn user_passwd_and_unlock_record_an_audit_line() {
     let env = TestEnv::new();
     env.seed("alice", "old", &[]);
 
-    let out = env.run(&["user", "passwd", "alice", "--password", "newpass"]);
+    let out = env.run_stdin(
+        &["user", "passwd", "alice", "--password-stdin"],
+        "newpass\n",
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let log = stdout(&out);
     assert!(log.contains("user password changed"), "stdout: {log}");
@@ -966,14 +978,16 @@ fn a_user_command_reads_a_config_whose_keys_name_only_the_public_key() {
         env.dir.path().join("keys/auth.pub").display(),
     );
     std::fs::write(env.config(), cfg).expect("write config");
-    let out = env.run(&[
-        "user",
-        "add",
-        "reader",
-        "--role",
-        "genid-read",
-        "--password",
-        "secret",
-    ]);
+    let out = env.run_stdin(
+        &[
+            "user",
+            "add",
+            "reader",
+            "--role",
+            "genid-read",
+            "--password-stdin",
+        ],
+        "secret\n",
+    );
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
 }

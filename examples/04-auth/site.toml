@@ -74,6 +74,38 @@ path    = "/auth/password"
 backend = "m6-auth"
 
 [[route]]
+path    = "/auth/passkey/register/begin"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkey/register/finish"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkey/enrol/begin"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkey/enrol/finish"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkey/authenticate/begin"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkey/authenticate/finish"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkeys"
+backend = "m6-auth"
+
+[[route]]
+path    = "/auth/passkeys/delete"
+backend = "m6-auth"
+
+[[route]]
 path    = "/members"
 backend = "m6-html"
 require = "group:members"

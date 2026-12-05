@@ -8,7 +8,7 @@ SITE="$(cd "$(dirname "$0")" && pwd)"
 "$SITE/../dev-keys.sh"
 
 # Create the 'api' user with the 'api' and 'user' roles
-m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add api --role api --role user --password secret
+printf '%s\n' 'secret' | m6-auth-cli "$(m6_conf "$SITE/configs/m6-auth.conf")" user add api --role api --role user --password-stdin
 echo "User 'api' created (password: secret)."
 
 echo ""
