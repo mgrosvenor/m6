@@ -395,34 +395,28 @@ A crashed backend restarts in seconds (§3.3), so the window is short and a plai
 `[errors] mode` selects the answer: `status` gives a status code with an empty body, `internal` gives minimal generated HTML, and `custom` gives the configured page, falling back to `internal` when no path is set.
 A fallback HTML file would need maintaining, validating at startup, holding in memory and serving correctly for every content type.
 
-### 4.6 Why invalidation is one generation ID
+### 4.6 Why invalidation is a purge and a registered cache
 
-**A publish must never let the cache serve old bytes under a new name, so the unit of invalidation is one number the source owns.**
-A generation is the content a set of backends is serving at one moment, and the source node holds the `u64` that names it (`m6-http/src/genid.rs`).
-A backend's only part in a publish is answering `POST /genid` with 204 after it has rebuilt its content.
+**A publish must never let the cache serve old bytes under a new name, so the unit of invalidation is one purge the origin owns.**
+A publish is two steps, in this order.
+First the backend that renders the changed content is reloaded: the publisher sends `POST /genid` on that backend's own Unix socket, m6-core's reserved reload signal, and the backend re-reads its files and keeps the old site if the reload fails.
+Second the publisher sends `PURGE /<path>` or `PURGE /*` to the origin's m6-http, and the origin evicts the path from its own cache and from every registered cache.
 
-A `POST /genid` on the source runs one change sequence.
-It sends `POST /genid` with an empty body to every member of every socket pool, on that member's own socket, and waits for each answer.
-It then rebuilds the route table from the config loaded at start, flushes the cache and the held error pages in one assignment each, advances the ID, and writes it to `$STATE_DIRECTORY/genid`.
-A member that fails is logged with its socket path and counted, and the POST still answers 200, so the operator sees a non-uniform generation and the deploy still succeeds.
-The ID advances before any POST is answered, so a publisher that sees 200 knows the new generation survives a restart.
+**A `PURGE` runs three steps on the origin.**
+The origin purges itself, then raises its change counter by one and sends `PURGE <target> <counter>` to every registered cache over its control connection, then answers when every cache has answered or the `[server] backend_timeout_secs` deadline passes.
+The reply is one entry per node, so the publisher sees which node held the path.
+A purge that arrives while another is fanned out is queued and answered after it, so two purges never interleave.
 
-**The store rule keeps a stale render out of the cache.**
-Every response a backend returns is stamped with the ID that was current when the request was dispatched.
-The source stores a response only while that ID is still current, so a response rendered before the publish cannot enter the cache after it.
-A cache node stores only a response whose stamp equals the ID it holds, so a node cannot fill from an upstream one generation behind.
-A local answer such as a health check carries no stamp and is never stored.
+**Registration replaces the heartbeat, so nothing polls.**
+A cache node holds one plain TCP connection open to the origin's control-channel listener, `[server] registration_bind`, on a private-backbone address.
+The cache announces itself with `REGISTER <name> <counter>` and the origin answers `COUNTER <decimal>`.
+The origin learns the registered set from the connections themselves, and TCP keepalive detects a peer that vanishes with no FIN or RST.
 
-**A cache node learns the ID from its upstream.**
-Its `[genid] upstream` names a `[[backend]]` with a `url`, and its `token_file` holds a read token.
-It sends `GET /genid` over the transport its URL backend's scheme names, at start and once `heartbeat_secs` (default 10) has passed since the last answer, and a new ID flushes its cache in one assignment.
-A node with no ID stores nothing, so a failed first heartbeat is due again after one second (`NO_ID_RETRY` in `m6-http/src/genid.rs`), which matters when `heartbeat_secs` is large.
-That is the whole invalidation: one number, one flush, no per-path map.
-
-The disk cache follows the same rule.
-Its layout is `<dir>/<genid>/<key hash>`, and the other generation directories are removed over the slices that follow (`m6-http/src/disk_cache.rs`).
-A restart holds the disk copy aside until the first heartbeat names its ID: a match installs it, another ID discards it, and no answer installs it unverified so the node serves from disk while the source is down.
-The next answer settles the copy.
+**The change counter exists only to reconcile a disk copy after a cache was away.**
+The origin raises it by one on every purge and keeps it in memory, so a restart starts it at 0.
+A cache saves the counter with its disk copy and presents it on `REGISTER`.
+An equal counter installs the copy, and a different counter discards it and refills, so a cache that missed purges while it was down serves no stale entry from disk.
+A cache whose control connection drops serves what it holds, flagged stale, rather than missing.
 
 ### 4.7 Why `/health` answers three states and names no dependency
 
@@ -439,8 +433,8 @@ The monitor reports `ok` for a 200 whose body says ok, `degraded` for any non-20
 A named dependency would tell a stranger which part of the node to wait out.
 The dependency appears in the warn line the process logs when it fails and the info line when it recovers, on the change only.
 On a cache node the dependency is its origin.
-The flag is the follower's own `down` bit, set where a heartbeat or a forwarded request observes the failure and cleared by the next heartbeat answer.
-A successful client request clears nothing, because the heartbeat observes the recovery and is due immediately after a failure.
+The flag is the cache node's own `up` bit, set by the control connection's lifecycle: true when the connection is open, false when it dropped and has not reconnected.
+A successful client request clears nothing, because the control connection observes the recovery and is re-established on the next accounting tick.
 
 ---
 
@@ -469,8 +463,8 @@ That is the price of one route table, at one branch against a path measured in m
 
 **m6-http decodes no token and holds no key, and every credential gate asks m6-auth-server (`m6-http/src/auth.rs`).**
 A gate makes one `POST /check` on a Unix socket under a 50 ms deadline (`CHECK_DEADLINE`), and the answer is used once.
-The gates are a route `require` and a source node's `GET` and `POST /genid`.
-A node with `[auth] backend` therefore needs a running checker for its protected routes and for `/genid`.
+The gates are a route `require` and an origin's `PURGE` and `GET /m6/status`.
+A node with `[auth] backend` therefore needs a running checker for its protected routes and for those control endpoints.
 The measured parts of one check add to about 111 µs, and a request with no credential makes no call at all.
 
 Nothing caches the answer, so a role change or a deleted user counts from the next request.
@@ -648,7 +642,7 @@ An operator and a developer own different things, and the split follows that own
 ### 8.1 Why the system configuration holds node state and wins
 
 **The bind address and the TLS certificate paths differ between environments**, so the system configuration holds them.
-It holds the rest of a node's own state too: `[node]`, `[auth]`, `[genid]`, `[cache]`, `[limits.<name>]` and the node-specific `[server]` keys.
+It holds the rest of a node's own state too: `[node]`, `[auth]`, `[registration]`, `[cache]`, `[limits.<name>]` and the node-specific `[server]` keys.
 `m6-site-toml.md` lists every setting and the file it belongs in.
 `site.toml` holds the state every node shares.
 m6-http refuses the start with exit 2 when a key sits in the other file (`misplaced_keys` in `m6-http/src/config.rs`).
@@ -747,7 +741,7 @@ A site dominated by HTTP/1.1 or by large files is better served elsewhere.
 
 Authentication costs a public route one branch, and a site that protects nothing configures no `[auth]` and asks no checker.
 Every gate that exists asks the one checker, so the edge holds no key.
-A publish is one `POST /genid`: the source reloads every backend on a Unix socket, flushes the cache and advances one number, and a cache node follows that number on its heartbeat.
+A publish is one `PURGE`: the publisher reloads the changed backend on a Unix socket, then the origin evicts the path from its own cache and from every registered cache over the control connection.
 `m6-core` is wide by intent and singular by rule, so a security boundary has one implementation.
 The heap is mimalloc, reserved once at start and pinned as it is faulted, and a finite memlock limit stops the start.
 HTTP/2, HTTP/3 and the caching rules stay at the edge because they have one consumer permanently.
