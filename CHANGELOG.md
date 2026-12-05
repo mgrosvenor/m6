@@ -13,7 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
-- [1.20.0-rc.1, 2026-12-03](#1200-rc1-2026-12-03)
+- [1.20.0, 2026-12-05](#1200-2026-12-05)
 - [1.19.0, 2026-12-02](#1190-2026-12-02)
 - [1.19.0-rc.3, 2026-11-30](#1190-rc3-2026-11-30)
 - [1.19.0-rc.2, 2026-11-30](#1190-rc2-2026-11-30)
@@ -44,7 +44,9 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
-## 1.20.0-rc.1, 2026-12-03
+## 1.20.0, 2026-12-05
+
+**Passkey sign-in through WebAuthn alongside passwords, an auth path hardened from token mint to browser (revocable sessions, a growing per-account delay, config keys a query cannot shadow, cross-site writes refused, rotating refresh tokens with reuse detection, no password on the `m6-auth-cli` command line, and an HTTP/3 authority that reaches the backend as `Host`), and a monitor that reads the journal from a cursor instead of a `--lines` tail (#403).**
 
 ### Added
 
@@ -57,6 +59,15 @@ The released versions, newest first:
   The `[passkey]` section takes `rp_id`, `rp_origins`, `rp_name`, `passwordless` and `challenge_ttl`; `passwordless = true` makes `POST {prefix}/login` answer 404.
   Challenges are single-use, expire after `challenge_ttl` and are capped by a new `m6_core::limits` `challenges` count.
   Verified by `m6-auth-server/tests/passkeys.rs`, which drives the real binary with the `webauthn-authenticator-rs` virtual authenticator and asserts a replayed challenge, a wrong origin and a wrong relying-party id are refused, a cloned authenticator is refused by counter regression, an expired or reused enrolment code is refused, and passwordless mode refuses a password login.
+
+### Changed
+
+- **m6-monitor reads the journal from a cursor, not a `--lines` tail (#403).**
+  A remote journal of 3 GB across 80 files made each `--lines` read take 13 seconds and saturate the disk, because `journalctl` scans every file backwards for the tail.
+  Each reader now asks `journalctl` only for the entries after the cursor it last saw, so a poll reads what is new and never rescans the journal.
+  Each reader keeps its own cursor in one state file, written atomically at the end of every read, and the first read of a fresh monitor takes a `--since` lookback window instead.
+  A restart resumes from the saved cursor, so no entry is read twice or missed.
+  Verified by the tests in `m6-monitor/src/journal.rs` and `m6-monitor/src/fleet.rs`, which assert the command carries no `--lines` and exactly one of `--after-cursor` or `--since`, the cursor advances as entries are read, a restart resumes from the persisted cursor, and both readers share one state file without clobbering each other.
 
 ### Security
 
@@ -118,11 +129,14 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
 - `[passkey] rp_origin` becomes `rp_origins`, a list of origins.
   A passkey bound to one name breaks on every other host a fleet serves, so the relying party takes an origin list and allows a ceremony on each of them.
   The single `rp_origin` key is still accepted and means the one-entry list.
+  The rest of the section is `rp_id` (required), `rp_name` (default `rp_id`), `passwordless` (default false) and `challenge_ttl` (default 300 seconds).
+  A config that names no `[passkey]` section keeps the password login and gets no passkey route, so a deployment adds the section only when it adopts passkeys.
 - `[rate_limit] account_max_attempts` and `account_lock_secs` are replaced by `account_delay_initial_secs` (default 1) and `account_delay_max_secs` (default 900).
   The old keys are ignored, so a config that set them keeps the new defaults.
 - `m6-auth-cli` no longer accepts `--password <pw>`, because a password on the command line is visible in `ps` and shell history.
   Use `--password-stdin` or the prompt; passing the old flag is refused with that pointer.
 - The auth database gains `sessions_valid_after` on `users`, `used` and `rotated_at` on `refresh_tokens`, and `last_failure_at` on `account_locks`, applied automatically at the next start.
+- `[monitor]` takes `journal_since_s` (default 300, from 1 to 86400), the `--since` lookback of a first read with no cursor, and `journal_cursor_file` (default `/var/lib/m6-monitor/journal-cursor`), the state file both readers' cursors are written to.
 
 ### Fixed
 
@@ -136,6 +150,11 @@ A 2026-12-03 review found nine weaknesses in the auth path, and each fix lands w
   The `04-auth` `members` and `login` templates handed the server's creation and request options straight to `navigator.credentials.create` and `get`, where the `challenge`, `user.id` and credential ids arrive as base64url strings, so a real browser refused them and the ceremony never started.
   The scripts now pass the options through `PublicKeyCredential.parseCreationOptionsFromJSON` and `parseRequestOptionsFromJSON`, and show "This browser does not support passkeys" where the browser lacks those decoders.
   Verified by a headless-browser walk that a website runs on its deploy: register a passkey, refuse a wrong second factor, sign in with the passkey and remove it again.
+
+### Verified
+
+- The code is the 1.20.0-rc.1 commit with the two changes after it: the monitor cursor read (#403) and the example-04 test that waits out the account delay (#406). Each change carries the tests its commit names, and the full CI set passed on the three pull requests that make up this release.
+- A website ran the release candidate on a three-node staging fleet (an origin, a cache node and a monitor) from 2026-12-03 to 2026-12-05: deploys from scratch ended with every check passing, including the passkey browser walk of registering a passkey, rejecting a wrong password, signing in with the passkey alone and removing it again.
 
 ## 1.19.0, 2026-12-02
 
