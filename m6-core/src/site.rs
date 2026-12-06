@@ -2508,22 +2508,14 @@ fn verify_flash_cookie(cookie_val: &str, secret: &[u8]) -> Option<String> {
 
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).ok()?;
     mac.update(msg_b64.as_bytes());
-    let expected = mac.finalize().into_bytes();
+    let expected_mac = mac.finalize().into_bytes();
 
-    let provided = base64::engine::general_purpose::URL_SAFE_NO_PAD
+    let provided_mac = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(sig_b64)
         .ok()?;
 
-    // Constant-time comparison.
-    if expected.len() != provided.len() {
-        return None;
-    }
-    let ok = expected
-        .iter()
-        .zip(provided.iter())
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0;
-    if !ok {
+    // Constant-time comparison through the one helper.
+    if !crate::constant_time::eq(&expected_mac, &provided_mac) {
         return None;
     }
 

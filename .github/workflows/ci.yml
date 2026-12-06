@@ -1028,3 +1028,30 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Declaring an MSRV and not testing it is a claim, not a fact.
       - run: cargo check --workspace --all-targets
+
+  # The dudect-style timing tests live behind #[ignore] because they measure
+  # wall-clock time and need the machine to themselves. This job runs them
+  # alone, in release mode, one test at a time, so the suite on a shared runner
+  # never measures the runner and this job's findings mean a timing leak, not
+  # a busy machine. A dudect test that needs the rest of the suite quiet is
+  # the same class of check as conformance: run apart or not at all.
+  timing:
+    name: constant-time comparisons (dudect)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # The binaries the tests start must be built first, as the harness
+      # documents; testkit::binary never runs cargo.
+      - name: Build the binaries under test
+        run: cargo build --workspace --bins --release
+
+      - name: The constant-time helper does not leak through timing
+        run: cargo test -p m6-core --test constant_time_dudect --release -- --ignored --test-threads=1
+
+      - name: Unknown user and wrong password take the same time at login
+        run: cargo test -p m6-auth-server --test login_timing --release -- --ignored --test-threads=1

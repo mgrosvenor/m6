@@ -2799,6 +2799,7 @@ dependencies = [
  "sha2",
  "slug",
  "socket2",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "tera",
