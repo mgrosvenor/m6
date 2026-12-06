@@ -2953,6 +2953,30 @@ impl Http2Conn {
     }
 }
 
+/// Run raw HTTP/2 frames through the connection's frame parser, past the
+/// preface, with a handler that never dispatches a request.
+///
+/// The fuzz and test entry point for the frame parser: it feeds bytes into the
+/// same [`Http2Conn::process_frame`] loop a live connection drives, so a
+/// remote peer's bytes reach every header, length and shape check without a
+/// socket in the way. Returns the first parse error, or `Ok` when the input
+/// holds no complete frame left to parse.
+pub fn parse_frames(data: &[u8]) -> Result<(), &'static str> {
+    let mut c = Http2Conn::new();
+    c.phase = Phase::Active;
+    c.recv_buf.extend_from_slice(data);
+    let mut on_request = |_: &mut (), _: RequestRef<'_>, _: &str| -> RequestOutcome {
+        RequestOutcome::Ready(200, vec![], b"ok".to_vec(), "test".to_string())
+    };
+    loop {
+        match c.process_frame(&mut (), &mut on_request, "127.0.0.1", None) {
+            Ok(true) => continue,
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 fn u24_be(b: &[u8]) -> u32 {
@@ -3217,6 +3241,22 @@ fn decode_hpack(
     })
     .map_err(|_| "HPACK decode error")?;
     Ok(list_size)
+}
+
+/// Validate then decode one HPACK block, exactly the production sequence.
+///
+/// The fuzz and test entry point for HPACK: `check_hpack_block` runs
+/// [`validate_hpack_block`] and the frame handlers then run [`decode_hpack`]
+/// on what survived, so this is the exact boundary a remote peer reaches.
+/// The `hpack` crate carries a known panic on malformed input (RUSTSEC-2023-0084),
+/// and this function is what a fuzz target drives to prove the validator keeps
+/// every hostile block away from that panic.
+pub fn hpack_roundtrip(block: &[u8]) -> Result<usize, &'static str> {
+    validate_hpack_block(block, HPACK_MAX_TABLE_SIZE)?;
+    let mut dec = hpack::Decoder::new();
+    let mut buf = String::new();
+    let mut out = Vec::new();
+    decode_hpack(&mut dec, block, &mut buf, &mut out)
 }
 
 /// Append one field part to the decode buffer and return its range.
@@ -4745,7 +4785,7 @@ mod hpack_robustness {
     //! the decoder alone. Testing the decoder alone proves only that a crate we
     //! do not control has a bug, which is already known.
 
-    use super::{decode_hpack, validate_hpack_block, HPACK_MAX_TABLE_SIZE};
+    use super::{hpack_roundtrip, validate_hpack_block, HPACK_MAX_TABLE_SIZE};
 
     /// The shapes a malformed or hostile HEADERS frame takes.
     fn hostile_blocks() -> Vec<(&'static str, Vec<u8>)> {
@@ -4787,10 +4827,7 @@ mod hpack_robustness {
             // survive? `catch_unwind` is used to *report* which input gets
             // through, not to make it safe.
             let panicked = std::panic::catch_unwind(|| {
-                let mut dec = hpack::Decoder::new();
-                let mut buf = String::new();
-                let mut out = Vec::new();
-                let _ = decode_hpack(&mut dec, &block, &mut buf, &mut out);
+                let _ = hpack_roundtrip(&block);
             })
             .is_err();
             if panicked {
@@ -4816,10 +4853,7 @@ mod hpack_robustness {
             }
             let block = part.to_vec();
             let ok = std::panic::catch_unwind(|| {
-                let mut dec = hpack::Decoder::new();
-                let mut buf = String::new();
-                let mut out = Vec::new();
-                let _ = decode_hpack(&mut dec, &block, &mut buf, &mut out);
+                let _ = hpack_roundtrip(&block);
             })
             .is_ok();
             assert!(

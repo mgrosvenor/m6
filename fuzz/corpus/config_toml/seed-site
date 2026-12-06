@@ -1,0 +1,19 @@
+[server]
+read_timeout_s = 30
+drain_timeout_s = 5
+socket_mode = "0660"
+
+[log]
+level = "warn"
+
+[[route]]
+path = "/"
+template = "index.html.tmpl"
+
+[[route]]
+path = "/about"
+template = "about.html.tmpl"
+
+[limits.render_page]
+start = 16384
+max = 1048576

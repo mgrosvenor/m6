@@ -1,0 +1,16 @@
+{
+  "items": [
+    {
+      "source_url": "example.com/old",
+      "target_url": "https://www.example.com/new",
+      "status_code": 301,
+      "subpath_matching": false
+    },
+    {
+      "source_url": "example.com/gone",
+      "target_url": "https://www.example.com/",
+      "status_code": 308,
+      "subpath_matching": false
+    }
+  ]
+}

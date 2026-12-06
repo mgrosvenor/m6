@@ -544,6 +544,24 @@ pub fn load(config_path: &Path, site_dir: &Path) -> anyhow::Result<RendererConfi
     load_traced(config_path, site_dir).map(|(config, _)| config)
 }
 
+/// Parse one `site.toml` body held in memory, without reading any file.
+///
+/// The fuzz and test entry point for the config format: it runs the same
+/// [`toml::from_str`], limits and [`parse_config`] steps as [`load_traced`]
+/// and skips only the file read and the optional secrets merge. A body that
+/// parses here parses there.
+pub fn parse_site_toml(raw: &str, site_dir: &Path) -> anyhow::Result<RendererConfig> {
+    let toml_val: toml::Value = toml::from_str(raw).context("parsing site.toml")?;
+    let limits = crate::limits::Limits::from_toml(
+        toml_val.get("limits"),
+        Path::new("site.toml"),
+        crate::platform::process::page_size(),
+    )?;
+    let mut config = parse_config(toml_val, site_dir)?;
+    config.limits = limits;
+    Ok(config)
+}
+
 /// The path a setting that names a secret, key or certificate holds, which
 /// must be absolute.
 ///

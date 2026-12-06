@@ -1,0 +1,5 @@
+GET /index.html?page=1 HTTP/1.1
+Host: example.com
+User-Agent: curl/8.0
+Accept: */*
+

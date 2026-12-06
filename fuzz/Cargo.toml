@@ -1,0 +1,138 @@
+[package]
+name = "m6-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# The fuzz targets are their own workspace, not a member of the root one. The
+# root workspace's `cargo build --workspace` runs on stable and must never
+# compile libFuzzer targets, which need a nightly toolchain with
+# `-Z sanitizer=fuzzer`. This opt-out keeps the two toolchains apart the same
+# way `examples/` keeps its own lock file and target directory.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+# The parsers under test. Every target links this union once; a target that
+# does not import a crate pays nothing beyond the shared build, and a single
+# dependency graph means one lock file and one instrumentation pass.
+m6-core    = { path = "../m6-core", default-features = false }
+m6-auth    = { path = "../m6-auth", default-features = false }
+m6-redirect = { path = "../m6-redirect" }
+m6-http    = { path = "../m6-http" }
+
+# quiche, the same fork and revision m6-http pins, for the HTTP/3 frame and
+# QPACK targets. The `fuzzing` feature is quiche's own "deterministic
+# behaviour" flag and is what quiche's own fuzz targets build with.
+quiche     = { git = "https://github.com/mgrosvenor/quiche", rev = "efff6235", features = ["fuzzing", "internal"] }
+
+# The Markdown and template engines, at the same versions m6-md and m6-core
+# use. comrak's `shortcodes` feature is the one m6-md enables.
+comrak     = { version = "0.21", default-features = false, features = ["shortcodes"] }
+tera       = "1"
+
+# Debug assertions stay on and overflow checks stay on: a fuzz target that
+# finds a `debug_assert!` violation or an integer wrap is finding a defect,
+# and the root workspace's release profile makes the same choice for the same
+# reason (CHANGELOG.md F-005).
+[profile.release]
+opt-level = 3
+debug = true
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "h1_request"
+path = "fuzz_targets/h1_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_frame"
+path = "fuzz_targets/h2_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h2_hpack"
+path = "fuzz_targets/h2_hpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_frame"
+path = "fuzz_targets/h3_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "h3_qpack"
+path = "fuzz_targets/h3_qpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "path_query"
+path = "fuzz_targets/path_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redirect_rules"
+path = "fuzz_targets/redirect_rules.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_claims"
+path = "fuzz_targets/auth_claims.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jwt_decode"
+path = "fuzz_targets/jwt_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookie"
+path = "fuzz_targets/cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_toml"
+path = "fuzz_targets/config_toml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown"
+path = "fuzz_targets/markdown.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "template"
+path = "fuzz_targets/template.rs"
+test = false
+doc = false
+bench = false
