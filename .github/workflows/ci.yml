@@ -32,6 +32,12 @@ on:
   push:
     branches: [main, develop]
     tags: ['v*']
+  # The TLS attack suites run weekly in addition to the tag-triggered run, so
+  # a defect in the TLS layer is caught on a clock even when no release is cut.
+  # Security suites earn a schedule because a clean run is the evidence that
+  # nothing changed, not a fact that can be assumed after one green tag build.
+  schedule:
+    - cron: '13 3 * * 1'
   # Manual, for re-running against a branch without opening a pull request.
   workflow_dispatch:
 
@@ -561,6 +567,62 @@ jobs:
           cargo build --workspace --bins --profile release-asserts
           cargo test -p m6-http --lib --profile release-asserts http2
           M6_BIN_DIR="$PWD/target/release-asserts" ./tools/conformance.sh h2
+
+  # TLS attack suites, run against a running m6-http (rustls) on a loopback
+  # edge. This is the third-party TLS layer: tlsfuzzer's attack scripts and
+  # TLS-Anvil's RFC 8446 (TLS 1.3) and RFC 5246 (TLS 1.2) server suite, the
+  # same independence argument as h2spec/h3spec above. It is not part of the
+  # pull-request build: the full TLS-Anvil suite is combinatorial and takes
+  # long enough that it runs on a schedule and on release tags, not on every
+  # push.
+  #
+  # The floors live in tools/tls-attack-suites.expected, the same mechanism as
+  # conformance-scores.txt: a run below a floor fails, a run above it asks for
+  # --update. The harness refuses to run if a tool is absent, so a missing
+  # tester is a failure and never a skip.
+  tls-attack-suites:
+    name: TLS attack suites
+    if: github.event_name == 'schedule' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # tlsfuzzer is a git checkout, not a pip package: the scripts run with
+      # PYTHONPATH pointed at it. The commit and the tlslite-ng version are
+      # pinned so a suite result is reproducible. The two dependencies live in
+      # a venv, which is what TLSFUZZER_PYTHON points the harness at.
+      - name: Install tlsfuzzer
+        run: |
+          git clone --quiet https://github.com/tlsfuzzer/tlsfuzzer.git /tmp/tlsfuzzer
+          git -C /tmp/tlsfuzzer checkout --quiet 51aad6e9ae42f5b045fa9b76129fe0746631784d
+          python3 -m venv /tmp/tlsfuzzer-venv
+          /tmp/tlsfuzzer-venv/bin/pip install --quiet 'tlslite-ng==0.9.0b2' ecdsa
+          echo "TLSFUZZER_DIR=/tmp/tlsfuzzer" >> "$GITHUB_ENV"
+          echo "TLSFUZZER_PYTHON=/tmp/tlsfuzzer-venv/bin/python" >> "$GITHUB_ENV"
+
+      # TLS-Anvil ships as the official x86_64 container, and the runner is
+      # x86_64. The harness runs it with --network host so the container reaches
+      # the loopback edge on the runner's own 127.0.0.1.
+      - name: Pull TLS-Anvil
+        run: |
+          docker pull ghcr.io/tls-attacker/tlsanvil:latest
+          echo "TLSANVIL_IMAGE=ghcr.io/tls-attacker/tlsanvil:latest" >> "$GITHUB_ENV"
+
+      - name: Build the server under test
+        run: cargo build -p m6-http -p m6-file --bins
+
+      - name: Run the suites
+        run: |
+          # m6-http pins its memory at start, and the runner account's
+          # RLIMIT_MEMLOCK is 8 MiB; the edge the harness starts needs the same
+          # raise as every other job that starts m6-http.
+          sudo prlimit --pid $$ --memlock=unlimited:unlimited
+          ./tools/tls-attack-suites.sh
 
   dependencies:
     name: advisories, licences, duplicates
