@@ -1,19 +1,21 @@
 # TLS-Anvil failure classification
 
-This file sorts every TLS-Anvil server-mode failure measured on the x86 build
-host at b455e88b (the fatal-alert fix) into two classes. The run is in
-`/coord/queue/tls-anvil-2026-12-07/`: 452 templates, 9 fully failed, 26
-partially failed. 35 templates failed at least one case.
+This file sorts every TLS-Anvil server-mode failure into two classes: class
+(a), a deliberate rustls or m6 choice, and class (b), a defect in m6-http code.
+The numbers are the run measured natively on the x86 build host at a63ea79b:
+452 templates, 7 fully failed, 1 partially failed, 223 disabled. 8 templates
+fail at least one case, and the floor next to this file records 445 of 452.
 
-Class (a) is a deliberate rustls or m6 choice. Class (b) is a defect in m6-http
-code. One class (b) defect is fixed here: m6-http sent the fatal alert a failed
-handshake owes but left the socket open. The other class (b) item, a missing
-close_notify on teardown, is recorded with its fix direction and is not fixed
-in this commit.
+Two class (b) defects were found and fixed in this batch. The first left the
+socket open after a refused first handshake flight. The second dropped the
+connection without close_notify on a graceful teardown. Two more class (b)
+templates remain: a second message sent during the handshake is answered with
+the fatal alert but the socket stays open. Six class (a) templates are rustls
+upstream behaviour that m6-http code cannot change.
 
-Table 1 is the 27 templates the close-after-alert fix addresses. Table 2 is the
-two close_notify templates. Table 3 is the six rustls upstream behaviours that
-m6-http code cannot change.
+Table 1 is the 25 first-flight refusals the close-after-alert fix addresses.
+Table 2 is the two close_notify templates. Table 3 is the two second-message
+handshake templates that remain. Table 4 is the six rustls upstream behaviours.
 
 ## Table 1: fatal alert sent, socket left open (class b, fixed)
 
@@ -50,29 +52,42 @@ when the eager pump fails.
 | 23 | lengthfield.extensions.ECPointFormatExtension.pointFormatExtensionLength | none | a point format extension with a modified length is rejected |
 | 24 | lengthfield.extensions.RenegotiationExtension.renegotiationExtensionLengthTLS12 | none | a renegotiation extension with a modified length is rejected |
 | 25 | lengthfield.extensions.SignatureAndHashAlgorithmsExtension.signatureAndHashAlgorithmsExtensionLengthTLS13 | none | a signature and hash algorithms extension with a modified length is rejected |
-| 26 | tls12.statemachine.StateMachine.beginWithFinished | none | a handshake that begins with Finished is rejected |
-| 27 | tls12.statemachine.StateMachine.secondClientHello | none | a second ClientHello during the handshake is rejected |
 
-Each of these sends a ClientHello or a message that rustls correctly rejects
-with a fatal alert. The alert now goes out, and the connection now closes in
-the same turn. The fix is in `m6-http/src/http11.rs` `accept_on`, and the
-regression test is `m6-http/tests/tls_fatal_alert.rs`
+Each of these sends a ClientHello that rustls rejects with a fatal alert. The
+alert now goes out, and the connection now closes in the same turn. The fix is
+in `m6-http/src/http11.rs` `accept_on`, and the regression test is
+`m6-http/tests/tls_fatal_alert.rs`
 `a_failed_handshake_closes_after_its_fatal_alert`.
 
-## Table 2: no close_notify on teardown (class b, not fixed)
+## Table 2: no close_notify on teardown (class b, fixed)
 
-m6-http drops the TCP connection without sending close_notify, and it does not
-close when the peer sends close_notify first. rustls has `send_close_notify`,
-so this is fixable in m6-http. It is not fixed here because a correct fix has
-to touch every graceful teardown path, including the latency-sensitive request
-path, and must not send close_notify after a fatal alert.
+m6-http dropped the TCP connection without close_notify, and it did not close
+when the peer sent close_notify first. The teardown path now calls rustls's
+`send_close_notify` and drains the bytes with a bounded, non-blocking write,
+and a peer's close_notify is read as end-of-stream and answered. After a fatal
+alert from either side the socket drops alone, with no close_notify, per RFC
+8446 section 6.2.
 
-| # | test class.method | RFC | what it checks | fix direction |
+| # | test class.method | RFC | what it checks | the fix |
 |---|---|---|---|---|
-| 28 | tls12.rfc5246.AlertProtocol.closeNotify | 5246 7.2.1 | the server sends close_notify and closes after the peer's | call `ServerConnection::send_close_notify` (no-op after a fatal alert) and flush in `m6-http/src/http11.rs` `close_one`; treat `reader().peer_has_closed()` as EOF in the read paths |
-| 29 | tls13.rfc8446.AlertProtocol.sendsCloseNotify | 8446 6 | the server sends close_notify before closing its write side | same as 28 |
+| 26 | tls12.rfc5246.AlertProtocol.closeNotify | 5246 7.2.1 | the server sends close_notify and closes after the peer's | `close_one` in `m6-http/src/http11.rs` calls `send_close_notify` and flushes before the FIN, and the h1 and h2 read paths treat a TLS reader EOF as end-of-stream |
+| 27 | tls13.rfc8446.AlertProtocol.sendsCloseNotify | 8446 6 | the server sends close_notify before closing its write side | same as 26 |
 
-## Table 3: rustls upstream behaviour (class a)
+## Table 3: a second message during the handshake (class b, still failing)
+
+These two tests send a valid ClientHello and then a second message the
+handshake state machine forbids: a Finished as the next message, or a second
+ClientHello. rustls raises and flushes the fatal alert, but the socket stays
+open. The close-after-alert fix in Table 1 covers a refusal of the first flight
+in the accept turn. A refusal raised on a later handshake turn still leaves the
+socket open, so these two remain.
+
+| # | test class.method | RFC | what it checks | result |
+|---|---|---|---|---|
+| 28 | tls12.statemachine.StateMachine.beginWithFinished | none | a handshake that begins with Finished is rejected | fully failed |
+| 29 | tls12.statemachine.StateMachine.secondClientHello | none | a second ClientHello during the handshake is rejected | one of eight cases failed, the rest pass |
+
+## Table 4: rustls upstream behaviour (class a)
 
 These six failures are in rustls 0.23, not in m6-http code. m6-http builds a
 default `rustls::ServerConfig` and changes nothing these tests exercise, so
