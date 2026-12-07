@@ -14,12 +14,19 @@ name = "m6_auth"
 # bcrypt's lowest cost. Enabled only from the fixture crates' dev-dependencies,
 # so a production build cannot hash below BCRYPT_COST.
 testkit = []
+# The WebAuthn ceremony, on by default. Off, the crate holds the same JWT,
+# password and passkey-storage code without linking `webauthn-rs` and its
+# OpenSSL dependency, the way m6-core gates templating and minification.
+# A consumer that never runs the ceremony, such as a fuzz target or a service
+# that only checks tokens, takes the crate with `default-features = false`.
+default = ["webauthn"]
+webauthn = ["dep:webauthn-rs"]
 
 [dependencies]
 m6-core      = { path = "../m6-core", default-features = false, features = ["sqlite"] }
 rusqlite     = { version = "0.41", features = ["bundled"] }
 bcrypt       = "0.15"
-webauthn-rs  = "0.5.2"
+webauthn-rs  = { version = "0.5.2", optional = true }
 serde        = { version = "1", features = ["derive"] }
 serde_json   = "1"
 uuid         = { version = "1", features = ["v4"] }

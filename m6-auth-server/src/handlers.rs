@@ -1125,10 +1125,10 @@ fn handle_password(
     if new_password.chars().count() < state.min_password_length as usize {
         return Ok(password_failure(state, "too_short", &next));
     }
-    if new_password != new_password_confirm {
+    if !m6_core::constant_time::eq_str(new_password, new_password_confirm) {
         return Ok(password_failure(state, "mismatch", &next));
     }
-    if new_password == current_password {
+    if m6_core::constant_time::eq_str(new_password, current_password) {
         return Ok(password_failure(state, "same_as_current", &next));
     }
 

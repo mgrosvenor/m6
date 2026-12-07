@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<head><title>{{ title }}</title></head>
+<body>
+  {% for item in items %}
+  <p>{{ item }}</p>
+  {% endfor %}
+  {% if title %}
+  <h1>{{ title | upper }}</h1>
+  {% endif %}
+</body>
+</html>

@@ -1,0 +1,66 @@
+name: Fuzz
+
+# libFuzzer over the parsing entry points, one target each (fuzz/README.md
+# table 1). A
+# pull request gets a 60-second smoke run per target so a newly introduced
+# crash fails the build fast. The scheduled run gives every target ten minutes
+# and is the long run.
+#
+# Every target must run: a target that is skipped, or that fails to build, is a
+# failure. There is no "allow this one to be missing" list to rot.
+
+on:
+  pull_request:
+    branches: [develop]
+  push:
+    branches: [develop]
+  schedule:
+    - cron: '23 5 * * 0'
+  workflow_dispatch:
+
+# One run per ref, as in ci.yml. A newer push replaces a run that is already
+# superseded, so a schedule never queues up behind a push.
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: libFuzzer
+    runs-on: ubuntu-latest
+    # Ten minutes per target over fourteen targets is about 2h20m. The default
+    # six-hour limit would hide a hung target for hours, so the ceiling is set
+    # just above the scheduled run's budget.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Build every fuzz target
+        working-directory: fuzz
+        run: cargo +nightly fuzz build
+
+      - name: Run every fuzz target
+        working-directory: fuzz
+        env:
+          # A pull request or a push gets a smoke run; a scheduled run is the
+          # long run. `-timeout` bounds one input so a hang is reported rather
+          # than holding the job.
+          MAX_TOTAL_TIME: ${{ github.event_name == 'schedule' && '600' || '60' }}
+        run: |
+          for t in $(cargo +nightly fuzz list); do
+            echo "=== $t ==="
+            cargo +nightly fuzz run "$t" -- -max_total_time="$MAX_TOTAL_TIME" -timeout=60 -print_final_stats=1
+          done

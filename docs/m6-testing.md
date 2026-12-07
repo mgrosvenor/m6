@@ -1,8 +1,9 @@
 # Testing m6
 
 Four layers check m6, and each layer has a different judge.
-Section 1 names the four, section 2 gives the commands, section 3 describes the shared test harness, section 4 covers the conformance testers, section 5 lists the integration suites, and section 6 shows the end-to-end run.
-Section 7 states what a green run covers.
+Section 1 names the four, section 2 gives the commands, section 3 describes the shared test harness, and section 4 covers the conformance testers.
+Sections 5, 6 and 7 add the TLS attack suites, the fuzz targets and the constant-time timing checks.
+Section 8 lists the integration suites, section 9 shows the end-to-end run, and section 10 states what a green run covers.
 
 ## Contents
 
@@ -10,9 +11,12 @@ Section 7 states what a green run covers.
 2. [Running the checks](#2-running-the-checks)
 3. [The shared harness](#3-the-shared-harness)
 4. [Conformance: h1spec, h2spec and h3spec](#4-conformance-h1spec-h2spec-and-h3spec)
-5. [Where the tests are](#5-where-the-tests-are)
-6. [End to end](#6-end-to-end)
-7. [Summary](#7-summary)
+5. [TLS attack suites](#5-tls-attack-suites)
+6. [Fuzzing](#6-fuzzing)
+7. [Constant-time comparison](#7-constant-time-comparison)
+8. [Where the tests are](#8-where-the-tests-are)
+9. [End to end](#9-end-to-end)
+10. [Summary](#10-summary)
 
 ## 1. The four layers
 
@@ -212,9 +216,78 @@ M6_BIN_DIR="$PWD/target/release-asserts" ./tools/conformance.sh h2
 
 The scan catches a known mutating call, and the profile run catches whatever the scan's list misses.
 
-## 5. Where the tests are
+## 5. TLS attack suites
 
-Table 6 gives a selection of the integration suites, by crate.
+HTTP conformance in Section 4 cannot see the TLS layer, so two independent attack and conformance suites point at the same loopback edge.
+`tools/tls-attack-suites.sh` runs them, and `tools/tls-attack-suites.expected` holds the floor for each invocation.
+Table 6 gives the two suites.
+
+| suite | source | covers | how it runs |
+|---|---|---|---|
+| tlsfuzzer | `github.com/tlsfuzzer/tlsfuzzer` | TLS 1.2 and TLS 1.3 attack scripts | a pinned checkout, run with `PYTHONPATH` |
+| TLS-Anvil | `github.com/tls-attacker/TLS-Anvil` | RFC 8446 (TLS 1.3) and RFC 5246 (TLS 1.2), server mode | the official x86_64 container |
+
+**Table 6: the two TLS attack suites, what each covers, and how each runs.**
+Both are independent implementations, the same argument as h2spec and h3spec in Section 4.
+
+The floors use the same mechanism as `tools/conformance-scores.txt`.
+A run below its floor fails, and a run above it asks for the floor to be raised with `--update` in the commit that earned it.
+A floor of 0 means the invocation is expected to fail every case, and the reason is recorded in `tools/tls-attack-suites.expected`, so a future rustls or tlsfuzzer change that makes one case pass is read as an improvement.
+`tools/tls-attack-suites.failures.md` classifies every TLS-Anvil server-mode failure as a deliberate rustls or m6 setting or as a defect.
+
+These suites run on the x86 build host, the same machine `tools/build-host-tests.sh` uses, and they do not run in the development VM.
+TLS-Anvil hangs under the VM's x86 emulation, so the recorded floors are measured natively on the build host.
+The `tls-attack-suites` job in `.github/workflows/ci.yml` runs the suites on a schedule and on release tags.
+
+## 6. Fuzzing
+
+The workspace's parsing entry points that a remote peer or an on-disk file reaches each have a libFuzzer target, because a remote peer or an on-disk file controls every byte a parser reads, and a panic in a parser is a remote kill.
+The targets live in the `fuzz/` workspace, its own workspace so the root stable build never compiles them.
+Table 7 lists the 14 targets and the entry point each drives.
+
+| target | crate | entry point | what parses |
+|---|---|---|---|
+| `h1_request` | m6-core | `h1::parse_request` | HTTP/1 request line, headers, chunked body |
+| `h2_frame` | m6-http | `http2::parse_frames` | HTTP/2 frame header, length and shape checks |
+| `h2_hpack` | m6-http | `http2::hpack_roundtrip` | HTTP/2 HPACK header blocks (validate, then decode) |
+| `h3_frame` | quiche | `h3::frame::Frame::from_bytes` | HTTP/3 frame payloads |
+| `h3_qpack` | quiche | `h3::qpack::Decoder::decode` | HTTP/3 QPACK header blocks |
+| `path_query` | m6-core | `request::{parse_query_string, parse_form_body, url_decode}`, `path::validate_path_param` | query strings, form bodies, path parameters |
+| `redirect_rules` | m6-redirect | `rules::Rules::parse` | the redirect list JSON |
+| `auth_claims` | m6-core | `request::parse_auth_claims` | the `X-Auth-Claims` header |
+| `jwt_decode` | m6-auth | `jwt::JwtEngine::{decode_access, decode_session}` | auth token headers and claims |
+| `cookie` | m6-core | `request::{parse_cookies, cookie}` | the `Cookie` header |
+| `config_toml` | m6-core | `config::parse_site_toml` | the `site.toml` config format |
+| `markdown` | comrak | `markdown_to_html` | Markdown, with m6-md's options |
+| `template` | tera | `Tera::add_raw_template` then `render` | templates, with m6-core's autoescaping |
+| `multipart` | m6-core | `multipart::parse_upload` | the multipart/form-data upload body |
+
+**Table 7: the fuzz targets and the entry point each drives.**
+HTTP/3 frames and QPACK are parsed by the vendored quiche fork, so those two targets drive quiche's own parsers.
+
+`cargo fuzz` needs a nightly toolchain with `rust-src`, and a target runs with `cargo +nightly fuzz run <target>`.
+A crash lands in `fuzz/artifacts/<target>/`, and the fix order is a regression test first, then the fix, then the target again, so a crash fixed without a regression test is not fixed.
+The `fuzz` job in `.github/workflows/fuzz.yml` runs every target for 60 seconds on each pull request and for 10 minutes on a schedule.
+A target that fails to build, or one the job skips, fails the job, so there is no list of targets that are allowed to rot.
+
+## 7. Constant-time comparison
+
+A secret comparison must not branch on the byte being compared, because its time then reveals how many leading bytes matched.
+`m6_core::constant_time` provides `eq` and `eq_str`, and every comparison m6 owns over secret bytes goes through them.
+Three tests prove the comparison.
+
+- `m6-core/tests/secret_comparisons.rs` reads every workspace `src` file and fails on a plain `==` or `!=` over a secret-named value.
+- `m6-core/tests/constant_time_dudect.rs` measures `eq` under equal inputs and inputs that differ in one byte, with Welch's t-test as the statistic, and fails when the two timing distributions differ.
+- `m6-auth-server/tests/login_timing.rs` measures a login for an unknown username against a login for a wrong password and fails when the two distributions differ.
+
+The timing tests are `#[ignore]`, because they measure wall-clock time and need the machine to themselves.
+`tools/build-host-tests.sh` runs them alone in release mode, one test at a time, after the performance check and under the same rule that the host has nothing else running.
+They are not in CI: on a shared runner the t-test flagged two classes whose mean times were identical to 0.1 ns, because it measured the runner.
+These three checks, with the audit test, close the timing side of a secret comparison.
+
+## 8. Where the tests are
+
+Table 8 gives a selection of the integration suites, by crate.
 A behaviour in the table traces to the file that checks it, and each `tests/` directory holds more suites than the table lists.
 
 | crate | integration suites |
@@ -227,7 +300,7 @@ A behaviour in the table traces to the file that checks it, and each `tests/` di
 | m6-auth-cli | `integration.rs` |
 | m6-monitor | `lifecycle.rs`, `tunnel.rs`, `history.rs` |
 
-**Table 6: a selection of the integration suites, by crate.**
+**Table 8: a selection of the integration suites, by crate.**
 Unit tests are absent from the table because they sit in `src/` beside the code they cover.
 
 Each crate carries its fixtures under `<crate>/tests/fixtures/`.
@@ -235,7 +308,7 @@ m6-html's holds `site.toml`, `configs/`, `templates/`, `content/posts/`, `data/`
 m6-file's holds `site.toml`, `m6-file-test.conf`, `content/posts/` and `assets/`.
 m6-http's holds `site/site.toml` and `system.toml`, because m6-http takes both a site directory and a system config.
 
-## 6. End to end
+## 9. End to end
 
 The end-to-end suite is example 05 in `examples/05-cms`, and its `test.sh` checks the whole running stack.
 CI runs it on every pull request, and `tools/build-host-tests.sh` runs it on the build host.
@@ -244,27 +317,32 @@ CI runs it on every pull request, and `tools/build-host-tests.sh` runs it on the
 Every log line m6 writes is one JSON object (see [`m6-log.md`](m6-log.md)), so `journalctl -u m6-http -o cat | jq . > /dev/null` is a check on a service run under systemd.
 A log line that is not valid JSON is a line no log pipeline reads.
 
-## 7. Summary
+## 10. Summary
 
 A green run covers the layers that ran, and Section 1 says which those are.
 m6's own tests run anywhere, `m6-core::testkit` keeps them from failing for reasons outside the code, conformance needs the testers installed, and performance needs a quiet machine.
+The TLS attack suites need the x86 build host and fuzzing needs a nightly toolchain, so each of those runs in the CI job that provides what it needs.
+The timing checks need a quiet machine, so they run in `tools/build-host-tests.sh`.
 Table 5 applies before any hand run of a tester.
 
 The address and leak sanitisers run in `.github/workflows/sanitizer.yml`, on pushes to `develop`, on pull requests to it, and by hand (`workflow_dispatch`).
 Its workspace run does not enable four off-by-default m6-core features (`multipart`, `email`, `flash`, `csrf`), so the sanitisers do not instrument that code.
 
-Nothing in `check.sh`, `tools/build-host-tests.sh` or the CI workflows fuzzes the three hand-written protocol parsers.
+The `fuzz` job in `.github/workflows/fuzz.yml` fuzzes the parsing entry points Table 7 lists, and the `tls-attack-suites` job runs the check a shared pull request build cannot.
 
-Table 7 gives the documents that own what this one leaves out.
+Table 9 gives the documents that own what this one leaves out.
 Every number omitted here has a file responsible for it.
 
 | document | covers |
 |---|---|
 | `tools/conformance-scores.txt` | the recorded floors, and the argument behind the HTTP/3 number |
+| `tools/tls-attack-suites.expected` | the TLS attack-suite floors and the reason behind each |
+| `tools/tls-attack-suites.failures.md` | the classification of every TLS-Anvil failure |
+| `fuzz/README.md` | the fuzz targets and how to run them |
 | [`PERFORMANCE.md`](PERFORMANCE.md) | every performance number, how it was measured and on what |
 | [`BENCHMARKS.md`](BENCHMARKS.md) | the raw benchmark output behind those numbers |
 | [`../CONTRIBUTING.md`](../CONTRIBUTING.md) | what has to pass before a change merges |
 | [`m6-user-guide.md`](m6-user-guide.md) | the eleven examples, including example 05's end-to-end suite |
 
-**Table 7: further reading, and what each document covers.**
+**Table 9: further reading, and what each document covers.**
 The first two are the files a conformance or performance claim is checked against.

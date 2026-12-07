@@ -637,7 +637,7 @@ backend = "m6-auth-check"
 ```
 
 `m6-auth` carries `/auth/login`, `/auth/logout` and `/auth/refresh`, and `m6-auth-check` carries `POST /check`, which is what `[auth] backend` names.
-Every credential gate asks that check socket: a route `require` and a source node's `/genid`.
+Every credential gate asks that check socket: a route `require` and an origin's `PURGE` and `GET /m6/status`.
 m6-http probes the check backend once at start.
 A member that answers 404 to `POST /check` stops the start with exit 2, because that socket is not an auth server, and an unreachable member only warns so a node can start while its checker restarts.
 
@@ -824,21 +824,21 @@ tls_key  = "/tmp/m6/dev/dev-key.pem"
 [auth]
 backend = "m6-auth-check"
 
-[genid]
-read_require  = "role:genid-read"
-write_require = "role:genid-write"
+[registration]
+read_require  = "role:purge-read"
+write_require = "role:purge-write"
 
 [node]
 name = "dev"
 ```
 
-The `[genid]` table makes this node the source of a generation ID, and `dev.sh` gives m6-http the `STATE_DIRECTORY` it writes the ID into.
-The publisher and reader tokens come from `setup.sh`, and section 7.14 gives the commands that mint them.
+The `[registration]` table makes this node the origin, which owns the cache and answers `PURGE` and `GET /m6/status`.
+The publisher token comes from `setup.sh`, and section 7.14 gives the command that mints it.
 
 ### 6.3. `render-cms/Cargo.toml`
 
 `render-cms` is a Rust crate in the `examples/` workspace.
-Its manifest depends on m6-core by the relative path `../../../m6-core`, on `serde_json` for JSON, on `comrak` to render Markdown to *HTML* (HyperText Markup Language), on `base64` for the editor transport, and on `rustls` and `rustls-pemfile` for the TLS connection that carries `POST /genid`.
+Its manifest depends on m6-core by the relative path `../../../m6-core`, on `serde_json` for JSON, on `comrak` to render Markdown to *HTML* (HyperText Markup Language), on `base64` for the editor transport, and on `rustls` and `rustls-pemfile` for the TLS connection that carries the `PURGE` request.
 
 ```toml
 [package]
@@ -891,16 +891,16 @@ A publish moves a draft to the public blog in five steps.
 1. The editor saves a draft, and `POST /api/drafts` or `PATCH /api/drafts/{stem}` writes `content/drafts/{stem}.json`.
 2. The editor publishes, and `POST /api/publish/{stem}` reads that draft.
 3. render-cms renders the Markdown body to HTML, writes `content/posts/{stem}.json` and merges it into `data/posts.json`.
-4. render-cms posts `POST /genid` to m6-http with a token that carries the write claim.
-5. m6-http reloads every backend on a Unix socket, flushes its cache and advances the generation ID, then answers with the new ID.
+4. render-cms reloads m6-html with `POST /genid` on its Unix socket, then sends `PURGE /*` to m6-http with a token that carries the write claim.
+5. m6-http evicts every path from its own cache and from every registered cache, then answers with one entry per node.
    The next request for `/blog/{stem}` is a cache miss, m6-html renders the post from the updated index, and m6-http caches it.
 
-The renderer's `[genid]` block in `configs/render-cms.conf` names the publish URL and the token file, and the source's `[genid]` block in the system config names the read and write claims.
+The renderer's `[publish]` block in `configs/render-cms.conf` names the origin's URL and the token file, and the origin's `[registration]` block in the system config names the read and write claims.
 Section 7.14 gives both blocks.
 A publish adds no restart, because m6-http and every backend read their content again as part of the change sequence.
 
 Unpublishing reverses the flow.
-`POST /api/unpublish/{stem}` moves the post back to `content/drafts/{stem}.json` and rebuilds the index, then publishes a new generation the same way.
+`POST /api/unpublish/{stem}` moves the post back to `content/drafts/{stem}.json` and rebuilds the index, then publishes the same way.
 A post that came from Markdown survives every index rebuild, because `update_index` keeps the entries the CMS does not own.
 
 ### 6.6. Caching
@@ -911,7 +911,7 @@ The contact, `/login` and `/_errors` routes are marked `cache = "no-store"`.
 
 ### 6.7. `dev.sh` and `test.sh`
 
-`dev.sh` builds m6 and render-cms, writes the TLS keys, creates the admin user and the publisher and reader tokens, generates `data/posts.json`, and starts m6-http with a state directory for its generation ID.
+`dev.sh` builds m6 and render-cms, writes the TLS keys, creates the admin user and the publisher token, generates `data/posts.json`, and starts m6-http.
 The stack is m6-html, m6-file, m6-auth-server, render-cms and m6-http.
 
 `test.sh` checks the running stack over the wire.
@@ -1018,7 +1018,7 @@ Table 1 lists the settings, the file each sits in and the program that reads it.
 |---|---|---|
 | `secrets_file` | any renderer config | m6-core |
 | `[server] tls_cert`, `tls_key` | system config | m6-http |
-| `[genid] token_file` | system config of a cache node | m6-http |
+| `[publish] token_file` | renderer config | render-cms, render-admin |
 | `[storage] path` | m6-auth config | m6-auth-server and m6-auth-cli |
 | `[keys] private_key` | m6-auth config | m6-auth-server with the login side, and m6-auth-cli |
 | `[keys] public_key` | m6-auth config | m6-auth-server on both sides, and m6-auth-cli |
@@ -1084,7 +1084,7 @@ sockets = "/run/m6/m6-html*.sock"
 
 One unit per process, six in total.
 The five backend units (m6-html, m6-file, m6-auth-login, m6-auth-check, render-cms) follow one pattern and differ in `Description`, `ExecStart`, `ReadWritePaths`, `ReadOnlyPaths`, and for the two auth units `LoadCredential` and `StateDirectory`.
-m6-http's unit names the system config as its second argument, adds `AmbientCapabilities` to bind port 443, `StateDirectory` for the generation ID, and `LimitMEMLOCK=infinity` for the pinned heap.
+m6-http's unit names the system config as its second argument, adds `AmbientCapabilities` to bind port 443 and `LimitMEMLOCK=infinity` for the pinned heap.
 
 `/etc/systemd/system/m6-html.service`:
 
@@ -1346,8 +1346,6 @@ Group=m6
 RuntimeDirectory=m6
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
-StateDirectory=m6-http
-StateDirectoryMode=0700
 LimitMEMLOCK=infinity
 
 WorkingDirectory=/var/www/my-blog
@@ -1375,7 +1373,7 @@ WantedBy=multi-user.target
 ```
 
 `AmbientCapabilities=CAP_NET_BIND_SERVICE` lets the unprivileged `m6` user bind port 443.
-`StateDirectory=m6-http` creates `/var/lib/m6-http`, where a source node writes its generation ID as `genid`.
+m6-http keeps the origin's change counter in memory and writes no state file, so its unit needs no `StateDirectory=`.
 `LimitMEMLOCK=infinity` is required by the default `[server] lock_memory`: a finite soft `RLIMIT_MEMLOCK` stops the start with exit 2, and the error names `LimitMEMLOCK=infinity` and `ulimit -l unlimited`.
 `[server] lock_memory = false` runs unpinned.
 m6-http reads each pool's sockets once at start, so the backends' sockets must exist before it starts (`After=` orders the units), and a pool whose glob matches no socket exits 2.
@@ -1592,35 +1590,33 @@ journalctl -u m6-html -f
 
 ### 7.14. Publishing in production
 
-A publish is one `POST /genid` on the source node's m6-http, and the source reloads every backend on a Unix socket before it answers.
-The source's system config carries the `[genid]` table, which names the two claims:
+A publish is two steps: the publisher reloads the changed backend, then purges m6-http's cache.
+The origin's system config carries the `[registration]` table, which names the two claims:
 
 ```toml
-[genid]
-read_require  = "role:genid-read"
-write_require = "role:genid-write"
+[registration]
+read_require  = "role:purge-read"
+write_require = "role:purge-write"
 ```
 
-The claims follow the same rule as a route `require`, and the endpoint needs `[auth] backend` for the same reason.
-Both claims are set or neither, and a source with `[genid]` and no `StateDirectory=` exits 2, because it writes the ID to `$STATE_DIRECTORY/genid`.
-A source with no `[genid]` answers 404 on `/genid`.
+The claims follow the same rule as a route `require`, and the endpoints need `[auth] backend` for the same reason.
+Both claims are set or neither, and an origin with no claims answers no control endpoint.
+`PURGE` then answers 501 and `/m6/status` is a route miss.
 
-Mint one publisher token and one reader token:
+Mint one publisher token:
 
 ```bash
-openssl rand -hex 16 | m6-auth-cli /etc/m6/m6-auth.conf user add publisher --role genid-write --password-stdin
-openssl rand -hex 16 | m6-auth-cli /etc/m6/m6-auth.conf user add reader --role genid-read --password-stdin
+openssl rand -hex 16 | m6-auth-cli /etc/m6/m6-auth.conf user add publisher --role purge-write --password-stdin
 m6-auth-cli /etc/m6/m6-auth.conf token create publisher --name publish
-m6-auth-cli /etc/m6/m6-auth.conf token create reader --name read
 ```
 
 Each `token create` prints the token to stdout.
 Write it to the file its consumer's config names, and deliver that file with the unit's `LoadCredential` as section 7.2 describes.
-The CMS renderer's `[genid]` block names the publish URL and the write token, and a cache node's `[genid]` block names the upstream and the read token.
+The CMS renderer's `[publish]` block names the origin's URL and the write token.
 
-The endpoint accepts a loopback peer or an internal listener, so the caller runs on the node or reaches it over `[server] internal_binds`.
-It answers `200` with `{"genid":"<decimal>"}` and the same value in `M6-Genid`.
-Section 10 gives the cache node's block and the heartbeat.
+The endpoints accept a loopback peer or an internal listener, so the caller runs on the node or reaches it over `[server] internal_binds`.
+`PURGE` answers `200` with one entry per node saying whether the path was resident, and `GET /m6/status` answers `200` with the counter and the registered cache names.
+Section 10 gives the cache node's block and the control channel.
 
 Example 06 shows the same site running as six supervised units.
 Example 07 makes the development and production split explicit, with one `site.toml` and a system config per environment.
@@ -1675,7 +1671,7 @@ sockets = "/tmp/m6/render-cms-prod*.sock"
 # ... the public, auth and CMS routes as in Example 05
 ```
 
-The development system config `configs/system-dev.toml` holds the node name, bind address, certificate paths, check backend and generation claims:
+The development system config `configs/system-dev.toml` holds the node name, bind address, certificate paths, check backend and purge claims:
 
 ```toml
 [server]
@@ -1686,9 +1682,9 @@ tls_key  = "/tmp/m6/dev/dev-key.pem"
 [auth]
 backend = "m6-auth-check"
 
-[genid]
-read_require  = "role:genid-read"
-write_require = "role:genid-write"
+[registration]
+read_require  = "role:purge-read"
+write_require = "role:purge-write"
 
 [node]
 name = "dev"
@@ -1703,9 +1699,9 @@ A key in the file that does not own it stops m6-http at start with exit 2, and t
 ### 8.2. Dev script
 
 Build the renderer first with `cargo build --release -p render-cms-prod`.
-Then `dev.sh` runs `setup.sh` for the certificate, auth keys, admin user, editors group and the publisher and reader tokens, runs `m6-md` over `content/posts/`, and starts the pre-built stack.
+Then `dev.sh` runs `setup.sh` for the certificate, auth keys, admin user and editors group, mints the publisher token with `dev-token.sh`, runs `m6-md` over `content/posts/`, and starts the pre-built stack.
 It sets `M6_SOCKET_OVERRIDE` for each backend so the sockets land in `/tmp/m6/`, where `site.toml` names them.
-It also gives m6-http a `STATE_DIRECTORY`, because the source writes its generation ID there.
+The origin keeps its change counter in memory, so m6-http needs no state directory.
 It starts m6-http last with the dev system config:
 
 ```sh
@@ -1751,9 +1747,9 @@ tls_key  = "/run/credentials/m6-http.service/tls-key.pem"
 [auth]
 backend = "m6-auth-check"
 
-[genid]
-read_require  = "role:genid-read"
-write_require = "role:genid-write"
+[registration]
+read_require  = "role:purge-read"
+write_require = "role:purge-write"
 
 [node]
 name = "origin"
@@ -1842,7 +1838,7 @@ The site directory, the routes and the backends are identical in both environmen
 m6-http /var/www/my-blog /etc/m6/my-blog.toml --dump-config
 ```
 
-The output shows the `[server]`, `[auth]`, `[genid]` and `[node]` values from the system config and everything else from `site.toml`.
+The output shows the `[server]`, `[auth]`, `[registration]` and `[node]` values from the system config and everything else from `site.toml`.
 Section 8.1 gives the rule.
 
 ### 8.8. Common mistakes
@@ -1902,7 +1898,7 @@ The route is marked uncacheable.
 
 Example 09 is a multi-node deployment: one origin runs the full stack, and cache nodes around it run m6-http in pure proxy mode.
 A private *WireGuard* mesh connects the nodes.
-The origin owns the site generation ID, and cache invalidation reaches every cache node when a publish advances it.
+The origin owns the cache and the change counter, and a purge reaches every cache node over the control channel.
 
 ```bash
 cd examples/09-global-deployment
@@ -1914,22 +1910,20 @@ Each cache node runs only m6-http, pointing at the origin over the mesh, and cac
 `setup-origin.sh <domain> <admin-email>` provisions the origin and `setup-cache-node.sh <node> <domain> <wg-config>` provisions a cache node.
 Each installs a system config from `configs/`, the WireGuard interface from `wireguard/` and the systemd unit from `systemd/`.
 
-A cache node follows the origin when its system config carries a `[genid]` table:
+A cache node follows the origin when its system config carries a `[registration]` table:
 
 ```toml
-[genid]
-upstream       = "origin"
-token_file     = "/run/credentials/m6-http.service/genid-read"
-heartbeat_secs = 10
+[registration]
+origin = "10.0.0.1:81"
 ```
 
-`upstream` names the `[[backend]]` with a `url`, and `heartbeat_secs` defaults to 10.
-A cache node without a `[genid]` table does not follow the origin, so a publish does not flush it.
-[`m6-http.md`](m6-http.md) section 8.3 gives the heartbeat and the flush.
+`origin` names the origin's control-channel listener, `[server] registration_bind` on the origin.
+A cache node without a `[registration]` table does not follow the origin, so a purge does not flush it.
+[`m6-http.md`](m6-http.md) section 8.2 gives the control channel and section 8.3 the change counter.
 
-A publish is one `POST /genid` on the origin with a token carrying the write claim, and each cache node learns the new ID from its next heartbeat.
+A publish is one `PURGE` on the origin with a token carrying the write claim, and each registered cache learns of it over its open control connection.
 The deploy tells the origin and no cache node.
-Section 7.14 gives the source's `[genid]` block and the publisher and reader tokens.
+Section 7.14 gives the origin's `[registration]` block and the publisher token.
 
 `deploy.sh` reads the node addresses from `deploy.toml`.
 Copy `deploy.toml.example` to `deploy.toml` and fill in your SSH targets, and `site-gitignore` keeps `deploy.toml` out of version control.
@@ -2067,7 +2061,7 @@ Take from it that the first twelve manage the dashboard tabs, and the last five 
 | `GET` | `/api/admin/logs` | Last N log lines |
 | `GET` | `/api/admin/config` | site.toml as a JSON object |
 | `PUT` | `/api/admin/config` | Write site.toml from a JSON object |
-| `POST` | `/api/admin/publish` | `POST /genid` on m6-http: advances the site generation and refreshes every backend |
+| `POST` | `/api/admin/publish` | `PURGE /*` on m6-http: empties the cache on the origin and every registered cache |
 | `POST` | `/api/admin/cache/flush` | A second name for publish |
 | `POST` | `/api/admin/services/{name}/restart` | Send SIGTERM to a service via its PID file |
 | `GET` | `/api/admin/backends` | Backend topology and the system config bind |
@@ -2112,16 +2106,16 @@ pid_file = "/tmp/m6/m6-http-admin.pid"
 name     = "render-admin"
 pid_file = "/tmp/m6/render-admin.pid"
 
-[genid]
-url        = "https://localhost:8444/genid"
+[publish]
+url        = "https://localhost:8444"
 connect    = "127.0.0.1:8444"
-token_file = "/tmp/m6/11-admin-dashboard/genid-write.token"
+token_file = "/tmp/m6/11-admin-dashboard/purge-write.token"
 timeout_ms = 10000
 ```
 
 `system_toml` names the system config whose `[server] bind` supplies the bench targets.
 The `[[services]]` list names the processes the restart endpoint can signal.
-The `[genid]` table names the publish URL, the address to connect to and the write token file that `setup.sh` writes, and a missing or empty token file stops render-admin at start.
+The `[publish]` table names the origin's URL, the address to connect to and the write token file that `setup.sh` writes, and a missing or empty token file stops render-admin at start.
 
 ### 12.4. Tests
 

@@ -1181,7 +1181,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.5",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "m6-auth"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "bcrypt",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "m6-auth-cli"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "m6-auth",
@@ -2737,7 +2737,7 @@ dependencies = [
 
 [[package]]
 name = "m6-auth-server"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2757,7 +2757,7 @@ dependencies = [
 
 [[package]]
 name = "m6-core"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "aho-corasick 1.1.5",
  "anyhow",
@@ -2799,6 +2799,7 @@ dependencies = [
  "sha2",
  "slug",
  "socket2",
+ "subtle",
  "syn 2.0.119",
  "tempfile",
  "tera",
@@ -2810,18 +2811,18 @@ dependencies = [
 
 [[package]]
 name = "m6-example-rust-m6core"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "m6-core",
 ]
 
 [[package]]
 name = "m6-example-rust-plain"
-version = "1.20.0"
+version = "1.20.1"
 
 [[package]]
 name = "m6-file"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "criterion",
@@ -2837,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "m6-html"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "brotli 6.0.0",
@@ -2849,7 +2850,7 @@ dependencies = [
 
 [[package]]
 name = "m6-http"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "ahash 0.8.12",
  "anyhow",
@@ -2888,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "m6-log"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "criterion",
  "itoa",
@@ -2901,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "m6-md"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "comrak",
@@ -2915,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "m6-monitor"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "m6-core",
@@ -2930,7 +2931,7 @@ dependencies = [
 
 [[package]]
 name = "m6-platform"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "libc",
  "libproc",
@@ -2949,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "m6-redirect"
-version = "1.20.0"
+version = "1.20.1"
 dependencies = [
  "anyhow",
  "m6-core",
@@ -4730,9 +4731,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
