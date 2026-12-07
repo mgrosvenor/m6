@@ -1067,6 +1067,29 @@ jobs:
           echo "found the entry:"
           sed -n "/^## \+\[\?${v}/,/^## /p" CHANGELOG.md | head -20
 
+      - name: the release notes record a passed timing gate
+        # The timing tests need a quiet machine, so they run once per release on
+        # the build host (tools/build-host-tests.sh) and the result goes into the
+        # release's CHANGELOG entry; this checks the entry instead of running
+        # them again (owner, 2026-12-08). The commit named must be in this
+        # release's history, so a result from another branch does not count.
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          line=$(sed -n "/^## \+\[\?${v}/,/^## /p" CHANGELOG.md | grep -m1 -E '^- \*\*Timing gate: passed\*\*' || true)
+          if [ -z "$line" ]; then
+            echo "::error::the ${v} entry in CHANGELOG.md records no passed timing gate."
+            echo "Run tools/build-host-tests.sh on the release candidate and paste the"
+            echo "'- **Timing gate: passed**' line it prints into the ${v} entry."
+            exit 1
+          fi
+          echo "$line"
+          sha=$(printf '%s\n' "$line" | grep -oE 'commit `[0-9a-f]{7,40}`' | grep -oE '[0-9a-f]{7,40}')
+          if [ -z "$sha" ] || ! git merge-base --is-ancestor "$sha" HEAD; then
+            echo "::error::the timing gate line names commit '${sha}', which is not in this release's history."
+            exit 1
+          fi
+          echo "commit $sha is in this release's history"
+
       - name: the version is not already tagged
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)

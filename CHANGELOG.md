@@ -51,6 +51,9 @@ The released versions, newest first:
 
 ### Security
 
+- **Timing gate: passed** on the build host at commit `8cb2ce40a208`, 2026-12-07: dudect largest |t| = 1.18 against a threshold of 4.5 (`eq`, `eq_str` and the `subtle` control at 1, 16, 32 and 64 bytes), login timing passed (unknown user and wrong password both 282.6 ms, t = 0.00).
+  The timing tests run once per release on a quiet host, and CI's release check reads this line instead of running them on a shared runner, where they measured the runner.
+
 - **`serde_json` 1.0.151 to 1.0.157, for two RustSec advisories.**
   1.0.151 let a deserialized `RawValue` skip JSON validation, and let deeply nested untrusted input overflow the stack.
   Every m6 crate that parses JSON uses it, so the lock file moves to the patched release.

@@ -671,6 +671,13 @@ pf=$(num_after PERF_STATUS "$LOG"); pf="${pf:-?}"
 tm=$(num_after TIMING_STATUS "$LOG"); tm="${tm:-?}"
 [[ "$tm" == "0" ]] || { echo "${RED}   timing check failed (dudect, login timing)${RESET}" >&2
                         sed -n '/^### timing/,$p' "$LOG" >&2; FAILED=1; }
+# The release notes carry the timing result, and CI's changelog job checks it
+# there instead of running the tests again: print the line to paste.
+if [[ "$tm" == "0" ]]; then
+    tmax=$(sed -n '/^### timing/,$p' "$LOG" | grep -oE 't = -?[0-9.]+' | awk '{v=$3; if (v<0) v=-v; if (v>m) m=v} END{printf "%.2f", m}')
+    echo "    for the release's CHANGELOG entry:"
+    echo "    - **Timing gate: passed** on $BUILD_HOST at commit \`$(git -C "$ROOT" rev-parse --short=12 HEAD)\`, $(date -u +%Y-%m-%d): dudect largest |t| = $tmax against a threshold of 4.5, login timing passed."
+fi
 [[ "$failed" == "0" && "$passed" -gt 0 ]] || {
     echo "${RED}   m6: $passed passed, $failed failed${RESET}" >&2
     sed -n '/^### failure detail/,$p' "$LOG" >&2; FAILED=1; }
