@@ -21,7 +21,10 @@ libfuzzer-sys = "0.4"
 # The parsers under test. Every target links this union once; a target that
 # does not import a crate pays nothing beyond the shared build, and a single
 # dependency graph means one lock file and one instrumentation pass.
-m6-core    = { path = "../m6-core", default-features = false }
+# `multipart` is on so the multipart target compiles the upload parser, which
+# is off by default in m6-core. The other default features stay off, because
+# no target drives a template or a minifier.
+m6-core    = { path = "../m6-core", default-features = false, features = ["multipart"] }
 m6-auth    = { path = "../m6-auth", default-features = false }
 m6-redirect = { path = "../m6-redirect" }
 m6-http    = { path = "../m6-http" }
@@ -133,6 +136,13 @@ bench = false
 [[bin]]
 name = "template"
 path = "fuzz_targets/template.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "multipart"
+path = "fuzz_targets/multipart.rs"
 test = false
 doc = false
 bench = false

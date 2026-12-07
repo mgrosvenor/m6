@@ -1,7 +1,8 @@
 # Fuzzing
 
-libFuzzer targets for every parser in the workspace. One target per parsing
-entry point, each committed with a seed corpus under `corpus/<target>/`.
+libFuzzer targets for the workspace's parsing entry points that a remote peer
+or an on-disk file reaches. One target per entry point, each committed with a
+seed corpus under `corpus/<target>/`.
 
 Table 1 lists the targets and the entry point each one drives. The entry point
 is the function a remote peer or an on-disk file reaches, so a panic or a hang
@@ -22,6 +23,7 @@ found by a target is a defect on that boundary.
 | `config_toml` | m6-core | `config::parse_site_toml` | the `site.toml` config format |
 | `markdown` | comrak | `markdown_to_html` | Markdown, with m6-md's options |
 | `template` | tera | `Tera::add_raw_template` then `render` | templates, with m6-core's autoescaping |
+| `multipart` | m6-core | `multipart::parse_upload` | the multipart/form-data upload body |
 
 *Table 1: the fuzz targets and the entry point each drives.*
 
@@ -49,4 +51,4 @@ confirm the fix. A crash fixed without a regression test is not fixed.
 ## CI
 
 `.github/workflows/fuzz.yml` runs every target for 60 seconds on each pull
-request, and a scheduled job runs every target for 30 minutes.
+request, and a scheduled job runs every target for 600 seconds (10 minutes).

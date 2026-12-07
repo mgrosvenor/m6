@@ -241,9 +241,9 @@ The `tls-attack-suites` job in `.github/workflows/ci.yml` runs the suites on a s
 
 ## 6. Fuzzing
 
-Every parser in the workspace has a libFuzzer target, because a remote peer or an on-disk file controls every byte a parser reads, and a panic in a parser is a remote kill.
+The workspace's parsing entry points that a remote peer or an on-disk file reaches each have a libFuzzer target, because a remote peer or an on-disk file controls every byte a parser reads, and a panic in a parser is a remote kill.
 The targets live in the `fuzz/` workspace, its own workspace so the root stable build never compiles them.
-Table 7 lists the 13 targets and the entry point each drives.
+Table 7 lists the 14 targets and the entry point each drives.
 
 | target | crate | entry point | what parses |
 |---|---|---|---|
@@ -260,6 +260,7 @@ Table 7 lists the 13 targets and the entry point each drives.
 | `config_toml` | m6-core | `config::parse_site_toml` | the `site.toml` config format |
 | `markdown` | comrak | `markdown_to_html` | Markdown, with m6-md's options |
 | `template` | tera | `Tera::add_raw_template` then `render` | templates, with m6-core's autoescaping |
+| `multipart` | m6-core | `multipart::parse_upload` | the multipart/form-data upload body |
 
 **Table 7: the fuzz targets and the entry point each drives.**
 HTTP/3 frames and QPACK are parsed by the vendored quiche fork, so those two targets drive quiche's own parsers.
@@ -325,7 +326,7 @@ Table 5 applies before any hand run of a tester.
 The address and leak sanitisers run in `.github/workflows/sanitizer.yml`, on pushes to `develop`, on pull requests to it, and by hand (`workflow_dispatch`).
 Its workspace run does not enable four off-by-default m6-core features (`multipart`, `email`, `flash`, `csrf`), so the sanitisers do not instrument that code.
 
-The `fuzz` job in `.github/workflows/fuzz.yml` fuzzes every parser, and the `tls-attack-suites` and `timing` jobs run the two checks a shared pull request build cannot.
+The `fuzz` job in `.github/workflows/fuzz.yml` fuzzes the parsing entry points Table 7 lists, and the `tls-attack-suites` and `timing` jobs run the two checks a shared pull request build cannot.
 
 Table 9 gives the documents that own what this one leaves out.
 Every number omitted here has a file responsible for it.
