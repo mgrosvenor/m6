@@ -24,17 +24,17 @@
 tlsfuzzer|test-tls13-conversation.py||3|3|baseline TLS 1.3 handshake and application data
 tlsfuzzer|test-tls13-unencrypted-alert.py||4|4|unencrypted alerts during the TLS 1.3 handshake
 tlsfuzzer|test-renegotiation-disabled.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|6|6|TLS 1.2 renegotiation is refused
-tlsfuzzer|test-version-numbers.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|8|9|one case, version (0,0), closes without the alert
+tlsfuzzer|test-version-numbers.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|9|9|all pass since the fatal alert is flushed (b455e88b)
 tlsfuzzer|test-record-layer-fragmentation.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|22|24|two record-limit cases close without the alert
 tlsfuzzer|test-downgrade-protection.py||0|5|script sends a ChangeCipherSpec; rustls rejects it
 tlsfuzzer|test-tls13-session-resumption.py||0|7|script sends a ChangeCipherSpec; rustls rejects it
 tlsfuzzer|test-early-application-data.py||0|5|TLS 1.3 early data is off in m6-http
 tlsfuzzer|test-tls13-0rtt-garbage.py||0|11|TLS 1.3 early data is off in m6-http
-tlsfuzzer|test-alpn-negotiation.py||0|19|TLS 1.2 script, CBC cipher suites only
-tlsfuzzer|test-invalid-server-name-extension.py||0|16|TLS 1.2 script, CBC cipher suites only
+tlsfuzzer|test-alpn-negotiation.py||5|19|TLS 1.2 script, CBC cipher suites only; the 5 that pass expect the handshake_failure alert, sent since b455e88b
+tlsfuzzer|test-invalid-server-name-extension.py||9|16|TLS 1.2 script, CBC cipher suites only; the 9 that pass expect the alert, sent since b455e88b
 tlsfuzzer|test-fallback-scsv.py||0|25|TLS 1.2 script, CBC cipher suites only
 tlsfuzzer|test-message-duplication.py||0|10|TLS 1.2 script, CBC cipher suites only
-tlsfuzzer|test-invalid-client-hello.py||0|52|TLS 1.2 script, CBC cipher suites only
+tlsfuzzer|test-invalid-client-hello.py||49|52|TLS 1.2 script, CBC cipher suites only; the 49 that pass expect the alert, sent since b455e88b
 # TLS-Anvil, server mode: RFC 8446 (TLS 1.3) and RFC 5246 (TLS 1.2).
 # `total` is every template TLS-Anvil discovers (452, including the client
 # templates it disables in server mode); `floor` is total minus FULLY_FAILED,
@@ -42,4 +42,4 @@ tlsfuzzer|test-invalid-client-hello.py||0|52|TLS 1.2 script, CBC cipher suites o
 # the CI run bounded: every template still runs, with single-value rather than
 # pairwise coverage. Measured on 2026-12-06 with TLS-Anvil at commit
 # c1762f4b9756e9eeb3dbe03bdcb86d4b24499ad1.
-tlsanvil|server|-connectionTimeout 1000 -parallelTests 8 -strength 1|442|452
+tlsanvil|server|-connectionTimeout 1000 -parallelTests 8 -strength 1|443|452
