@@ -356,6 +356,22 @@ else
     echo "PERF_STATUS=2"
     echo "the performance base failed to build, so nothing was measured"
 fi
+
+echo "### timing"
+# The dudect-style timing tests measure a few nanoseconds of difference, so
+# they need the host to themselves, exactly as the performance check does. On
+# a shared CI runner their t-test flagged classes whose means were identical to
+# 0.1 ns (PR #414): it measured the runner, not the code. They run here, after
+# perf, under the same host_alone rule, and not in CI (owner, 2026-12-08).
+if host_alone; then
+    { cargo test -p m6-core --test constant_time_dudect --release -- --ignored --test-threads=1 \
+      && cargo test -p m6-auth-server --test login_timing --release -- --ignored --test-threads=1; } \
+      > "$T/timing.out" 2>&1
+    echo "TIMING_STATUS=$?"
+    grep -E 't = |test result|panicked' "$T/timing.out" | tail -16
+else
+    echo "TIMING_STATUS=2"
+fi
 REMOTE
 
 # ── Bring the history back ───────────────────────────────────────────────────
@@ -651,13 +667,16 @@ missing=$(sed -n 's/^BACKEND_RUNTIMES_MISSING=//p' "$LOG" | tail -1)
                         sed -n '/^### conformance/,/^### performance/p' "$LOG" >&2; FAILED=1; }
 pf=$(num_after PERF_STATUS "$LOG"); pf="${pf:-?}"
 [[ "$pf" == "0" ]] || { echo "${RED}   performance check failed${RESET}" >&2
-                        sed -n '/^### performance/,$p' "$LOG" >&2; FAILED=1; }
+                        sed -n '/^### performance/,/^### timing/p' "$LOG" >&2; FAILED=1; }
+tm=$(num_after TIMING_STATUS "$LOG"); tm="${tm:-?}"
+[[ "$tm" == "0" ]] || { echo "${RED}   timing check failed (dudect, login timing)${RESET}" >&2
+                        sed -n '/^### timing/,$p' "$LOG" >&2; FAILED=1; }
 [[ "$failed" == "0" && "$passed" -gt 0 ]] || {
     echo "${RED}   m6: $passed passed, $failed failed${RESET}" >&2
     sed -n '/^### failure detail/,$p' "$LOG" >&2; FAILED=1; }
 
 if [[ $FAILED -eq 0 ]]; then
-    ok "m6: $passed passed, 0 failed, 0 warnings (release + test), clippy silent, rustdoc silent, cargo-deny ok, h1+h2+h3 ok, performance ok"
+    ok "m6: $passed passed, 0 failed, 0 warnings (release + test), clippy silent, rustdoc silent, cargo-deny ok, h1+h2+h3 ok, performance ok, timing ok"
 else
     echo
     echo "${RED}m6's own checks FAILED on $BUILD_HOST. Full log: $LOG${RESET}" >&2

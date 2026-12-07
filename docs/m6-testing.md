@@ -281,7 +281,8 @@ Three tests prove the comparison.
 - `m6-auth-server/tests/login_timing.rs` measures a login for an unknown username against a login for a wrong password and fails when the two distributions differ.
 
 The timing tests are `#[ignore]`, because they measure wall-clock time and need the machine to themselves.
-The `timing` job in `.github/workflows/ci.yml` runs them alone in release mode, one test at a time.
+`tools/build-host-tests.sh` runs them alone in release mode, one test at a time, after the performance check and under the same rule that the host has nothing else running.
+They are not in CI: on a shared runner the t-test flagged two classes whose mean times were identical to 0.1 ns, because it measured the runner.
 These three checks, with the audit test, close the timing side of a secret comparison.
 
 ## 8. Where the tests are
@@ -320,13 +321,14 @@ A log line that is not valid JSON is a line no log pipeline reads.
 
 A green run covers the layers that ran, and Section 1 says which those are.
 m6's own tests run anywhere, `m6-core::testkit` keeps them from failing for reasons outside the code, conformance needs the testers installed, and performance needs a quiet machine.
-The TLS attack suites need the x86 build host, fuzzing needs a nightly toolchain, and the timing checks need a quiet machine, so each of those runs in the CI job that provides what it needs.
+The TLS attack suites need the x86 build host and fuzzing needs a nightly toolchain, so each of those runs in the CI job that provides what it needs.
+The timing checks need a quiet machine, so they run in `tools/build-host-tests.sh`.
 Table 5 applies before any hand run of a tester.
 
 The address and leak sanitisers run in `.github/workflows/sanitizer.yml`, on pushes to `develop`, on pull requests to it, and by hand (`workflow_dispatch`).
 Its workspace run does not enable four off-by-default m6-core features (`multipart`, `email`, `flash`, `csrf`), so the sanitisers do not instrument that code.
 
-The `fuzz` job in `.github/workflows/fuzz.yml` fuzzes the parsing entry points Table 7 lists, and the `tls-attack-suites` and `timing` jobs run the two checks a shared pull request build cannot.
+The `fuzz` job in `.github/workflows/fuzz.yml` fuzzes the parsing entry points Table 7 lists, and the `tls-attack-suites` job runs the check a shared pull request build cannot.
 
 Table 9 gives the documents that own what this one leaves out.
 Every number omitted here has a file responsible for it.
