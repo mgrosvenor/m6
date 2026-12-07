@@ -1,0 +1,6 @@
+# The shared directories, created at boot on a systemd host. The unit files
+# also carry RuntimeDirectory=m6 and StateDirectory=<service>, which systemd
+# creates per unit, and the package postinst creates /etc/m6 and /run/m6
+# directly so a container install gets them too.
+d /etc/m6 0750 root m6 -
+d /run/m6 0750 m6 m6 -

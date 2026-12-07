@@ -1028,3 +1028,43 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Declaring an MSRV and not testing it is a claim, not a fact.
       - run: cargo check --workspace --all-targets
+
+  # The Debian package, first step of the packaging plan. DRAFT until the
+  # release wiring is agreed: it builds the one `m6` .deb on a release tag and
+  # attaches it to the GitHub release. The `softprops/action-gh-release` step
+  # creates the release from the tag if the release does not exist yet, which is
+  # the gap the trusted session still has to confirm before this is live.
+  deb:
+    name: build the .deb
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # cargo-deb is installed locked, the same way the plan names it, so the
+      # package is built by the exact tool the plan pinned.
+      - name: Install cargo-deb
+        run: cargo install --locked cargo-deb
+
+      # `cargo deb -p m6` builds the eight application binaries in release and
+      # packages them with their units, user, directories and example configs.
+      # The .deb lands in target/debian/.
+      - name: Build the .deb
+        run: cargo deb -p m6
+
+      - name: Find the .deb
+        id: deb
+        run: echo "path=$(ls target/debian/m6_*_amd64.deb)" >> "$GITHUB_OUTPUT"
+
+      # Attach the package to the GitHub release named by the tag. The action
+      # creates the release when the tag has none, and appends the asset when
+      # one exists, so a re-run does not overwrite anything silently.
+      - name: Attach to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.deb.outputs.path }}
+          fail_on_unmatched_files: true

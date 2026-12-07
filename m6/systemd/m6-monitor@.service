@@ -1,0 +1,37 @@
+# m6-monitor for one fleet view. The instance name `%i` is the monitor's own
+# name. The config is /etc/m6/%i/m6-monitor.conf. The monitor reads the
+# journal copies in /var/log/journal/remote and asks each node for GET /health,
+# so it needs the network and read access to that journal directory.
+[Unit]
+Description=m6-monitor for %i
+After=network.target
+
+[Service]
+Type=simple
+User=m6
+Group=m6
+
+RuntimeDirectory=m6
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+# The history file and the journal cursor live here.
+StateDirectory=m6-monitor
+StateDirectoryMode=0700
+
+ExecStart=/usr/bin/m6-monitor /srv/m6/%i /etc/m6/%i/m6-monitor.conf
+
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m6-monitor-%i
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/m6
+ReadOnlyPaths=/srv/m6/%i /etc/m6 /var/log/journal/remote
+
+[Install]
+WantedBy=multi-user.target

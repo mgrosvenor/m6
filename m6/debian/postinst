@@ -1,0 +1,21 @@
+#!/bin/sh
+set -e
+
+# The one user every m6 daemon runs as, created exactly the way
+# docs/m6-user-guide.md §7.1 creates it. The sysusers.d file in this package
+# declares the same user for a systemd host; these calls make the install work
+# in a container or chroot where systemd is not PID 1, and they are no-ops when
+# the user already exists (for example, created by systemd-sysusers first).
+getent group m6 >/dev/null 2>&1 || groupadd --system m6
+getent passwd m6 >/dev/null 2>&1 || \
+    useradd --system --gid m6 --no-create-home --shell /usr/sbin/nologin m6
+
+# The shared directories, the same layout the tmpfiles.d file declares. `-o`
+# and `-g` set the owner; an existing directory keeps its ownership.
+install -d -o root -g m6 -m 0750 /etc/m6
+install -d -o m6  -g m6 -m 0750 /run/m6
+
+# Make the units visible to systemd when systemd is running.
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+fi

@@ -1,0 +1,31 @@
+# m6-file for one site. The instance name `%i` is the site name. The config is
+# /etc/m6/%i/m6-file.conf.
+[Unit]
+Description=m6-file renderer for site %i
+After=network.target
+
+[Service]
+Type=simple
+User=m6
+Group=m6
+
+RuntimeDirectory=m6
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+ExecStart=/usr/bin/m6-file /srv/m6/%i/apps/file /etc/m6/%i/m6-file.conf
+
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m6-file-%i
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/m6
+ReadOnlyPaths=/srv/m6/%i /etc/m6
+
+[Install]
+WantedBy=multi-user.target

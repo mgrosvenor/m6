@@ -1,0 +1,4 @@
+# The one user every m6 daemon runs as, and the group it shares. Created
+# exactly the way docs/m6-user-guide.md §7.1 creates it: a system user with no
+# home directory and no login shell. The `u` type also creates the group.
+u m6 - "m6 service user" - /usr/sbin/nologin

@@ -616,6 +616,7 @@ Table 4 lists every document in the repository, grouped by the reader it serves,
 | [`docs/m6-auth-cli.md`](docs/m6-auth-cli.md) | Every m6-auth-cli command for users, groups, API tokens and sessions |
 | [`docs/m6-md.md`](docs/m6-md.md) | How m6-md turns a directory of Markdown into one JSON file |
 | [`docs/m6-monitor.md`](docs/m6-monitor.md) | How m6-monitor reads a fleet from `/health` and the journal, and every check it reports |
+| [`docs/m6-install.md`](docs/m6-install.md) | The `m6` Debian package: what it installs, how to install, start and upgrade it |
 | [`docs/m6-log.md`](docs/m6-log.md) | What one m6 process writes: the line, its `type`, the journal datagram and the start-up record |
 | **Writing a backend or a service** | |
 | [`docs/m6-backend-protocol.md`](docs/m6-backend-protocol.md) | The wire contract between m6-http and any backend, in any language |

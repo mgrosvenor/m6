@@ -1,0 +1,42 @@
+# Example site.toml, the route table every process of a site reads. This is an
+# example, not a live site: it uses `example.com` and /srv/m6/example, and no
+# secret appears in it. See docs/m6-site-toml.md for the full reference.
+
+[site]
+name   = "Example Site"
+domain = "example.com"
+
+[server]
+allowed_methods = ["GET", "HEAD", "POST"]
+
+[errors]
+mode             = "internal"
+verbose_fallback = true
+
+[log]
+level = "info"
+
+[[backend]]
+name    = "m6-html"
+sockets = "/run/m6/m6-html*.sock"
+
+[[backend]]
+name    = "m6-file"
+sockets = "/run/m6/m6-file*.sock"
+
+[[route]]
+path    = "/"
+backend = "m6-html"
+
+[[route]]
+path    = "/about"
+backend = "m6-html"
+
+[[route]]
+path    = "/_errors"
+backend = "m6-html"
+
+[[route_group]]
+glob    = "apps/file/assets/**/*"
+path    = "/assets/{relpath}"
+backend = "m6-file"

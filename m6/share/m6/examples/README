@@ -1,0 +1,13 @@
+Example configs for the m6 applications.
+
+These files show one working shape for each config; they are documentation, not
+a live site. Every path is a placeholder under /srv/m6/example and every name is
+example.com, so nothing here names a real site, domain, host or node, and no key
+or secret appears. Copy the file you need into /etc/m6/<site>/ and edit it.
+
+The template units in /usr/lib/systemd/system/m6-*.service start each daemon as
+/usr/bin/<daemon> <site-dir> <config>; the layout they assume is in
+docs/m6-install.md. The two command-line tools need no config of their own:
+
+  m6-md <input-dir> --output <file>       docs/m6-md.md
+  m6-auth-cli <config> <entity> <command> docs/m6-auth-cli.md

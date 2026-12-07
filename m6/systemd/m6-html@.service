@@ -1,0 +1,34 @@
+# m6-html for one site. The instance name `%i` is the site name. The config is
+# /etc/m6/%i/m6-html.conf. For several instances of one site (horizontal
+# scaling) follow docs/m6-user-guide.md §7.12, which uses the instance number
+# as %i instead.
+[Unit]
+Description=m6-html renderer for site %i
+Documentation=https://github.com/mgrosvenor/m6
+After=network.target
+
+[Service]
+Type=simple
+User=m6
+Group=m6
+
+RuntimeDirectory=m6
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+ExecStart=/usr/bin/m6-html /srv/m6/%i/apps/html /etc/m6/%i/m6-html.conf
+
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m6-html-%i
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/m6
+ReadOnlyPaths=/srv/m6/%i /etc/m6
+
+[Install]
+WantedBy=multi-user.target
