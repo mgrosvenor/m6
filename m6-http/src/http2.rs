@@ -634,6 +634,11 @@ pub struct Http2Conn {
     /// Whether a GOAWAY has already gone out, so the generic error path does
     /// not overwrite a precise code with PROTOCOL_ERROR.
     goaway_sent: bool,
+    /// Whether the TLS layer reported an error: a fatal alert from the peer, a
+    /// record or I/O error. A connection closed after such an error must send
+    /// no close_notify, because RFC 8446 6.2 forbids any message after a fatal
+    /// alert. `false` until one of those errors reaches `fill_recv`.
+    tls_errored: bool,
     continuation_stream_id: Option<u32>,
     header_block_buf: Vec<u8>,
     /// Requests this connection dispatched to a backend, drained by `drive`
@@ -685,6 +690,7 @@ impl Http2Conn {
             closed_windows: std::collections::VecDeque::new(),
             peer_goaway: false,
             goaway_sent: false,
+            tls_errored: false,
             continuation_stream_id: None,
             header_block_buf: Vec::new(),
             pending_dispatch: Vec::with_capacity(16),
@@ -709,6 +715,12 @@ impl Http2Conn {
 
     pub fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+
+    /// Whether the TLS layer reported a fatal alert or another error, so the
+    /// listener must close with no close_notify.
+    pub(crate) fn tls_errored(&self) -> bool {
+        self.tls_errored
     }
 
     /// Whether the connection still owes the peer DATA, so it asks for write
@@ -823,9 +835,17 @@ impl Http2Conn {
                         Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                         Ok(_) => {
                             moved = true;
-                            tls.process_new_packets().map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                            })?;
+                            if let Err(e) = tls.process_new_packets() {
+                                // A fatal alert from the peer, or another TLS
+                                // error: RFC 8446 6.2 forbids any message in
+                                // reply, so close_one must not add
+                                // close_notify.
+                                self.tls_errored = true;
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    e.to_string(),
+                                ));
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         // rustls caps its incoming-plaintext buffer at a fixed
@@ -849,7 +869,10 @@ impl Http2Conn {
                             }
                             moved = true;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.tls_errored = true;
+                            return Err(e);
+                        }
                     }
                 }
                 let mut tmp = [0u8; 8192];
@@ -867,7 +890,10 @@ impl Http2Conn {
                             moved = true;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.tls_errored = true;
+                            return Err(e);
+                        }
                     }
                 }
             }

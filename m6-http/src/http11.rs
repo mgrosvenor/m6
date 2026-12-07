@@ -264,6 +264,11 @@ struct H1Conn {
     /// Whether the current request's `Expect` field has been dealt with.
     /// Answering twice would put a second interim response on the wire.
     expect_handled: bool,
+    /// Whether the TLS layer reported an error: a fatal alert from the peer, a
+    /// record or I/O error. A connection closed after such an error must send
+    /// no close_notify, because RFC 8446 6.2 forbids any message after a fatal
+    /// alert. `false` until one of those errors reaches the read path.
+    tls_errored: bool,
 }
 
 /// Idle timeout for an HTTP/1.1 connection, measured from the start of the
@@ -585,6 +590,7 @@ impl Http11Listener {
                             served: 0,
                             max_requests: self.max_requests,
                             expect_handled: false,
+                            tls_errored: false,
                         })
                     };
                     report_refusals(&mut self.refusals, true);
@@ -857,16 +863,27 @@ impl Http11Listener {
     pub fn close_one(&mut self, key: usize, registry: &Registry) {
         let conn = self.conns.get_mut(key);
         // A graceful TLS teardown owes the peer a close_notify before the FIN
-        // (RFC 5246 7.2.1, RFC 8446 6). `send_close_notify` is a no-op after a
-        // fatal alert, so a connection the handshake already refused never
-        // appends an alert to the one it sent. `drain_writes` is bounded and
-        // non-blocking: it stops when rustls's outgoing buffer is empty or the
-        // socket would block, so a peer that is gone does not stall the loop.
-        // Best-effort: if the socket will not take the bytes, the FIN when the
-        // stream drops below still closes it.
-        if let (Some(tls), Some(stream)) = (conn.tls.as_mut(), conn.stream.as_ref()) {
-            tls.send_close_notify();
-            let _ = drain_writes(tls, stream);
+        // (RFC 5246 7.2.1, RFC 8446 6). After a fatal alert from the peer, or
+        // any TLS error, RFC 8446 6.2 forbids further messages: the socket
+        // drops alone. A connection still handshaking has negotiated nothing
+        // to close, so it drops the same way.
+        let tls_errored = match &conn.kind {
+            ConnKind::Http1(h1) => h1.tls_errored,
+            ConnKind::Http2(h2) => h2.tls_errored(),
+            ConnKind::Handshake { .. } => true,
+        };
+        if !tls_errored {
+            // `send_close_notify` is itself a no-op after a fatal alert we
+            // sent, so a refused handshake never appends a second alert.
+            // `drain_writes` is bounded and non-blocking: it stops when
+            // rustls's outgoing buffer is empty or the socket would block, so
+            // a peer that is gone does not stall the loop. Best-effort: if the
+            // socket will not take the bytes, the FIN when the stream drops
+            // below still closes it.
+            if let (Some(tls), Some(stream)) = (conn.tls.as_mut(), conn.stream.as_ref()) {
+                tls.send_close_notify();
+                let _ = drain_writes(tls, stream);
+            }
         }
         if let Some(stream) = conn.stream.take() {
             registry.deregister_fd(stream.as_raw_fd()).ok();
@@ -1560,6 +1577,7 @@ fn drive_conn<S, FH, FO, FR>(
             served: 0,
             max_requests,
             expect_handled: false,
+            tls_errored: true,
         });
         return;
     }
@@ -1611,6 +1629,7 @@ fn drive_conn<S, FH, FO, FR>(
                 served: 0,
                 max_requests,
                 expect_handled: false,
+                tls_errored: false,
             });
         }
     }
@@ -1908,7 +1927,16 @@ fn drive_h1<S, FH, FO, FR>(
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         dry = true;
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        // A fatal alert from the peer, or another TLS error,
+                        // means the connection must close with no reply. RFC
+                        // 8446 6.2 forbids any message after a fatal alert.
+                        // `UnexpectedEof` is the peer's close_notify (or a
+                        // bare FIN), which `close_one` still answers with our
+                        // own close_notify.
+                        if e.kind() != io::ErrorKind::UnexpectedEof {
+                            h1.tls_errored = true;
+                        }
                         h1.state = H1State::Done;
                         return;
                     }
@@ -3430,6 +3458,7 @@ mod expect_tests {
             served: 0,
             max_requests: 100,
             expect_handled: false,
+            tls_errored: false,
         }
     }
 
@@ -3767,6 +3796,7 @@ mod out_room_tests {
             served: 0,
             max_requests: 100,
             expect_handled: false,
+            tls_errored: false,
         };
         refuse_oversized_request(&mut h1, crate::limits::edge().request.max() + 1);
         assert!(h1.out_buf.starts_with(b"HTTP/1.1 413 "));
