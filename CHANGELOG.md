@@ -70,7 +70,9 @@ The released versions, newest first:
   The login route verifies a missing user against a fixed cost-12 bcrypt hash, so both failures do the same expensive work, and the answer names no reason.
   `m6-auth-server/tests/login_timing.rs` measures the two over the wire with the dudect method and fails when the timing distributions differ.
   `m6-core/tests/constant_time_dudect.rs` measures `eq` and `eq_str` under equal inputs and inputs that differ in one byte, after an untimed warm-up and with both tails trimmed, and fails when Welch's t-test finds the two distributions differ. A control measurement runs `subtle` directly through the same harness, so a failing run tells a harness fault from a wrapper fault.
-  Both timing tests are `#[ignore]`, because they measure wall-clock time and need the machine to themselves, and the `timing` job in `.github/workflows/ci.yml` runs them alone in release mode, one test at a time.
+  Both timing tests are `#[ignore]`, because they measure wall-clock time and need the machine to themselves.
+  `tools/build-host-tests.sh` runs them alone in release mode, one test at a time, on a host with nothing else running, and prints the timing gate line this entry carries.
+  CI's release check requires that line in the version's entry and does not run the tests itself, because on a shared runner they measured the runner.
 
 - **A failed TLS handshake sends its fatal alert and then closes.**
   The accept path flushed rustls's queued fatal alert on a refused handshake and then left the socket open, so a peer received the alert and then waited for a read timeout.
@@ -103,6 +105,12 @@ The released versions, newest first:
   Measured natively on the x86 build host: 445 of 452 TLS-Anvil server templates pass, and every tlsfuzzer invocation meets or exceeds its floor.
 
 ### Changed
+
+- **The public docs teach purge and registration, not generation IDs.**
+  m6-http removed the generation-ID source earlier (the registration channel and `PURGE` replaced it), and the docs still described `[genid]` tables, `POST /genid` publishing and cache nodes following a heartbeat.
+  Each mention is rewritten against the code: a publish reloads the changed backend through its socket, then `PURGE` on the origin fans out to every registered cache; `[registration]` replaces `[genid]`; and `/genid` is documented as the backend reload signal, a name kept from the removed source.
+  The example blogs in `examples/03`, `04`, `05` and `07` carry the same rewrite.
+  Verified by `m6-http/tests/docs_no_genid.rs`, which fails on a mention of the removed mechanism.
 
 - **The WebAuthn ceremony is a default feature of m6-auth.**
   `webauthn-rs` becomes an optional dependency behind the `webauthn` feature, on by default, so a consumer that only checks tokens links no OpenSSL, the same way m6-core gates templating and minification.
