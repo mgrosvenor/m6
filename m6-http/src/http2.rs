@@ -855,7 +855,13 @@ impl Http2Conn {
                 let mut tmp = [0u8; 8192];
                 loop {
                     match tls.reader().read(&mut tmp) {
-                        Ok(0) => break,
+                        // `Ok(0)` from a non-empty buffer is the TLS reader's
+                        // EOF: the peer sent close_notify, so no more plaintext
+                        // will arrive. Treat it as the plain path's TCP EOF
+                        // above, closing in this turn so `close_one` answers
+                        // with the server's own close_notify. Built from the
+                        // kind so the teardown allocates nothing.
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                         Ok(n) => {
                             self.recv_buf.extend_from_slice(&tmp[..n]);
                             moved = true;

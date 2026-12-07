@@ -856,6 +856,18 @@ impl Http11Listener {
     /// Deregister and close one connection, freeing its slot for the next one.
     pub fn close_one(&mut self, key: usize, registry: &Registry) {
         let conn = self.conns.get_mut(key);
+        // A graceful TLS teardown owes the peer a close_notify before the FIN
+        // (RFC 5246 7.2.1, RFC 8446 6). `send_close_notify` is a no-op after a
+        // fatal alert, so a connection the handshake already refused never
+        // appends an alert to the one it sent. `drain_writes` is bounded and
+        // non-blocking: it stops when rustls's outgoing buffer is empty or the
+        // socket would block, so a peer that is gone does not stall the loop.
+        // Best-effort: if the socket will not take the bytes, the FIN when the
+        // stream drops below still closes it.
+        if let (Some(tls), Some(stream)) = (conn.tls.as_mut(), conn.stream.as_ref()) {
+            tls.send_close_notify();
+            let _ = drain_writes(tls, stream);
+        }
         if let Some(stream) = conn.stream.take() {
             registry.deregister_fd(stream.as_raw_fd()).ok();
         }
@@ -1689,7 +1701,15 @@ impl H1Io<'_> {
             H1Io::Plain { stream } => (&mut &**stream).read(tmp),
             H1Io::Tls { tls, stream } => loop {
                 match tls.reader().read(tmp) {
-                    Ok(0) => {}
+                    // `Ok(0)` from a non-empty buffer is the TLS reader's EOF:
+                    // the peer sent close_notify, so it will send no more data,
+                    // and the alert's peer must answer with its own close_notify
+                    // and close (RFC 5246 7.2.1). The plaintext half-close above
+                    // still owes a buffered request its response; the TLS
+                    // close_notify is stronger and must not be waited out.
+                    // Built from the kind so a teardown inside a counted run
+                    // allocates nothing.
+                    Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                     Ok(n) => return Ok(n),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => return Err(e),
