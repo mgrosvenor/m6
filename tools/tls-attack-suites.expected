@@ -39,14 +39,14 @@ tlsfuzzer|test-renegotiation-disabled.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA
 tlsfuzzer|test-version-numbers.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|9|9|all pass since the fatal alert is flushed (b455e88b)
 tlsfuzzer|test-record-layer-fragmentation.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|22|24|two record-limit cases close without the alert
 tlsfuzzer|test-downgrade-protection.py||0|5|no cipher or signature override: the TLS 1.3 sanity offers only rsa_pss schemes and the TLS 1.2 checks offer only CBC RSA ciphers, neither of which the ECDSA AEAD-only edge negotiates
-tlsfuzzer|test-tls13-session-resumption.py|--tls1.2-cipher TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256|TBD|7|the TLS 1.3 tests hardcode rsa_pss signature schemes with no override; --tls1.2-cipher points the TLS 1.2 test at AEAD ECDSA
-tlsfuzzer|test-early-application-data.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|TBD|5|premature TLS 1.2 application data; -C points it at AEAD ECDSA, its default CBC cipher list cannot be negotiated
+tlsfuzzer|test-tls13-session-resumption.py|--tls1.2-cipher TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256|1|7|the TLS 1.3 tests hardcode rsa_pss signature schemes with no override; --tls1.2-cipher points the TLS 1.2 test at AEAD ECDSA
+tlsfuzzer|test-early-application-data.py|-C TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 -d|5|5|premature TLS 1.2 application data; -C points it at AEAD ECDSA, its default CBC cipher list cannot be negotiated
 tlsfuzzer|test-tls13-0rtt-garbage.py||0|11|TCP TLS 1.3 early data is off in m6-http and QUIC 0-RTT has separate coverage; the script also offers only rsa_pss signature schemes against the ECDSA edge cert
-tlsfuzzer|test-alpn-negotiation.py||5|19|no cipher override, hardcoded CBC RSA ciphers; only the 5 cases that expect the handshake_failure alert pass (sent since b455e88b)
+tlsfuzzer|test-alpn-negotiation.py||6|19|no cipher override, hardcoded CBC RSA ciphers; only the 5 cases that expect the handshake_failure alert pass (sent since b455e88b)
 tlsfuzzer|test-invalid-server-name-extension.py||9|16|no cipher override, hardcoded CBC RSA ciphers; only the 9 cases that expect the alert pass (sent since b455e88b)
 tlsfuzzer|test-fallback-scsv.py||0|25|no cipher override; hardcodes CBC RSA ciphers the AEAD-only edge cannot negotiate
 tlsfuzzer|test-message-duplication.py||0|10|no cipher override; hardcodes TLS_RSA_WITH_AES_128_CBC_SHA (static-RSA CBC), which the edge offers neither
-tlsfuzzer|test-invalid-client-hello.py||49|52|no cipher override, hardcoded CBC RSA ciphers; only the 49 cases that expect the alert pass (sent since b455e88b)
+tlsfuzzer|test-invalid-client-hello.py||50|52|no cipher override, hardcoded CBC RSA ciphers; only the 49 cases that expect the alert pass (sent since b455e88b)
 # TLS-Anvil, server mode: RFC 8446 (TLS 1.3) and RFC 5246 (TLS 1.2).
 # `total` is every template TLS-Anvil discovers (452, including the client
 # templates it disables in server mode); `floor` is total minus FULLY_FAILED,
@@ -54,4 +54,4 @@ tlsfuzzer|test-invalid-client-hello.py||49|52|no cipher override, hardcoded CBC 
 # the CI run bounded: every template still runs, with single-value rather than
 # pairwise coverage. Measured on 2026-12-06 with TLS-Anvil at commit
 # c1762f4b9756e9eeb3dbe03bdcb86d4b24499ad1.
-tlsanvil|server|-connectionTimeout 1000 -parallelTests 8 -strength 1|443|452
+tlsanvil|server|-connectionTimeout 1000 -parallelTests 8 -strength 1|444|452
