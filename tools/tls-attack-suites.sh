@@ -27,7 +27,9 @@
 # Each invocation has a floor in tools/tls-attack-suites.expected, the same
 # mechanism as conformance-scores.txt. A run below its floor fails. A run above
 # it prints the new number and tells you to raise the floor with --update, in
-# the commit that earned it.
+# the commit that earned it. A floor of TBD is not gated until --update fills
+# in the measured score, but the invocation is still required to run and
+# measure.
 #
 # Usage:
 #   tools/tls-attack-suites.sh               # everything
@@ -373,6 +375,10 @@ check() {  # check <key> <passed> <total> [log-path]
   local floor; floor="$(floor_for "$key")"
   if [[ -z "$floor" ]]; then
     info "$key: $got/$tot (no floor recorded yet)"
+    return
+  fi
+  if [[ "$floor" == "TBD" ]]; then
+    info "$key: $got/$tot — floor is TBD; record it with --update on the build host"
     return
   fi
   if (( got < floor )); then
