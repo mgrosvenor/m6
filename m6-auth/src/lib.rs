@@ -1,5 +1,6 @@
 pub mod build_info;
 pub mod jwt;
+#[cfg(feature = "webauthn")]
 pub mod webauthn;
 
 use rusqlite::{params, Connection};
@@ -2425,6 +2426,7 @@ mod tests {
     // ── The WebAuthn engine ────────────────────────────────────────────────────
 
     #[test]
+    #[cfg(feature = "webauthn")]
     fn the_webauthn_engine_refuses_a_wrong_relying_party_id() {
         let err = crate::webauthn::Webauthn::new(
             "evil.example.net",
@@ -2436,6 +2438,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "webauthn")]
     fn the_webauthn_engine_accepts_a_valid_pair() {
         let wauthn = crate::webauthn::Webauthn::new(
             "example.com",
@@ -2449,6 +2452,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "webauthn")]
     fn the_webauthn_engine_accepts_every_origin_in_the_list() {
         let wauthn = crate::webauthn::Webauthn::new(
             "example.com",
@@ -2466,6 +2470,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "webauthn")]
     fn the_webauthn_engine_refuses_an_empty_origin_list() {
         let err = crate::webauthn::Webauthn::new("example.com", &[], "example.com")
             .expect_err("an empty origin list is refused");
