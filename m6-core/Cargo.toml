@@ -177,6 +177,10 @@ boa_engine = "0.22.0"
 # The dudect-style timing test draws its differing byte positions from the
 # same rand already in the lockfile through m6-core's own dependency.
 rand = "0.8"
+# The dudect timing test's control measurement runs subtle directly, to tell a
+# harness fault from a wrapper fault. Already a normal dependency, so the
+# lockfile gains no package.
+subtle = "2.6"
 
 # The echo programs prove the loop serves with no heap allocation outside table
 # growth. They use the counting allocator behind `testkit`. They are `[[bin]]`
