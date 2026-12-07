@@ -4,7 +4,7 @@ m6 is a platform for building and deploying fast websites.
 It covers the full stack from auth to rendering to delivery.
 Start with a single `site.toml` and get *TLS* (Transport Layer Security), routing, in-process caching, and *JWT* (JSON Web Token) authentication through one checker.
 Add Tera templates, static files, or custom renderers in any language as your site grows.
-Publish a change with one `POST /genid`, and read `/health` from a monitor.
+Publish a change with one `PURGE`, and read `/health` from a monitor.
 Deploy to a single machine, scale to multiple processes, or fan out to a global edge fleet.
 A cache hit costs about 2.2 µs inside m6 ([`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) §6).
 
@@ -188,13 +188,13 @@ Reverse proxy, cache, and router.
   Restart m6-http after renewing a certificate
 - `Cache-Control: public` responses are cached, and `no-store` and `private` responses are skipped
 - Error pages fetched from the `[errors] path` route on a backend 4xx or 5xx
-- `[health] path` (default `/health`) and `/genid` answered ahead of routing, the cache and every backend
+- `[health] path` (default `/health`), `PURGE` and `/m6/status` answered ahead of routing, the cache and every backend
 
 **Performance design:**
 - No heap allocation on the hot path (cached responses)
 - Every buffer and queue starts small, grows by doubling and never shrinks, and a request past its `[limits]` maximum is refused with an error that names the key (`docs/m6-site-toml.md` §4.14)
 - A request head is limited to 8 KiB per field and 32 KiB in all, answered 400 past either, or 414 for a request line over 8 KiB
-- The response cache is an `AHashMap` behind `Arc<RwLock<..>>`, and a generation change replaces the whole map in one assignment
+- The response cache is an `AHashMap` behind `Arc<RwLock<..>>`, and a purge evicts one path, every query and encoding variant of it, or the whole cache
 - The service installs `m6_core::alloc::M6Alloc`, which is mimalloc, and takes its `[limits.heap_reserve]` from the OS once at start (section 6.3)
 
 **Benchmark results:**
@@ -385,7 +385,7 @@ backend = "m6-auth-check"
 ```
 
 `[auth] backend` names a `[[backend]]` with `sockets`, and `[auth]` does not load without that key.
-`[auth]` is also needed by a route with `require` and by either `[genid]` claim, because both of those gates ask `POST /check`.
+`[auth]` is also needed by a route with `require` and by either `[registration]` claim, because both of those gates ask `POST /check`.
 `/auth/login`, `/auth/logout` and `/auth/refresh` reach the login socket, and `[auth] backend` names the check socket.
 
 Every path in the system config is absolute.
@@ -412,7 +412,7 @@ wait
 
 **Global deployment:** run m6-http at each edge location.
 Configure it with a `h2s://` URL backend pointing to the origin.
-Each cache node follows the origin's generation ID, so it flushes its own cache when a publish advances the ID.
+Each cache node registers with the origin over one open control connection, so a purge reaches every cache at once.
 See [Example 09](docs/m6-user-guide.md#10-example-09-global-deployment).
 
 ### 6.1 Health, logs and the build
@@ -426,14 +426,14 @@ An operator reads a running node through four things, and each has one owning do
 
 m6-monitor reads all four across a fleet: it polls `/health` and reads the journal each poll interval, and it checks each start-up record against the environment and the deploy's record ([`docs/m6-monitor.md`](docs/m6-monitor.md) §7.1).
 
-### 6.2 Publishing a generation
+### 6.2 Publishing a change
 
-A publish sends `POST /genid` to the source node's m6-http.
-The source reloads every backend on a Unix socket, flushes its cache, advances the generation ID and answers with the new ID.
-A member that fails the reload is logged and counted, and the POST still answers 200.
-A cache node follows the ID: its `[genid] upstream` names a URL backend, its `token_file` holds the bearer token, and it asks with `GET /genid` at start and every `heartbeat_secs` (10 by default).
-A cache node with no ID retries a failed heartbeat after one second.
-[`docs/m6-site-toml.md`](docs/m6-site-toml.md) §4.11 gives the keys and [`docs/m6-http.md`](docs/m6-http.md) §8 gives the change sequence.
+A publish is two steps: the backend that renders the changed content is reloaded, then m6-http purges the changed paths.
+The publisher sends `POST /genid` on the backend's own Unix socket, m6-core's reserved reload signal, and the backend re-reads its files and keeps the old site if the reload fails.
+Then the publisher sends `PURGE /<path>` or `PURGE /*` to the origin's m6-http, which evicts the path from the origin and from every registered cache.
+The purge carries a token with the write claim, `[registration] write_require` in the origin's system config.
+A cache node registers with the origin over one open control connection, so nothing polls: the origin pushes each purge down that connection.
+[`docs/m6-site-toml.md`](docs/m6-site-toml.md) §4.11 gives the `[registration]` keys and [`docs/m6-http.md`](docs/m6-http.md) §8 gives the change sequence.
 
 ### 6.3 Memory locking
 
@@ -477,7 +477,7 @@ Browser                  m6-http                  m6-auth-server
 **Figure 4: a browser login and token refresh.**
 An expired session cookie is answered 302 to the refresh endpoint, the new token becomes a session cookie, and m6-http forwards the identity the authority answered to the backend.
 
-Every credential gate sends one `POST /check`: a route `require` and a source node's `GET` and `POST /genid`.
+Every credential gate sends one `POST /check`: a route `require` and an origin's `PURGE` and `GET /m6/status`.
 A node with `[auth] backend` therefore needs a running checker for those endpoints as well as for a protected route.
 A request with no credential sends no check and is refused 401, except a protected browser route, which is answered 302 to `/login` or `/auth/refresh`.
 A checker that does not answer within the 50 ms deadline turns the request into 503 with `Retry-After: 1`.
@@ -610,7 +610,7 @@ Table 4 lists every document in the repository, grouped by the reader it serves,
 | [`docs/m6-user-guide.md`](docs/m6-user-guide.md) | How to build and run a site, through eleven worked examples from a static site to a global fleet. Start here |
 | [`docs/m6-site-toml.md`](docs/m6-site-toml.md) | Every key of `site.toml` and the system config, and which file owns it |
 | [`docs/m6-site-layout.md`](docs/m6-site-layout.md) | How to lay out a site directory: one root per app |
-| [`docs/m6-http.md`](docs/m6-http.md) | What m6-http does: start-up, pools, routing, the cache, the generation ID, `/health`, signals, exit codes and the HTTP/2 bounds |
+| [`docs/m6-http.md`](docs/m6-http.md) | What m6-http does: start-up, pools, routing, the cache and its purge, `/health`, signals, exit codes and the HTTP/2 bounds |
 | [`docs/m6-file.md`](docs/m6-file.md) | How m6-file resolves and serves a static file, and what it refuses |
 | [`docs/m6-auth.md`](docs/m6-auth.md) | How m6-auth-server issues tokens and answers `POST /check`, with its config, API and limits |
 | [`docs/m6-auth-cli.md`](docs/m6-auth-cli.md) | Every m6-auth-cli command for users, groups, API tokens and sessions |
