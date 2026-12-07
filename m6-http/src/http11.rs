@@ -553,7 +553,17 @@ impl Http11Listener {
                             // handling for how that's dealt with instead.
                             tls.set_buffer_limit(Some(crate::limits::edge().request.max()));
                             // Eagerly start handshake: ClientHello is already buffered on loopback.
-                            let _ = advance_tls(&mut tls, &stream, None);
+                            //
+                            // A failure here must close the connection now, in this
+                            // accept turn, rather than hand a half-open socket to the
+                            // table. `advance_tls` has already flushed rustls's queued
+                            // fatal alert; a later drive would not see the error again
+                            // (the socket WouldBlocks), so the peer would keep an alert
+                            // and an open socket until the read timeout.
+                            if advance_tls(&mut tls, &stream, None).is_err() {
+                                drop(stream);
+                                continue;
+                            }
                             Some(tls)
                         }
                         // Plaintext: no handshake and no ALPN, so the connection
