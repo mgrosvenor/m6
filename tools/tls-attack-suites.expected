@@ -11,6 +11,9 @@
 # tlsfuzzer change that makes one pass is caught as an improvement rather than
 # read as a pass that always was there.
 #
+# Every TLS-Anvil server-mode failure is classified as a deliberate setting or a
+# defect in tools/tls-attack-suites.failures.md, next to this file.
+#
 # The reasons below are rustls design choices, measured against rustls 0.23:
 #   - no CBC-mode TLS 1.2 cipher suites (AEAD only),
 #   - TLS 1.2 renegotiation is always refused,
