@@ -1,0 +1,6 @@
+--seed
+Content-Disposition: form-data; name="upload"; filename="photo.png"
+Content-Type: image/png
+
+fuzzdata
+--seed--

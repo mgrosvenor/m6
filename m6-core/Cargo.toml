@@ -124,6 +124,9 @@ lettre        = { version = "0.11", optional = true, default-features = false, f
 # `client::Endpoint` parses a URL and encodes a form. Behind `http-client`.
 url           = { version = "2",    optional = true }
 hmac          = { version = "0.12", optional = true }
+# Constant-time comparison of secret bytes (`constant_time::eq`). Already in
+# the lockfile through the crypto crates, so the build gains no package.
+subtle        = "2.6"
 # The certificate fingerprint, on the `type=perf` line, is SHA-256 of the DER a
 # node is serving. It has to match what `openssl x509 -fingerprint -sha256`
 # prints, because that is what an operator compares, and it is the
@@ -171,6 +174,13 @@ syn       = { version = "2", features = ["full", "visit"] }
 # ECMAScript engine and compare what they return. In-process, so the check
 # cannot pass by finding no engine on the machine.
 boa_engine = "0.22.0"
+# The dudect-style timing test draws its differing byte positions from the
+# same rand already in the lockfile through m6-core's own dependency.
+rand = "0.8"
+# The dudect timing test's control measurement runs subtle directly, to tell a
+# harness fault from a wrapper fault. Already a normal dependency, so the
+# lockfile gains no package.
+subtle = "2.6"
 
 # The echo programs prove the loop serves with no heap allocation outside table
 # growth. They use the counting allocator behind `testkit`. They are `[[bin]]`

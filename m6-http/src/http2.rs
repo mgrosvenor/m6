@@ -634,6 +634,11 @@ pub struct Http2Conn {
     /// Whether a GOAWAY has already gone out, so the generic error path does
     /// not overwrite a precise code with PROTOCOL_ERROR.
     goaway_sent: bool,
+    /// Whether the TLS layer reported an error: a fatal alert from the peer, a
+    /// record or I/O error. A connection closed after such an error must send
+    /// no close_notify, because RFC 8446 6.2 forbids any message after a fatal
+    /// alert. `false` until one of those errors reaches `fill_recv`.
+    tls_errored: bool,
     continuation_stream_id: Option<u32>,
     header_block_buf: Vec<u8>,
     /// Requests this connection dispatched to a backend, drained by `drive`
@@ -685,6 +690,7 @@ impl Http2Conn {
             closed_windows: std::collections::VecDeque::new(),
             peer_goaway: false,
             goaway_sent: false,
+            tls_errored: false,
             continuation_stream_id: None,
             header_block_buf: Vec::new(),
             pending_dispatch: Vec::with_capacity(16),
@@ -709,6 +715,12 @@ impl Http2Conn {
 
     pub fn is_done(&self) -> bool {
         self.phase == Phase::Done
+    }
+
+    /// Whether the TLS layer reported a fatal alert or another error, so the
+    /// listener must close with no close_notify.
+    pub(crate) fn tls_errored(&self) -> bool {
+        self.tls_errored
     }
 
     /// Whether the connection still owes the peer DATA, so it asks for write
@@ -823,9 +835,17 @@ impl Http2Conn {
                         Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                         Ok(_) => {
                             moved = true;
-                            tls.process_new_packets().map_err(|e| {
-                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
-                            })?;
+                            if let Err(e) = tls.process_new_packets() {
+                                // A fatal alert from the peer, or another TLS
+                                // error: RFC 8446 6.2 forbids any message in
+                                // reply, so close_one must not add
+                                // close_notify.
+                                self.tls_errored = true;
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    e.to_string(),
+                                ));
+                            }
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         // rustls caps its incoming-plaintext buffer at a fixed
@@ -849,19 +869,31 @@ impl Http2Conn {
                             }
                             moved = true;
                         }
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.tls_errored = true;
+                            return Err(e);
+                        }
                     }
                 }
                 let mut tmp = [0u8; 8192];
                 loop {
                     match tls.reader().read(&mut tmp) {
-                        Ok(0) => break,
+                        // `Ok(0)` from a non-empty buffer is the TLS reader's
+                        // EOF: the peer sent close_notify, so no more plaintext
+                        // will arrive. Treat it as the plain path's TCP EOF
+                        // above, closing in this turn so `close_one` answers
+                        // with the server's own close_notify. Built from the
+                        // kind so the teardown allocates nothing.
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
                         Ok(n) => {
                             self.recv_buf.extend_from_slice(&tmp[..n]);
                             moved = true;
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.tls_errored = true;
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -2953,6 +2985,30 @@ impl Http2Conn {
     }
 }
 
+/// Run raw HTTP/2 frames through the connection's frame parser, past the
+/// preface, with a handler that never dispatches a request.
+///
+/// The fuzz and test entry point for the frame parser: it feeds bytes into the
+/// same `Http2Conn::process_frame` loop a live connection drives, so a
+/// remote peer's bytes reach every header, length and shape check without a
+/// socket in the way. Returns the first parse error, or `Ok` when the input
+/// holds no complete frame left to parse.
+pub fn parse_frames(data: &[u8]) -> Result<(), &'static str> {
+    let mut c = Http2Conn::new();
+    c.phase = Phase::Active;
+    c.recv_buf.extend_from_slice(data);
+    let mut on_request = |_: &mut (), _: RequestRef<'_>, _: &str| -> RequestOutcome {
+        RequestOutcome::Ready(200, vec![], b"ok".to_vec(), "test".to_string())
+    };
+    loop {
+        match c.process_frame(&mut (), &mut on_request, "127.0.0.1", None) {
+            Ok(true) => continue,
+            Ok(false) => return Ok(()),
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 // ── Utilities ─────────────────────────────────────────────────────────────────
 
 fn u24_be(b: &[u8]) -> u32 {
@@ -3217,6 +3273,22 @@ fn decode_hpack(
     })
     .map_err(|_| "HPACK decode error")?;
     Ok(list_size)
+}
+
+/// Validate then decode one HPACK block, exactly the production sequence.
+///
+/// The fuzz and test entry point for HPACK: `check_hpack_block` runs
+/// `validate_hpack_block` and the frame handlers then run `decode_hpack`
+/// on what survived, so this is the exact boundary a remote peer reaches.
+/// The `hpack` crate carries a known panic on malformed input (RUSTSEC-2023-0084),
+/// and this function is what a fuzz target drives to prove the validator keeps
+/// every hostile block away from that panic.
+pub fn hpack_roundtrip(block: &[u8]) -> Result<usize, &'static str> {
+    validate_hpack_block(block, HPACK_MAX_TABLE_SIZE)?;
+    let mut dec = hpack::Decoder::new();
+    let mut buf = String::new();
+    let mut out = Vec::new();
+    decode_hpack(&mut dec, block, &mut buf, &mut out)
 }
 
 /// Append one field part to the decode buffer and return its range.
@@ -4745,7 +4817,7 @@ mod hpack_robustness {
     //! the decoder alone. Testing the decoder alone proves only that a crate we
     //! do not control has a bug, which is already known.
 
-    use super::{decode_hpack, validate_hpack_block, HPACK_MAX_TABLE_SIZE};
+    use super::{hpack_roundtrip, validate_hpack_block, HPACK_MAX_TABLE_SIZE};
 
     /// The shapes a malformed or hostile HEADERS frame takes.
     fn hostile_blocks() -> Vec<(&'static str, Vec<u8>)> {
@@ -4787,10 +4859,7 @@ mod hpack_robustness {
             // survive? `catch_unwind` is used to *report* which input gets
             // through, not to make it safe.
             let panicked = std::panic::catch_unwind(|| {
-                let mut dec = hpack::Decoder::new();
-                let mut buf = String::new();
-                let mut out = Vec::new();
-                let _ = decode_hpack(&mut dec, &block, &mut buf, &mut out);
+                let _ = hpack_roundtrip(&block);
             })
             .is_err();
             if panicked {
@@ -4816,10 +4885,7 @@ mod hpack_robustness {
             }
             let block = part.to_vec();
             let ok = std::panic::catch_unwind(|| {
-                let mut dec = hpack::Decoder::new();
-                let mut buf = String::new();
-                let mut out = Vec::new();
-                let _ = decode_hpack(&mut dec, &block, &mut buf, &mut out);
+                let _ = hpack_roundtrip(&block);
             })
             .is_ok();
             assert!(

@@ -333,7 +333,8 @@ pub fn genid_failed(cause: &str) -> Response;
 **Per request.** `handle` routes, builds the dictionary and the owned `Request`, and either answers a template route itself or returns the service's index.
 `Done` is already finished.
 `Code` and `Named` carry the request, and the service calls `finish` on the response its handler returned.
-`Reload` is `POST /genid`: the loop runs the start path again with `reload`, assigns the new `Site` when that is `Ok`, and answers `genid_ok()` or `genid_failed(&e)`.
+`Reload` is `POST /genid`, the reserved reload signal every backend answers before routing.
+The name is kept from the generation-ID source m6-http removed; what remains is that the loop runs the start path again with `reload`, assigns the new `Site` when that is `Ok`, and answers `genid_ok()` or `genid_failed(&e)`.
 A method other than POST on `/genid` is a 405 with `Allow: POST`, and a route on `/genid` is refused at start.
 The service's dispatch is a plain `match` on that index, written out in the turn loop in section 6.1.
 

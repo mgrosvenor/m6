@@ -640,7 +640,7 @@ const ROUTES: &[CodeRoute] = &[
 
 A request that one of them answers comes back as `Handled::Code(index, req)`, and the service's one `match` calls the body for that index and then `site.finish`.
 
-`POST /genid` is reserved.
+`POST /genid` is reserved, the backend's reload signal whose name is kept from the generation-ID source m6-http removed.
 `Site::handle` answers it before routing, and the loop runs the start path again with `Site::reload` and assigns the new `Site` when that is `Ok`.
 
 ```rust
