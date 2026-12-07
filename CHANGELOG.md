@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.20.1, 2026-12-07](#1201-2026-12-07)
 - [1.20.0, 2026-12-05](#1200-2026-12-05)
 - [1.19.0, 2026-12-02](#1190-2026-12-02)
 - [1.19.0-rc.3, 2026-11-30](#1190-rc3-2026-11-30)
@@ -43,6 +44,61 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.20.1, 2026-12-07
+
+**Every secret m6 compares itself is compared in constant time, a TLS connection closes with a close_notify on a graceful teardown and with nothing after a fatal alert, and every parser now has a fuzz target and a recorded TLS attack-suite floor.**
+
+### Security
+
+- **Every secret comparison m6 owns goes through one constant-time helper.**
+  A plain `==` over secret bytes returns at the first differing byte, so the time it takes reveals how many leading bytes matched.
+  m6 compared the CSRF cookie token, the flash-cookie HMAC digest and the password confirmation fields with that operator.
+  A new `m6_core::constant_time` module provides `eq` and `eq_str`, and each of those comparisons now calls it.
+  Comparisons delegated to a library that promises constant time (bcrypt for passwords, `jsonwebtoken` for signatures, `webauthn-rs` for passkey challenges) stay delegated.
+  Verified by `m6-core/tests/secret_comparisons.rs`, which reads every workspace `src` file and fails on a plain `==` or `!=` over a secret-named value.
+
+- **A login for an unknown username and a login for a wrong password take the same time.**
+  The login route verifies a missing user against a fixed cost-12 bcrypt hash, so both failures do the same expensive work, and the answer names no reason.
+  `m6-auth-server/tests/login_timing.rs` measures the two over the wire with the dudect method and fails when the timing distributions differ.
+  `m6-core/tests/constant_time_dudect.rs` measures `eq` under equal inputs and inputs that differ in one byte and fails when Welch's t-test finds the two distributions differ.
+  Both timing tests are `#[ignore]`, because they measure wall-clock time and need the machine to themselves, and the `timing` job in `.github/workflows/ci.yml` runs them alone in release mode, one test at a time.
+
+- **A failed TLS handshake sends its fatal alert and then closes.**
+  The accept path flushed rustls's queued fatal alert on a refused handshake and then left the socket open, so a peer received the alert and then waited for a read timeout.
+  The path now closes the connection in the same turn when the eager handshake pump fails.
+  Verified by `m6-http/tests/tls_fatal_alert.rs`.
+
+- **A graceful TLS close sends close_notify before the FIN.**
+  m6-http dropped the TCP connection without close_notify and did not answer a peer's close_notify.
+  The teardown path now calls rustls's `send_close_notify` and drains the bytes with a bounded, non-blocking write, so a peer that is gone never stalls the event loop, and a peer's close_notify is read as end-of-stream and answered.
+  Verified by `m6-http/tests/tls_close_notify.rs`.
+
+- **A fatal alert from the peer, or any TLS error, gets no close_notify in reply.**
+  RFC 8446 6.2 forbids any message after a fatal alert.
+  The close path records whether the TLS layer errored and drops the socket alone in that case.
+  Verified by `m6-http/tests/tls_no_close_notify_after_fatal_alert.rs`, which sends a plaintext fatal alert during the handshake and an encrypted one after it and asserts the server closes with no alert record.
+
+### Added
+
+- **A libFuzzer target for every parser.**
+  The new `fuzz/` workspace holds 13 targets, one per parsing entry point: the HTTP/1 request line and headers, HTTP/2 frames and HPACK, HTTP/3 frames and QPACK, path and query handling, the redirect list, auth claims, JWT decoding, cookies, `site.toml`, Markdown and templates.
+  Three private parsers gained public entry points for the targets: `m6_core::config::parse_site_toml`, `m6_http::http2::parse_frames` and `m6_http::http2::hpack_roundtrip`.
+  Each target commits a seed corpus under `fuzz/corpus/<target>/`, and a found crash becomes a regression test in the owning crate before the defect is fixed.
+  The `fuzz` job in `.github/workflows/fuzz.yml` runs every target for 60 seconds on each pull request and for 10 minutes on a schedule, and a skipped or unbuildable target fails the job.
+  Verified in the VM with a 5-minute run of every target: no crash on a reachable path, and one finding in the `h3_frame` target, a quiche `Frame::from_bytes` panic on a PUSH_PROMISE frame whose push-id varint is longer than the payload, reachable only through an internal API no transport can deliver. The commit records it and changes nothing.
+
+- **TLS attack suites with recorded floors.**
+  `tools/tls-attack-suites.sh` points tlsfuzzer's attack scripts and TLS-Anvil's RFC 8446 and RFC 5246 server suite at a loopback m6-http edge, and it compares each run to the floor in `tools/tls-attack-suites.expected`.
+  `tools/tls-attack-suites.failures.md` classifies every TLS-Anvil failure as a deliberate rustls or m6 setting or as a defect.
+  The `tls-attack-suites` job in `.github/workflows/ci.yml` runs the suites on a schedule and on release tags.
+  Measured natively on the x86 build host: 445 of 452 TLS-Anvil server templates pass, and every tlsfuzzer invocation meets or exceeds its floor.
+
+### Changed
+
+- **The WebAuthn ceremony is a default feature of m6-auth.**
+  `webauthn-rs` becomes an optional dependency behind the `webauthn` feature, on by default, so a consumer that only checks tokens links no OpenSSL, the same way m6-core gates templating and minification.
+  The default build is unchanged.
 
 ## 1.20.0, 2026-12-05
 
