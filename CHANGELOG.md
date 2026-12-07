@@ -51,6 +51,11 @@ The released versions, newest first:
 
 ### Security
 
+- **`serde_json` 1.0.151 to 1.0.157, for two RustSec advisories.**
+  1.0.151 let a deserialized `RawValue` skip JSON validation, and let deeply nested untrusted input overflow the stack.
+  Every m6 crate that parses JSON uses it, so the lock file moves to the patched release.
+  Verified: `cargo deny check advisories` reports no advisory, where it failed on both before.
+
 - **Every secret comparison m6 owns goes through one constant-time helper.**
   A plain `==` over secret bytes returns at the first differing byte, so the time it takes reveals how many leading bytes matched.
   m6 compared the CSRF cookie token, the flash-cookie HMAC digest and the password confirmation fields with that operator.
