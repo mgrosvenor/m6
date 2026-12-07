@@ -54,4 +54,4 @@ tlsfuzzer|test-invalid-client-hello.py||50|52|no cipher override, hardcoded CBC 
 # the CI run bounded: every template still runs, with single-value rather than
 # pairwise coverage. Measured on 2026-12-06 with TLS-Anvil at commit
 # c1762f4b9756e9eeb3dbe03bdcb86d4b24499ad1.
-tlsanvil|server|-connectionTimeout 1000 -parallelTests 8 -strength 1|444|452
+tlsanvil|server|-connectionTimeout 1000 -parallelTests 8 -strength 1|445|452
