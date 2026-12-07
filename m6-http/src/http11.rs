@@ -2305,8 +2305,17 @@ fn advance_tls(
             Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
             Ok(_) => {
                 progress = true;
-                tls.process_new_packets()
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if let Err(e) = tls.process_new_packets() {
+                    // rustls queues the fatal alert before returning the
+                    // error (wants_write() is true). Flush it before tearing
+                    // the connection down, or the peer gets neither an alert
+                    // nor a close. drain_writes is bounded and non-blocking:
+                    // it stops when the buffer is empty or the socket would
+                    // block. Best-effort: if the socket is already gone the
+                    // original error still decides the outcome.
+                    let _ = drain_writes(tls, stream);
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, e.to_string()));
+                }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(e)

@@ -13,13 +13,8 @@
 //!
 //! A ChangeCipherSpec as the first record reproduces it deterministically:
 //! rustls rejects it with `IllegalMiddleboxChangeCipherSpec`, which is a fatal
-//! `unexpected_message` alert, and m6-http then drops the alert on the error
-//! path. The fix is to flush rustls's queued alert before tearing the
-//! connection down; this test asserts the observable outcome, so it fails until
-//! that is done and then guards it.
-//!
-//! It is ignored because the defect is not fixed yet. Un-ignore it in the
-//! commit that fixes the teardown path.
+//! `unexpected_message` alert. The fix flushes rustls's queued alert before
+//! tearing the connection down; this test asserts the observable outcome.
 
 #![allow(
     clippy::disallowed_methods,
@@ -107,7 +102,6 @@ const BARE_CCS: &[u8] = &[0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
 const EXPECTED_ALERT: &[u8] = &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x0a];
 
 #[test]
-#[ignore = "the fatal alert is dropped on the handshake-error path; un-ignore when fixed"]
 fn a_failed_handshake_flushes_its_fatal_alert() {
     let fx = Fixture::new();
     let _svc = fx.start();
