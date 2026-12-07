@@ -81,7 +81,7 @@ fn trim(mut samples: Vec<f64>) -> Vec<f64> {
 }
 
 /// Time one batch of `cmp` calls over `base` and `peer`, in nanoseconds.
-fn time_batch(base: &[u8], peer: &[u8], cmp: &impl Fn(&[u8], &[u8]) -> bool) -> f64 {
+fn time_batch<T: ?Sized>(base: &T, peer: &T, cmp: &impl Fn(&T, &T) -> bool) -> f64 {
     let start = Instant::now();
     for _ in 0..BATCH {
         black_box(cmp(black_box(base), black_box(peer)));
@@ -94,12 +94,25 @@ fn time_batch(base: &[u8], peer: &[u8], cmp: &impl Fn(&[u8], &[u8]) -> bool) -> 
 /// `differing_peer` differs from `base` in exactly one byte, set by the
 /// caller. The equal peer is a fresh clone of `base`, so the equal class
 /// compares two distinct buffers and never a buffer with itself.
-fn measure(base: &[u8], differing_peer: &[u8], cmp: impl Fn(&[u8], &[u8]) -> bool) -> Report {
+///
+/// Generic over the compared type, so a `&str` comparison is timed on `&str`
+/// values built before the timing starts: converting bytes to `&str` inside the
+/// timed call measured UTF-8 validation, not the comparison.
+fn measure<T: ?Sized + ToOwned>(
+    base: &T,
+    differing_peer: &T,
+    cmp: impl Fn(&T, &T) -> bool,
+) -> Report
+where
+    T::Owned: std::borrow::Borrow<T>,
+{
+    use std::borrow::Borrow;
     let mut rng = rand::thread_rng();
-    let equal_peer = base.to_vec();
+    let equal_owned = base.to_owned();
+    let equal_peer: &T = equal_owned.borrow();
 
     for _ in 0..WARMUP {
-        black_box(cmp(base, &equal_peer));
+        black_box(cmp(base, equal_peer));
         black_box(cmp(base, differing_peer));
     }
 
@@ -110,13 +123,13 @@ fn measure(base: &[u8], differing_peer: &[u8], cmp: impl Fn(&[u8], &[u8]) -> boo
         // per-pass cache state cannot favour one class.
         let (eq_ns, diff_ns) = if rng.gen::<bool>() {
             (
-                time_batch(base, &equal_peer, &cmp),
+                time_batch(base, equal_peer, &cmp),
                 time_batch(base, differing_peer, &cmp),
             )
         } else {
             (
                 time_batch(base, differing_peer, &cmp),
-                time_batch(base, &equal_peer, &cmp),
+                time_batch(base, equal_peer, &cmp),
             )
         };
         equal.push(eq_ns);
@@ -140,7 +153,11 @@ fn eq_t<const N: usize>() -> f64 {
     let base: Vec<u8> = (0..N).map(|_| rng.gen()).collect();
     let mut differing = base.clone();
     differing[rng.gen_range(0..N)] ^= 0xff;
-    let report = measure(&base, &differing, m6_core::constant_time::eq);
+    let report = measure(
+        base.as_slice(),
+        differing.as_slice(),
+        m6_core::constant_time::eq,
+    );
     eprintln!(
         "eq({N}): t = {:.2}, equal {:.1} ns, differing {:.1} ns",
         report.t, report.ns_equal, report.ns_differing
@@ -155,7 +172,11 @@ fn subtle_eq_t<const N: usize>() -> f64 {
     let base: Vec<u8> = (0..N).map(|_| rng.gen()).collect();
     let mut differing = base.clone();
     differing[rng.gen_range(0..N)] ^= 0xff;
-    let report = measure(&base, &differing, |a, b| bool::from(a.ct_eq(b)));
+    let report = measure(
+        base.as_slice(),
+        differing.as_slice(),
+        |a: &[u8], b: &[u8]| bool::from(a.ct_eq(b)),
+    );
     eprintln!(
         "subtle({N}): t = {:.2}, equal {:.1} ns, differing {:.1} ns",
         report.t, report.ns_equal, report.ns_differing
@@ -170,12 +191,13 @@ fn eq_str_t<const N: usize>() -> f64 {
     let mut differing = base.clone();
     let pos = rng.gen_range(0..N);
     differing[pos] = if differing[pos] == b'a' { b'z' } else { b'a' };
-    let report = measure(&base, &differing, |a, b| {
-        m6_core::constant_time::eq_str(
-            std::str::from_utf8(a).expect("ASCII stays ASCII"),
-            std::str::from_utf8(b).expect("ASCII stays ASCII"),
-        )
-    });
+    let base = String::from_utf8(base).expect("ASCII stays ASCII");
+    let differing = String::from_utf8(differing).expect("ASCII stays ASCII");
+    let report = measure(
+        base.as_str(),
+        differing.as_str(),
+        m6_core::constant_time::eq_str,
+    );
     eprintln!(
         "eq_str({N}): t = {:.2}, equal {:.1} ns, differing {:.1} ns",
         report.t, report.ns_equal, report.ns_differing
