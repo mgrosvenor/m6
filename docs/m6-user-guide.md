@@ -937,14 +937,18 @@ Sections 7.5 to 7.14 install them, verify the stack, and cover logs, journal rot
 
 ### 7.1. Server preparation
 
-The server needs a dedicated user, a site directory, the auth signing keys and a *TLS* (Transport Layer Security) certificate.
-Create the user and the two directories first:
+The server needs one system user per service, a shared group, a site directory, the auth signing keys and a *TLS* (Transport Layer Security) certificate.
+Create the group, the users and the two directories first:
 
 ```bash
-useradd --system --no-create-home --shell /usr/sbin/nologin m6
+groupadd --system m6
+
+for u in m6-http m6-file m6-html m6-auth-login m6-auth-server render-cms; do
+    useradd --system --no-create-home --shell /usr/sbin/nologin --gid m6 "$u"
+done
 
 mkdir -p /var/www/my-blog
-chown m6:m6 /var/www/my-blog
+chown root:m6 /var/www/my-blog
 
 mkdir -p /etc/m6
 ```
@@ -1052,8 +1056,13 @@ rsync -av --delete \
   examples/05-cms/ \
   user@example.com:/var/www/my-blog/
 
-chown -R m6:m6 /var/www/my-blog
+chown -R root:m6 /var/www/my-blog
+mkdir -p /var/www/my-blog/logs
+chown render-cms:m6 /var/www/my-blog/content
+chown m6-http:m6 /var/www/my-blog/logs
 ```
+
+The tree is readable by every service through the `m6` group. The two subtrees a service writes belong to that service alone: `content/` to render-cms and `logs/` to m6-http.
 
 The production `site.toml` differs from Example 05 in two places.
 `domain` names the public site, and the backend `sockets` globs move from `/tmp/m6/` to `/run/m6/`, where a renderer writes its socket when no `M6_SOCKET_OVERRIDE` is set.
@@ -1083,6 +1092,7 @@ sockets = "/run/m6/m6-html*.sock"
 ### 7.4. Unit files
 
 One unit per process, six in total.
+Each runs as its own system user with the `m6` group as primary group, and none declares `RuntimeDirectory=m6`: the package and `tmpfiles.d` create `/run/m6` as 0770 `root:m6`, so a service binds its socket there but cannot take the directory from the others.
 The five backend units (m6-html, m6-file, m6-auth-login, m6-auth-check, render-cms) follow one pattern and differ in `Description`, `ExecStart`, `ReadWritePaths`, `ReadOnlyPaths`, and for the two auth units `LoadCredential` and `StateDirectory`.
 m6-http's unit names the system config as its second argument, adds `AmbientCapabilities` to bind port 443, `StateDirectory` for the generation ID, and `LimitMEMLOCK=infinity` for the pinned heap.
 
@@ -1095,12 +1105,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-html
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/local/bin/m6-html \
     /var/www/my-blog \
@@ -1135,12 +1141,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-html
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 Environment=M6_SOCKET_OVERRIDE=/run/m6/m6-html-%i.sock
 
@@ -1177,11 +1179,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-file
 Group=m6
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/local/bin/m6-file \
     /var/www/my-blog \
@@ -1211,11 +1210,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-auth-login
 Group=m6
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/local/bin/m6-auth-server \
     /var/www/my-blog \
@@ -1251,11 +1247,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-auth-server
 Group=m6
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/local/bin/m6-auth-server \
     /var/www/my-blog \
@@ -1304,11 +1297,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=render-cms
 Group=m6
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/var/www/my-blog/bin/render-cms \
     /var/www/my-blog \
@@ -1341,11 +1331,8 @@ After=network.target m6-html.service m6-file.service m6-auth-login.service m6-au
 
 [Service]
 Type=simple
-User=m6
+User=m6-http
 Group=m6
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 StateDirectory=m6-http
 StateDirectoryMode=0700
 LimitMEMLOCK=infinity
@@ -1374,7 +1361,7 @@ ReadOnlyPaths=/var/www/my-blog /etc/m6
 WantedBy=multi-user.target
 ```
 
-`AmbientCapabilities=CAP_NET_BIND_SERVICE` lets the unprivileged `m6` user bind port 443.
+`AmbientCapabilities=CAP_NET_BIND_SERVICE` lets the unprivileged `m6-http` user bind port 443.
 `StateDirectory=m6-http` creates `/var/lib/m6-http`, where a source node writes its generation ID as `genid`.
 `LimitMEMLOCK=infinity` is required by the default `[server] lock_memory`: a finite soft `RLIMIT_MEMLOCK` stops the start with exit 2, and the error names `LimitMEMLOCK=infinity` and `ulimit -l unlimited`.
 `[server] lock_memory = false` runs unpinned.
@@ -1726,13 +1713,17 @@ Run it from `examples/07-dev-to-production` and open `https://localhost:8443`.
 
 ### 8.3. First-time server setup
 
-On the server, create the user, the site directory and the auth keys, then write the production system config:
+On the server, create the group, the users, the site directory and the auth keys, then write the production system config:
 
 ```bash
-useradd --system --no-create-home --shell /usr/sbin/nologin m6
+groupadd --system m6
+
+for u in m6-http m6-file m6-html m6-auth-login m6-auth-server render-cms; do
+    useradd --system --no-create-home --shell /usr/sbin/nologin --gid m6 "$u"
+done
 
 mkdir -p /var/www/my-blog
-chown m6:m6 /var/www/my-blog
+chown root:m6 /var/www/my-blog
 
 mkdir -p /etc/m6
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -out /etc/m6/auth.pem
@@ -1805,7 +1796,7 @@ rsync -av --delete \
   --exclude 'target/' \
   ./ "$SERVER:$REMOTE_SITE/"
 
-ssh "$SERVER" chown -R m6:m6 "$REMOTE_SITE"
+ssh "$SERVER" chown -R root:m6 "$REMOTE_SITE"
 
 if [[ "$1" == "--binary" ]]; then
   cargo build --release -p render-cms-prod

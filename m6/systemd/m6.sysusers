@@ -1,4 +1,27 @@
-# The one user every m6 daemon runs as, and the group it shares. Created
-# exactly the way docs/m6-user-guide.md §7.1 creates it: a system user with no
-# home directory and no login shell. The `u` type also creates the group.
-u m6 - "m6 service user" - /usr/sbin/nologin
+# The system users the m6 daemons run as, one per service, and the one group
+# they share. This is the generic least-privilege model: a fault in one
+# public-facing service must not reach another service's state beyond what the
+# shared m6 group grants.
+#
+# `m6` is a group only. Each daemon runs as its own system user whose primary
+# group is `m6`, so every service can bind its socket in /run/m6 (0770
+# root:m6) and read each other's group-readable files. No single `m6` user
+# exists, and no user has a home or a login shell.
+#
+# The same users and group are created imperatively by the package postinst,
+# which is the source of truth in a container or chroot where systemd is not
+# PID 1 and systemd-sysusers never runs. The postinst is idempotent.
+#
+# m6-md and m6-auth-cli are command-line tools an operator runs, so they get
+# no system user.
+
+# The shared group.
+g m6 - -
+
+# One user per serving daemon, primary group m6.
+u m6-http        -:m6 "m6-http reverse proxy and cache" - /usr/sbin/nologin
+u m6-file        -:m6 "m6-file asset service"           - /usr/sbin/nologin
+u m6-html        -:m6 "m6-html renderer"                - /usr/sbin/nologin
+u m6-redirect    -:m6 "m6-redirect engine"              - /usr/sbin/nologin
+u m6-auth-server -:m6 "m6-auth server"                  - /usr/sbin/nologin
+u m6-monitor     -:m6 "m6-monitor"                      - /usr/sbin/nologin

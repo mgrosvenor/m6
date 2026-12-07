@@ -3,8 +3,9 @@
 # This crate is a packaging crate, not a Rust library: its one Rust source
 # file is a doc comment. It collects the eight application binaries and the
 # files that belong
-# to them (their systemd template units, the `m6` user, the shared directories
-# and the example configs) into one `.deb`, so a node installs `m6` and gets
+# to them (their systemd template units, the `m6` group, one system user per
+# serving daemon, the shared directories and the example configs) into one
+# `.deb`, so a node installs `m6` and gets
 # the whole platform. The layout the package installs is `docs/m6-install.md`.
 #
 # The crate is `publish = false`: it is the Debian package and is never meant
@@ -32,10 +33,10 @@ extended-description = """\
 The m6 web platform applications, one package for all of them:
 m6-http, m6-file, m6-html, m6-redirect, m6-auth-server and m6-monitor
 (the serving daemons), plus m6-md and m6-auth-cli (the command-line tools).
-The package also ships one systemd template unit per daemon, the `m6`
-system user, the shared /etc/m6 and /run/m6 directories, and example
-configs under /usr/share/m6/examples. No keys, certificates or secrets are
-packaged."""
+The package also ships one systemd template unit per daemon, the `m6` group,
+one system user per serving daemon, the shared /etc/m6 and /run/m6
+directories, and example configs under /usr/share/m6/examples. No keys,
+certificates or secrets are packaged."""
 maintainer-scripts = "debian"
 changelog          = "debian/changelog"
 assets = [
@@ -63,9 +64,10 @@ assets = [
     ["systemd/m6-auth-server@.service", "usr/lib/systemd/system/", "644"],
     ["systemd/m6-monitor@.service",     "usr/lib/systemd/system/", "644"],
 
-    # The `m6` user and the shared directories, declaratively, for a systemd
-    # boot. The postinst creates the same user and directories imperatively so
-    # an install in a container or chroot (no systemd running) also gets them.
+    # The `m6` group, the per-service users and the shared directories,
+    # declaratively, for a systemd boot. The postinst creates the same users
+    # and directories imperatively so an install in a container or chroot (no
+    # systemd running) also gets them.
     ["systemd/m6.sysusers", "usr/lib/sysusers.d/m6.conf", "644"],
     ["systemd/m6.tmpfile",  "usr/lib/tmpfiles.d/m6.conf",  "644"],
 

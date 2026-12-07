@@ -3,9 +3,10 @@ set -e
 
 # Drop the units from systemd's view when the package goes away. The unit files
 # themselves are package-owned and dpkg removes them; this only refreshes the
-# running manager. The m6 user and the shared directories stay behind, because
-# more than one package and the operator's config both use them, and removing a
-# shared system user on one package's removal would break the rest.
+# running manager. The m6 group, the service users and the shared directories
+# stay behind, because more than one package and the operator's config both use
+# them, and removing a shared system user on one package's removal would break
+# the rest.
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload || true

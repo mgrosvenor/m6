@@ -1051,7 +1051,7 @@ jobs:
         run: cargo install --locked cargo-deb
 
       # `cargo deb -p m6` builds the eight application binaries in release and
-      # packages them with their units, user, directories and example configs.
+      # packages them with their units, users, directories and example configs.
       # The .deb lands in target/debian/.
       - name: Build the .deb
         run: cargo deb -p m6

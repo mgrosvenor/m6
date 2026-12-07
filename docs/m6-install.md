@@ -25,8 +25,8 @@ The site, its rendered files, its config and its secrets belong to the site's ow
 ## 2. One package, not eight
 
 The package ships one `.deb` rather than one per application, and the reason is simplicity.
-One package means one version to pin, one dependency for a site's package to declare, and one user and one set of directories declared once instead of eight times.
-A node installs `m6` and gets every tool, and the cost of the binaries a given node does not run is tens of megabytes of disk, which is small beside the operational cost of eight packages that each own a slice of one shared user and directory.
+One package means one version to pin, one dependency for a site's package to declare, and one group, one set of per-service users and one set of directories declared once instead of eight times.
+A node installs `m6` and gets every tool, and the cost of the binaries a given node does not run is tens of megabytes of disk, which is small beside the operational cost of eight packages that each own a slice of one shared group and directory.
 
 Table 1 gives the four things that decide the shape.
 
@@ -34,8 +34,8 @@ Table 1 gives the four things that decide the shape.
 |---|---|
 | How many packages | one, `m6` |
 | Which binaries | all eight applications |
-| How the user is made | `sysusers.d` on a systemd host, the postinst everywhere |
-| How the directories are made | `tmpfiles.d` and the unit files on a systemd host, the postinst everywhere |
+| How the users are made | `sysusers.d` on a systemd host, the postinst everywhere |
+| How the directories are made | `tmpfiles.d` on a systemd host, the postinst everywhere |
 
 **Table 1: the package's shape.**
 
@@ -47,14 +47,15 @@ Table 2 lists every path the package installs.
 |---|---|---|
 | `/usr/bin/m6-http`, `m6-file`, `m6-html`, `m6-redirect`, `m6-auth-server`, `m6-monitor`, `m6-md`, `m6-auth-cli` | the eight applications | root |
 | `/usr/lib/systemd/system/m6-http@.service` and the five sibling `m6-*@.service` units | one template unit per daemon | root |
-| `/usr/lib/sysusers.d/m6.conf` | the `m6` user and group declaration | root |
+| `/usr/lib/sysusers.d/m6.conf` | the `m6` group and the per-service user declarations | root |
 | `/usr/lib/tmpfiles.d/m6.conf` | the `/etc/m6` and `/run/m6` directory declarations | root |
 | `/usr/share/m6/examples/` | example `site.toml` and one config per application | root |
 
 **Table 2: every path the package installs.**
 
 The template units are installed but never enabled or started, because a unit names the site directory and config the operator writes first.
-The `m6` user has no home and no login shell, exactly as the user guide creates it.
+Each service user has no home and no login shell, exactly as the user guide creates it.
+`/run/m6` is 0770 owned by `root` with group `m6`, so every service user can bind its socket there while unrelated users cannot.
 The per-service state directories (`/var/lib/m6-auth`, `/var/lib/m6-http`, `/var/lib/m6-monitor`, `/var/lib/m6-redirect`) are created by the units' own `StateDirectory=` lines when the unit starts, not by the package.
 
 ## 4. Installing
@@ -65,13 +66,13 @@ Install the built `.deb` directly:
 sudo apt install ./m6_1.21.0_amd64.deb
 ```
 
-The postinst creates the `m6` user and group and the `/etc/m6` and `/run/m6` directories, so an install in a container or chroot with no systemd running gets them too.
+The postinst creates the `m6` group, the per-service users and the `/etc/m6` and `/run/m6` directories, so an install in a container or chroot with no systemd running gets them too.
 Confirm the install:
 
 ```sh
 m6-http --version
 ls -ld /etc/m6 /run/m6
-getent passwd m6
+getent passwd m6-http m6-file m6-html m6-redirect m6-auth-server m6-monitor
 ls /usr/lib/systemd/system/m6-*.service
 ```
 
@@ -109,7 +110,7 @@ A newer release is a newer `.deb` with a higher version:
 sudo apt install ./m6_1.22.0_amd64.deb
 ```
 
-dpkg replaces the binaries and the unit files, the postinst re-runs and is a no-op for the user and directories that already exist, and the running units keep running the old binaries until they are restarted.
+dpkg replaces the binaries and the unit files, the postinst re-runs and is a no-op for the users and directories that already exist, and the running units keep running the old binaries until they are restarted.
 Restart them to run the new build:
 
 ```sh
@@ -127,7 +128,7 @@ sudo apt remove m6
 ```
 
 dpkg removes the binaries, units and examples.
-The `m6` user and the `/etc/m6`, `/run/m6` and `/var/lib/m6-*` directories stay, because more than one package and the operator's config use them, and removing a shared system user when one package goes would break the rest.
+The `m6` group, the service users and the `/etc/m6`, `/run/m6` and `/var/lib/m6-*` directories stay, because more than one package and the operator's config use them, and removing a shared system user when one package goes would break the rest.
 
 Rolling back a release is reinstalling the previous `.deb`:
 

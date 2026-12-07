@@ -1,19 +1,26 @@
 #!/bin/sh
 set -e
 
-# The one user every m6 daemon runs as, created exactly the way
-# docs/m6-user-guide.md §7.1 creates it. The sysusers.d file in this package
-# declares the same user for a systemd host; these calls make the install work
-# in a container or chroot where systemd is not PID 1, and they are no-ops when
-# the user already exists (for example, created by systemd-sysusers first).
-getent group m6 >/dev/null 2>&1 || groupadd --system m6
-getent passwd m6 >/dev/null 2>&1 || \
-    useradd --system --gid m6 --no-create-home --shell /usr/sbin/nologin m6
+# The system users the m6 daemons run as, one per service, and the one group
+# they share. The declarative twin is /usr/lib/sysusers.d/m6.conf; these calls
+# make an install in a container or chroot (no systemd, no systemd-sysusers)
+# get the same users. Every mutation is guarded by an existence check, so
+# running it twice changes nothing.
 
-# The shared directories, the same layout the tmpfiles.d file declares. `-o`
-# and `-g` set the owner; an existing directory keeps its ownership.
+# The shared group first: every service user's primary group references it.
+getent group m6 >/dev/null 2>&1 || groupadd --system m6
+
+# One user per serving daemon, primary group m6, no home, no login shell.
+# m6-md and m6-auth-cli are operator-run tools and get no system user.
+for u in m6-http m6-file m6-html m6-redirect m6-auth-server m6-monitor; do
+    getent passwd "$u" >/dev/null 2>&1 || \
+        useradd --system --no-create-home --shell /usr/sbin/nologin --gid m6 "$u"
+done
+
+# The shared directories, the same layout the tmpfiles.d file declares.
+# /run/m6 is 0770 root:m6 so every service in the m6 group can bind its socket.
 install -d -o root -g m6 -m 0750 /etc/m6
-install -d -o m6  -g m6 -m 0750 /run/m6
+install -d -o root -g m6 -m 0770 /run/m6
 
 # Make the units visible to systemd when systemd is running.
 if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then

@@ -7,12 +7,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-redirect
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 StateDirectory=m6-redirect
 StateDirectoryMode=0700

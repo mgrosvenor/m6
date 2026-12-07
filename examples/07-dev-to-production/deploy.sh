@@ -13,7 +13,7 @@ rsync -av --delete \
   --exclude 'target/' \
   ./ "$SERVER:$REMOTE_SITE/"
 
-ssh "$SERVER" chown -R m6:m6 "$REMOTE_SITE"
+ssh "$SERVER" chown -R root:m6 "$REMOTE_SITE"
 
 if [[ "$1" == "--binary" ]]; then
   cargo build --release -p render-cms

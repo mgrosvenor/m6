@@ -6,12 +6,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-file
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/bin/m6-file /srv/m6/%i/apps/file /etc/m6/%i/m6-file.conf
 

@@ -11,12 +11,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-auth-server
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/bin/m6-auth-server /srv/m6/%i /etc/m6/%i/m6-auth.conf
 

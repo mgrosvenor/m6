@@ -12,12 +12,8 @@ After=network.target m6-html@%i.service m6-file@%i.service m6-redirect@%i.servic
 
 [Service]
 Type=simple
-User=m6
+User=m6-http
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 # A source node writes the site's generation ID here.
 StateDirectory=m6-http

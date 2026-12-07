@@ -8,12 +8,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-monitor
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 # The history file and the journal cursor live here.
 StateDirectory=m6-monitor

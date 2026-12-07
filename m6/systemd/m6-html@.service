@@ -9,12 +9,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-html
 Group=m6
-
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 ExecStart=/usr/bin/m6-html /srv/m6/%i/apps/html /etc/m6/%i/m6-html.conf
 

@@ -798,13 +798,13 @@ A connection is served until the peer closes it or 100 requests have gone by, an
 The connection table starts at the `connections` limit, its maximum is lowered by the process's open-file limit, and a client arriving at the ceiling waits in the kernel's listen backlog.
 More cores means more instances of the service.
 
-The systemd unit has to supply four things: the two positional arguments, the user and group the socket directory is owned by, `RuntimeDirectory=m6` with `RuntimeDirectoryMode=0750`, and `ReadWritePaths` naming what this service writes.
+The systemd unit has to supply three things: the two positional arguments, its own system user with the `m6` group as primary group (the group that owns `/run/m6` at 0770 `root:m6`), and `ReadWritePaths` naming what this service writes.
 It also supplies `LoadCredential` for each secret and `StateDirectory` for a database, as `m6-user-guide.md` §7.2, "Secrets and state", sets out.
 `m6-user-guide.md` §7.4, "Unit files", carries a complete unit per service.
 
 **`ReadWritePaths` must name only paths that exist.**
 An absent path fails mount namespace setup with `226/NAMESPACE` and the unit never starts, so a service claiming `/run/m6` on a node with no socket backends does not come up.
-`RuntimeDirectory` guarantees what must exist.
+The package's `tmpfiles.d` file and postinst guarantee `/run/m6` exists.
 A `-` prefix on a path tolerates its absence, and the unit then starts on a misconfigured node with weaker isolation than intended.
 
 A service can prove it holds all of this with one call, and §7 is that call.
