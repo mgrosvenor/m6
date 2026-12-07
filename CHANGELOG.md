@@ -47,7 +47,7 @@ The released versions, newest first:
 
 ## 1.20.1, 2026-12-07
 
-**Every secret m6 compares itself is compared in constant time, a TLS connection closes with a close_notify on a graceful teardown and with nothing after a fatal alert, and every parser now has a fuzz target and a recorded TLS attack-suite floor.**
+**Every secret m6 compares itself is compared in constant time through the audited `subtle` crate, a TLS connection closes with a close_notify on a graceful teardown and with nothing after a fatal alert, and the parsing entry points a peer or a file reaches now each have a fuzz target and a recorded TLS attack-suite floor.**
 
 ### Security
 
@@ -59,14 +59,14 @@ The released versions, newest first:
 - **Every secret comparison m6 owns goes through one constant-time helper.**
   A plain `==` over secret bytes returns at the first differing byte, so the time it takes reveals how many leading bytes matched.
   m6 compared the CSRF cookie token, the flash-cookie HMAC digest and the password confirmation fields with that operator.
-  A new `m6_core::constant_time` module provides `eq` and `eq_str`, and each of those comparisons now calls it.
+  A new `m6_core::constant_time` module provides `eq` and `eq_str` on top of the audited `subtle` crate, and each of those comparisons now calls it.
   Comparisons delegated to a library that promises constant time (bcrypt for passwords, `jsonwebtoken` for signatures, `webauthn-rs` for passkey challenges) stay delegated.
   Verified by `m6-core/tests/secret_comparisons.rs`, which reads every workspace `src` file and fails on a plain `==` or `!=` over a secret-named value.
 
 - **A login for an unknown username and a login for a wrong password take the same time.**
   The login route verifies a missing user against a fixed cost-12 bcrypt hash, so both failures do the same expensive work, and the answer names no reason.
   `m6-auth-server/tests/login_timing.rs` measures the two over the wire with the dudect method and fails when the timing distributions differ.
-  `m6-core/tests/constant_time_dudect.rs` measures `eq` under equal inputs and inputs that differ in one byte and fails when Welch's t-test finds the two distributions differ.
+  `m6-core/tests/constant_time_dudect.rs` measures `eq` and `eq_str` under equal inputs and inputs that differ in one byte, after an untimed warm-up and with both tails trimmed, and fails when Welch's t-test finds the two distributions differ. A control measurement runs `subtle` directly through the same harness, so a failing run tells a harness fault from a wrapper fault.
   Both timing tests are `#[ignore]`, because they measure wall-clock time and need the machine to themselves, and the `timing` job in `.github/workflows/ci.yml` runs them alone in release mode, one test at a time.
 
 - **A failed TLS handshake sends its fatal alert and then closes.**
@@ -86,8 +86,8 @@ The released versions, newest first:
 
 ### Added
 
-- **A libFuzzer target for every parser.**
-  The new `fuzz/` workspace holds 13 targets, one per parsing entry point: the HTTP/1 request line and headers, HTTP/2 frames and HPACK, HTTP/3 frames and QPACK, path and query handling, the redirect list, auth claims, JWT decoding, cookies, `site.toml`, Markdown and templates.
+- **A libFuzzer target for each parsing entry point a peer or a file reaches.**
+  The new `fuzz/` workspace holds 14 targets, one per entry point: the HTTP/1 request line and headers, HTTP/2 frames and HPACK, HTTP/3 frames and QPACK, path and query handling, the redirect list, auth claims, JWT decoding, cookies, `site.toml`, multipart form-data uploads, Markdown and templates.
   Three private parsers gained public entry points for the targets: `m6_core::config::parse_site_toml`, `m6_http::http2::parse_frames` and `m6_http::http2::hpack_roundtrip`.
   Each target commits a seed corpus under `fuzz/corpus/<target>/`, and a found crash becomes a regression test in the owning crate before the defect is fixed.
   The `fuzz` job in `.github/workflows/fuzz.yml` runs every target for 60 seconds on each pull request and for 10 minutes on a schedule, and a skipped or unbuildable target fails the job.
