@@ -547,7 +547,7 @@ pub fn load(config_path: &Path, site_dir: &Path) -> anyhow::Result<RendererConfi
 /// Parse one `site.toml` body held in memory, without reading any file.
 ///
 /// The fuzz and test entry point for the config format: it runs the same
-/// [`toml::from_str`], limits and [`parse_config`] steps as [`load_traced`]
+/// [`toml::from_str`], limits and `parse_config` steps as [`load_traced`]
 /// and skips only the file read and the optional secrets merge. A body that
 /// parses here parses there.
 pub fn parse_site_toml(raw: &str, site_dir: &Path) -> anyhow::Result<RendererConfig> {
