@@ -2989,7 +2989,7 @@ impl Http2Conn {
 /// preface, with a handler that never dispatches a request.
 ///
 /// The fuzz and test entry point for the frame parser: it feeds bytes into the
-/// same [`Http2Conn::process_frame`] loop a live connection drives, so a
+/// same `Http2Conn::process_frame` loop a live connection drives, so a
 /// remote peer's bytes reach every header, length and shape check without a
 /// socket in the way. Returns the first parse error, or `Ok` when the input
 /// holds no complete frame left to parse.
@@ -3278,7 +3278,7 @@ fn decode_hpack(
 /// Validate then decode one HPACK block, exactly the production sequence.
 ///
 /// The fuzz and test entry point for HPACK: `check_hpack_block` runs
-/// [`validate_hpack_block`] and the frame handlers then run [`decode_hpack`]
+/// `validate_hpack_block` and the frame handlers then run `decode_hpack`
 /// on what survived, so this is the exact boundary a remote peer reaches.
 /// The `hpack` crate carries a known panic on malformed input (RUSTSEC-2023-0084),
 /// and this function is what a fuzz target drives to prove the validator keeps
