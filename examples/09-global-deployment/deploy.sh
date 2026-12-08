@@ -121,7 +121,7 @@ rsync -az --delete \
 
 # Set ownership (skip if deploying locally — may not have sudo)
 # shellcheck disable=SC2086
-ssh $SSH_OPTS "$ORIGIN" "id m6 &>/dev/null && chown -R m6:m6 '$SITE_DIR' || true"
+ssh $SSH_OPTS "$ORIGIN" "getent group m6 &>/dev/null && chown -R root:m6 '$SITE_DIR' || true"
 
 # Rebuild posts.json from markdown on the server
 # shellcheck disable=SC2086
@@ -167,7 +167,7 @@ if $DEPLOY_ALL && [[ ${#CACHE_NODES[@]} -gt 0 ]]; then
                 "$SCRIPT_DIR/../07-dev-to-production/" \
                 "$target:$SITE_DIR/"
             # shellcheck disable=SC2086
-            ssh $SSH_OPTS "$target" "id m6 &>/dev/null && chown -R m6:m6 '$SITE_DIR' || true"
+            ssh $SSH_OPTS "$target" "getent group m6 &>/dev/null && chown -R root:m6 '$SITE_DIR' || true"
             echo "  ✓ $name done"
         ) &
         PIDS+=($!)

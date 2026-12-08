@@ -129,19 +129,27 @@ When `secrets_file` points to a file that exists, it's merged in and wins on con
 ## First-time server setup
 
 ```bash
-# Create system user
-useradd --system --no-create-home --shell /usr/sbin/nologin m6
+# One system user per service, all with the m6 group as primary group
+groupadd --system m6
+for u in m6-http m6-file m6-html m6-auth-server render-cms; do
+    useradd --system --no-create-home --shell /usr/sbin/nologin --gid m6 "$u"
+done
 
-# Create site directory
+# Create site directory, readable by every service through the m6 group
 mkdir -p /var/www/my-blog
-chown m6:m6 /var/www/my-blog
+chown root:m6 /var/www/my-blog
+
+# The socket directory, 0770 root:m6. A tmpfiles.d line recreates it at boot.
+cat > /etc/tmpfiles.d/m6.conf << 'CONF'
+d /run/m6 0770 root m6 -
+CONF
+systemd-tmpfiles --create /etc/tmpfiles.d/m6.conf
 
 # Generate production auth keys
 mkdir -p /etc/m6
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -out /etc/m6/auth.pem
 openssl pkey -in /etc/m6/auth.pem -pubout -out /etc/m6/auth.pub
-chown m6:m6 /etc/m6/auth.pem /etc/m6/auth.pub
-chmod 600 /etc/m6/auth.pem
+chmod 600 /etc/m6/auth.pem /etc/m6/auth.pub
 
 # Create production system config
 cat > /etc/m6/my-blog.toml << 'TOML'
@@ -219,7 +227,7 @@ rsync -av --delete \
   --exclude 'target/' \
   ./ "$SERVER:$REMOTE_SITE/"
 
-ssh "$SERVER" chown -R m6:m6 "$REMOTE_SITE"
+ssh "$SERVER" chown -R root:m6 "$REMOTE_SITE"
 
 if [[ "$1" == "--binary" ]]; then
   cargo build --release -p render-cms
