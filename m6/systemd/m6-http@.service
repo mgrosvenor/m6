@@ -15,10 +15,6 @@ Type=simple
 User=m6-http
 Group=m6
 
-# A source node writes the site's generation ID here.
-StateDirectory=m6-http
-StateDirectoryMode=0700
-
 # m6-http pins its heap by default ([server] lock_memory), which needs an
 # unlimited soft RLIMIT_MEMLOCK.
 LimitMEMLOCK=infinity
