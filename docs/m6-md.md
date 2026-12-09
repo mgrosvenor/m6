@@ -156,7 +156,7 @@ The index links each post with `/blog/{{ doc.stem }}`, because `path` carries no
 
 m6-html reads a static params file when it builds its routes, at start and again on each `POST /genid` reload.
 A running renderer keeps serving the old document array until one of those happens, so run m6-md again after a post changes and then restart the renderer or reload it.
-[`m6-http.md`](m6-http.md) owns `/genid` and the cache, and Example 02 in [`m6-user-guide.md`](m6-user-guide.md) is the full site with both templates.
+[`m6-http.md`](m6-http.md) owns the cache and its purge, and Example 02 in [`m6-user-guide.md`](m6-user-guide.md) is the full site with both templates.
 
 ## 7. Errors and exit codes
 
@@ -199,6 +199,6 @@ Table 5 gives the sources for the subjects around it.
 | `m6-core/src/site.rs`, [`m6-core-reference.md`](m6-core-reference.md) §4.6 | the renderer's static params, read at start and on reload |
 | [`m6-user-guide.md`](m6-user-guide.md) | Example 02, the blog that serves this output, with both templates |
 | [`m6-site-toml.md`](m6-site-toml.md) | `[[route]]` and the renderer `params` key |
-| [`m6-http.md`](m6-http.md) | `/genid`, the cache, and when a change clears it |
+| [`m6-http.md`](m6-http.md) | the cache, and when a purge clears it |
 
 **Table 5: where the code and the surrounding subjects are written down.**

@@ -1,0 +1,7 @@
+# The fuzz build output and libFuzzer's scratch directories. The seed corpus
+# under corpus/ is committed; libFuzzer writes its findings there too, but CI
+# runs from a clean checkout and any local finding is either committed as a
+# regression test (then a fix) or discarded.
+target
+artifacts
+coverage

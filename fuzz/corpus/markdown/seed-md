@@ -1,0 +1,14 @@
+# Hello
+
+Some **bold** and *italic* text with a [link](https://example.com).
+
+| a | b |
+|---|---|
+| 1 | 2 |
+
+- [x] done
+- [ ] todo
+
+Footnote[^1] and ~~strikethrough~~ and autolink https://example.com.
+
+[^1]: the note.

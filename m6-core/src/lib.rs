@@ -5,6 +5,7 @@ pub mod client;
 pub mod compress;
 pub mod conditional;
 pub mod config;
+pub mod constant_time;
 pub mod cookie;
 pub mod dict;
 pub mod dns;

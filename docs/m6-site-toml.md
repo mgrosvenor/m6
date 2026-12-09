@@ -204,7 +204,7 @@ m6-http "$SITE" "$SITE/configs/m6-http-dev.toml"
 ExecStart=/usr/local/bin/m6-http /var/www/my-blog /etc/m6/my-blog.toml
 ```
 
-The system config accepts `[server]`, `[node]`, `[auth]`, `[genid]`, `[cache]` and `[limits]`.
+The system config accepts `[server]`, `[node]`, `[auth]`, `[registration]`, `[cache]` and `[limits]`.
 Everything else comes from `site.toml`.
 
 The merge rules:
@@ -264,10 +264,10 @@ In it the service `[log]` is the one key with two homes, and every other key has
 |---|---|---|
 | `[site]` name, domain, redirect_www, describedby | `site.toml` | The identity every node shares |
 | `[node]` name | System config | Names this node |
-| `[server]` bind, tls_cert, tls_key, h2c_bind, internal_binds, internal_peers, redirect_bind, warm_on_start, lock_memory, max_requests_per_connection, reuse_port, reuse_port_processes, process_index, status_bind, served_hosts, redirect_unmatched_to | System config | Differs per node |
+| `[server]` bind, tls_cert, tls_key, h2c_bind, registration_bind, internal_binds, internal_peers, redirect_bind, warm_on_start, lock_memory, max_requests_per_connection, reuse_port, reuse_port_processes, process_index, status_bind, served_hosts, redirect_unmatched_to | System config | Differs per node |
 | `[server]` backend_timeout_secs, allowed_methods | `site.toml` | How the site's routes are served, the same on every node |
 | `[auth]` | System config | The checker it names runs on this node |
-| `[genid]` | System config | Who may publish the site's generation, and which node follows which |
+| `[registration]` | System config | Who may purge and read the cache status, and which origin a cache node follows |
 | `[cache] dir` | System config | The disk cache directory is one node's state |
 | `[limits.<name>]` | System config | The start and maximum of this node's buffers and queues, memory a node owns |
 | `[health]` enabled, path | `site.toml` | The endpoint layout every node shares |
@@ -329,6 +329,7 @@ A serving node requires `bind`, the certificate and the key, and every other key
 | `tls_key` | string | yes, except in redirect mode | Absolute path to a PEM key |
 | `backend_timeout_secs` | integer | no | Default `30`. The seconds one backend request may take, connect, write and read included, before m6-http gives up on it |
 | `h2c_bind` | string | no | `"ip:port"`. A plain-TCP HTTP/2 listener for a private backbone, which needs `internal_binds` |
+| `registration_bind` | string | no | `"ip:port"` in a local range. The origin's cache-control listener, a plain-TCP line protocol caches connect to so the origin can push purges. Unset means no control channel. It admits only the peers in `internal_peers` |
 | `internal_binds` | list of strings | when `h2c_bind` is set | `[h2c_bind]`, an `"ip:port"` in a local range, makes the h2c listener internal. `[]` makes it public |
 | `internal_peers` | list of strings | when `internal_binds` is not empty | IP addresses in a local range. The only peers the internal h2c listener accepts, and a connection from any other address is closed |
 | `max_requests_per_connection` | integer | no | Default `100`, and `0` is a config error. The most requests one HTTP/1.1 connection serves before m6-http closes it, so a client that makes more than this many HTTP/1.1 requests reconnects, with a new TLS handshake. |
@@ -455,7 +456,7 @@ backend = "m6-html"
 
 The `[auth]` table names the authority m6-http asks about a credential.
 Table 7 gives its one key.
-Every gated path needs a running checker: a route `require` and a source node's `/genid`.
+Every gated path needs a running checker: a route `require` and an origin's `PURGE` and `GET /m6/status`.
 
 | Key | Type | Required | Notes |
 |---|---|---|---|
@@ -468,7 +469,7 @@ A 404 stops the start with exit 2.
 A member that cannot be reached is a warning, and so is any other status while another member answers 401 or 503.
 When no member answers 401 or 503 and at least one answered something else, the start stops with exit 2.
 
-Every credential gate sends one `POST /check` under a 50 ms deadline (`CHECK_DEADLINE` in `m6-http/src/auth.rs`): a route `require` and a source node's `read_require` and `write_require`.
+Every credential gate sends one `POST /check` under a 50 ms deadline (`CHECK_DEADLINE` in `m6-http/src/auth.rs`): a route `require` and an origin's `read_require` and `write_require`.
 A request with no credential is refused before the call.
 A 401 from the checker is a refusal, and a 200 identity without the claim is 403.
 A checker that does not answer, or answers something the edge cannot use, gives 503 with `Retry-After: 1` (`parse_check` in `m6-core/src/auth.rs`).
@@ -588,57 +589,49 @@ Table 12 gives the four variables a `[[route_group]]` path can use, each filled 
 **Table 12: the four `[[route_group]]` path variables.**
 Every relative path is measured from the part of the glob before its first wildcard.
 
-### 4.11. `[genid]`
+### 4.11. `[registration]`
 
-The `[genid]` table gives a node one of two roles.
-With the two claims it is the source of its site's generation ID, and it opens the endpoint that reads and advances that ID.
-With `upstream` it is a cache node, and it follows the source's ID.
+The `[registration]` table gives a node one of two roles.
+With the two claims it is the origin of the site's cache, and it answers `PURGE` and `GET /m6/status`.
+With `origin` it is a cache node, and it registers with that origin over one open control connection.
 Table 13 gives its keys.
 The two shapes do not mix, and the table belongs to the system config.
 
 | Key | Type | Default | Notes |
 |---|---|---|---|
-| `read_require` | string | none | `"role:<name>"` or `"group:<name>"`. A `GET /genid` needs an identity with this claim. Source only |
-| `write_require` | string | none | The same, for `POST /genid`, which advances the generation. Source only |
-| `upstream` | string | none | A `[[backend]]` name whose entry has a `url`. Present makes this node a cache node. Cache node only |
-| `token_file` | string | none | Absolute path to a token with the source's read claim. The heartbeat and a forwarded `/genid` send it. Cache node only |
-| `heartbeat_secs` | integer | 10 | Seconds between heartbeats. Cache node only |
+| `read_require` | string | none | `"role:<name>"` or `"group:<name>"`. A `GET /m6/status` (and `HEAD`) needs an identity with this claim. Origin only |
+| `write_require` | string | none | The same, for `PURGE`, which evicts a path from every cache. Origin only |
+| `origin` | string | none | `"host:port"` of the origin's control-channel listener, `[server] registration_bind`. Present makes this node a cache node. Cache node only |
 
-**Table 13: the `[genid]` keys.**
-A source sets both claims or neither, and needs `[auth] backend` for either.
-A source's `GET` and `POST /genid` send their credential to that checker too.
-A cache node sets `upstream` and `token_file`, and needs `[auth]` for nothing, because the source authorises the caller.
+**Table 13: the `[registration]` keys.**
+An origin sets both claims or neither, and needs `[auth] backend` for either.
+A node with no claims answers no control endpoint: `PURGE` is the 501 the method check gives, and `/m6/status` is a route miss.
+A cache node sets `origin` and needs `[auth]` for nothing, because the origin authorises the caller.
 
 The start is refused with exit 2 for any of these:
 
 - A table with only one claim, a claim that names no role or group, or a claim without `[auth] backend`.
-- `upstream` that names no `[[backend]]` with a `url`, or that is set without `token_file`.
-- `token_file` that is relative, unreadable or empty.
-- `heartbeat_secs = 0`.
-- `read_require` or `write_require` beside `upstream`.
-- `token_file` or `heartbeat_secs` without `upstream`.
+- A claim beside `origin`, or `origin` with no value.
+- `[cache] dir` without `origin`, which §4.12 lists.
 
-A source needs `StateDirectory=` in its unit, because the ID is written to `$STATE_DIRECTORY/genid`.
-A source with `[genid]` and no `StateDirectory=` exits 2, and `--dump-config` still prints and exits 0.
-A cache node holds no file and needs no `StateDirectory=`.
+At a real start, after the start-up record, an `origin` that is not `"host:port"`, has a non-numeric port, or names a host that does not resolve is also exit 2.
+The origin keeps its change counter in memory and holds no file, and a cache node holds none either, so no node needs `StateDirectory=` for cache control.
 
 ```toml
 [auth]
 backend = "m6-auth-check"
 
-[genid]
+[registration]
 read_require  = "role:monitor"
 write_require = "role:editor"
 ```
 
-A cache node's table names the origin and the token it reads with.
-The token file is a credential, delivered like every other one, for example `/run/credentials/<unit>/genid-read` from `LoadCredential=`.
+A cache node's table names the origin's control-channel listener.
+The listener is `[server] registration_bind` on the origin, and the origin admits only the peers in `internal_peers`.
 
 ```toml
-[genid]
-upstream       = "origin"
-token_file     = "/run/credentials/m6-http.service/genid-read"
-heartbeat_secs = 10
+[registration]
+origin = "10.0.0.1:8081"
 ```
 
 Section 4.12 adds the cache node's disk directory.
@@ -657,11 +650,11 @@ Table 14 gives its key.
 The directory must exist and be writable by the process.
 The start creates and removes a probe file, `.m6-probe`, to prove both, and refuses the start with the io error and the path when it cannot.
 A relative path is refused.
-The table is refused on a node without `[genid] upstream`, because a source node's cache sits beside its backends and a cold cache costs one local render per page.
+The table is refused on a node without `[registration] origin`, because an origin's cache sits beside its backends and a cold cache costs one local render per page.
 A node without the table keeps its cache in memory only.
 
-A cache node's layout is `<dir>/<genid decimal>/<64 hex characters>`, the file name being the SHA-256 of the cache key's bytes.
-The writer removes the other generation directories under `dir` over its ticks, so the directory holds files for the generation the node follows.
+A cache node's layout is one flat folder: each entry is `<dir>/<sha256 of the cache key>`, and the change counter is `<dir>/change-counter`, a decimal `u64` and a newline.
+The counter reconciles a disk copy after the node missed purges while it was away.
 Deleting the whole directory is safe and costs a refill.
 
 ```toml
@@ -851,7 +844,7 @@ Exit 2 on, in both `--dump-config` and a real start:
 - `[auth]` with no `backend`, or one that is not declared in `[[backend]]`, or that names a `url` backend
 - `require` on a route but no `[auth]` declared
 - A removed `[auth] public_key` key, which is an unknown key
-- A `[genid]` or `[cache]` error listed in §4.11 and §4.12
+- A `[registration]` or `[cache]` error listed in §4.11 and §4.12
 - `tls_cert` or `tls_key` given as a relative path
 - `--log-level` unrecognised
 - `internal_binds` entry that is not an IP address and port (names are never resolved)
@@ -872,7 +865,7 @@ Exit 2 at a real start only, after the start-up record is written, so the record
 - A `[[backend]]` `url` host that does not resolve
 - An `[auth] backend` that answers 404 to the start probe, or where every answer is other than 401 or 503
 - `lock_memory = true` when the kernel refuses to pin memory
-- A source node with `[genid]` and no `StateDirectory=`
+- A `[registration] origin` that is not `"host:port"`, has a non-numeric port, or names a host that does not resolve
 - A QUIC or shared-port bind failure, or a certificate or key that rustls cannot load
 
 ## 10. Minimal development config

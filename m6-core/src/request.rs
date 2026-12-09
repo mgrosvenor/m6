@@ -439,7 +439,10 @@ impl Request {
             .and_then(|v| v.as_str())
             .unwrap_or("");
 
-        if cookie_token.is_empty() || field_token.is_empty() || cookie_token != field_token {
+        if cookie_token.is_empty()
+            || field_token.is_empty()
+            || !crate::constant_time::eq_str(cookie_token, field_token)
+        {
             return Err(crate::error::Error::Forbidden);
         }
         Ok(())

@@ -190,7 +190,7 @@ A read beyond that waits for bytes that will never arrive, until the proxy's tim
 ### 2.7. The check the proxy makes
 
 Every credential gate in the proxy asks the authority, and this subsection gives that exchange.
-The gates are a route's `require`, and a source node's `GET` and `POST /genid` through `read_require` and `write_require`.
+The gates are a route's `require`, and an origin's `PURGE` and `GET /m6/status` through `write_require` and `read_require`.
 The authority decodes every credential.
 The authority is the backend named by `[auth] backend`, which must name a `[[backend]]` with `sockets`.
 A gate with no `[auth]`, an `[auth]` with no `backend`, or an `[auth] backend` that names a `url` backend stops the start with exit `2` (config validation in `m6-http/src/config.rs`).
