@@ -31,7 +31,7 @@ priority            = "optional"
 depends             = "$auto"
 # No Debian revision: the package version is the workspace version, so the
 # package is m6_<version>_amd64.deb and a site's package pins `m6 (= <version>)`
-# with no revision. The changelog carries the same version.
+# with no revision.
 revision            = "0"
 extended-description = """\
 The m6 web platform applications, one package for all of them:
@@ -42,7 +42,6 @@ one system user per serving daemon, the shared /etc/m6 and /run/m6
 directories, and example configs under /usr/share/m6/examples. No keys,
 certificates or secrets are packaged."""
 maintainer-scripts = "debian"
-changelog          = "debian/changelog"
 assets = [
     # The eight application binaries. `target/release/` is cargo-deb's name for
     # the real target directory, so a cross build or a moved CARGO_TARGET_DIR
@@ -85,4 +84,13 @@ assets = [
     ["share/m6/examples/m6-auth.conf",     "usr/share/m6/examples/", "644"],
     ["share/m6/examples/m6-monitor.conf",  "usr/share/m6/examples/", "644"],
     ["share/m6/examples/README",           "usr/share/m6/examples/", "644"],
+
+    # The Debian changelog, gzipped, written by `cargo run -p m6 --bin
+    # gen-deb-changelog` from the workspace version before `cargo deb` runs.
+    # The package is native (no Debian revision), so lintian wants
+    # changelog.gz, the name cargo-deb's own `changelog` option does not write,
+    # and the version must be the version cargo-deb builds, which a committed
+    # file hardcodes and drifts from. No keys, certificates or secrets are
+    # packaged.
+    ["../target/m6-deb/changelog.gz", "usr/share/doc/m6/", "644"],
 ]
