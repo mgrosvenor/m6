@@ -1,0 +1,14 @@
+#!/bin/sh
+set -e
+
+# Stop running template instances when the package is removed, so no unit keeps
+# running a binary dpkg is about to delete. On an upgrade dpkg calls this with
+# `upgrade` or `failed-upgrade`, and the old binaries stay running until the
+# new postinst restarts the instances, so nothing is stopped here.
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+    deb-systemd-invoke stop \
+        'm6-http@*' 'm6-file@*' 'm6-html@*' \
+        'm6-redirect@*' 'm6-auth-server@*' 'm6-monitor@*' >/dev/null || true
+fi
+
+exit 0

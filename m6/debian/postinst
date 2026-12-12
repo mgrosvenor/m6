@@ -1,28 +1,28 @@
 #!/bin/sh
 set -e
 
-# The system users the m6 daemons run as, one per service, and the one group
-# they share. The declarative twin is /usr/lib/sysusers.d/m6.conf; these calls
-# make an install in a container or chroot (no systemd, no systemd-sysusers)
-# get the same users. Every mutation is guarded by an existence check, so
-# running it twice changes nothing.
-
-# The shared group first: every service user's primary group references it.
-getent group m6 >/dev/null 2>&1 || groupadd --system m6
-
-# One user per serving daemon, primary group m6, no home, no login shell.
-# m6-md and m6-auth-cli are operator-run tools and get no system user.
-for u in m6-http m6-file m6-html m6-redirect m6-auth-server m6-monitor; do
-    getent passwd "$u" >/dev/null 2>&1 || \
-        useradd --system --no-create-home --shell /usr/sbin/nologin --gid m6 "$u"
-done
-
-# The shared directories, the same layout the tmpfiles.d file declares.
-# /run/m6 is 0770 root:m6 so every service in the m6 group can bind its socket.
-install -d -o root -g m6 -m 0750 /etc/m6
-install -d -o root -g m6 -m 0770 /run/m6
-
-# Make the units visible to systemd when systemd is running.
-if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || true
+# The system users and the shared directories come from the declarative files
+# the package installs (/usr/lib/sysusers.d/m6.conf and
+# /usr/lib/tmpfiles.d/m6.conf). systemd-sysusers and systemd-tmpfiles apply
+# them here, the way dh_installsysusers and dh_installtmpfiles do, so an
+# install in a container or chroot with no systemd PID 1 still gets the same
+# users and directories. Both calls are idempotent, and each is skipped when
+# its tool is not installed.
+if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/m6.conf
 fi
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/m6.conf
+fi
+
+# An upgrade or a downgrade replaced the binaries and the unit files. Restart
+# the template instances that are already running so they run the new build,
+# and leave stopped instances alone. The package never enables or starts a
+# unit, so there is nothing to enable or start here.
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+    deb-systemd-invoke try-restart \
+        'm6-http@*' 'm6-file@*' 'm6-html@*' \
+        'm6-redirect@*' 'm6-auth-server@*' 'm6-monitor@*' >/dev/null || true
+fi
+
+exit 0

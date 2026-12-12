@@ -34,8 +34,8 @@ Table 1 gives the four things that decide the shape.
 |---|---|
 | How many packages | one, `m6` |
 | Which binaries | all eight applications |
-| How the users are made | `sysusers.d` on a systemd host, the postinst everywhere |
-| How the directories are made | `tmpfiles.d` on a systemd host, the postinst everywhere |
+| How the users are made | `sysusers.d`, applied by `systemd-sysusers` from the postinst |
+| How the directories are made | `tmpfiles.d`, applied by `systemd-tmpfiles --create` from the postinst |
 
 **Table 1: the package's shape.**
 
@@ -56,17 +56,24 @@ Table 2 lists every path the package installs.
 The template units are installed but never enabled or started, because a unit names the site directory and config the operator writes first.
 Each service user has no home and no login shell, exactly as the user guide creates it.
 `/run/m6` is 0770 owned by `root` with group `m6`, so every service user can bind its socket there while unrelated users cannot.
-The per-service state directories (`/var/lib/m6-auth`, `/var/lib/m6-http`, `/var/lib/m6-monitor`, `/var/lib/m6-redirect`) are created by the units' own `StateDirectory=` lines when the unit starts, not by the package.
+The per-service state directories (`/var/lib/m6-auth`, `/var/lib/m6-monitor`, `/var/lib/m6-redirect`) are created by the units' own `StateDirectory=` lines when the unit starts, not by the package.
+The m6-http unit keeps no state and declares none.
 
 ## 4. Installing
 
-Install the built `.deb` directly:
+Install m6 and the package that depends on it in one `dpkg -i`, so the dependency holds across the whole transaction:
 
 ```sh
-sudo apt install ./m6_1.21.0_amd64.deb
+sudo dpkg -i m6_1.21.0_amd64.deb site_1.0_amd64.deb
 ```
 
-The postinst creates the `m6` group, the per-service users and the `/etc/m6` and `/run/m6` directories, so an install in a container or chroot with no systemd running gets them too.
+A node that runs m6 with no site installs m6 on its own:
+
+```sh
+sudo dpkg -i m6_1.21.0_amd64.deb
+```
+
+The postinst applies the `m6` group, the per-service users and the `/etc/m6` and `/run/m6` directories from the package's `sysusers.d` and `tmpfiles.d` files with `systemd-sysusers` and `systemd-tmpfiles --create`, so an install in a container or chroot with no systemd running gets them too.
 Confirm the install:
 
 ```sh
@@ -104,18 +111,16 @@ A deployment that keeps its sites somewhere other than `/srv/m6` writes its own 
 
 ## 6. Upgrading
 
-A newer release is a newer `.deb` with a higher version:
+A newer release is a newer `.deb` with a higher version.
+Upgrade with one `dpkg -i` that installs the new m6 and the new site package together:
 
 ```sh
-sudo apt install ./m6_1.22.0_amd64.deb
+sudo dpkg -i m6_1.22.0_amd64.deb site_1.1_amd64.deb
 ```
 
-dpkg replaces the binaries and the unit files, the postinst re-runs and is a no-op for the users and directories that already exist, and the running units keep running the old binaries until they are restarted.
-Restart them to run the new build:
-
-```sh
-sudo systemctl restart 'm6-*@example'
-```
+dpkg replaces the binaries and the unit files, and the postinst restarts the running template instances with `deb-systemd-invoke try-restart`, so they run the new build.
+Instances that were stopped stay stopped.
+A downgrade is the same command with the previous pair, and the postinst restarts the instances the same way.
 
 The build identity is in every binary: `m6-http --version-full` prints the full version with the commit, so a node can be asked which build it runs.
 
@@ -124,17 +129,18 @@ The build identity is in every binary: `m6-http --version-full` prints the full 
 Remove the package with:
 
 ```sh
-sudo apt remove m6
+sudo dpkg -r m6
 ```
 
-dpkg removes the binaries, units and examples.
+The prerm stops the running template instances before the binaries go, and dpkg removes the binaries, units and examples.
 The `m6` group, the service users and the `/etc/m6`, `/run/m6` and `/var/lib/m6-*` directories stay, because more than one package and the operator's config use them, and removing a shared system user when one package goes would break the rest.
 
-Rolling back a release is reinstalling the previous `.deb`:
+Rolling back a release is reinstalling the previous pair of packages in one `dpkg -i`, never m6 alone.
+Installing an older m6 on its own makes dpkg remove the site package that depends on the newer m6, so the rollback command names both:
 
 ```sh
-sudo apt install --allow-downgrades ./m6_1.21.0_amd64.deb
+sudo dpkg -i m6_1.21.0_amd64.deb site_1.0_amd64.deb
 ```
 
-The previous binaries and units come back and the units are restarted, so a rollback needs no rebuild and takes seconds.
+The previous binaries and units come back and the running instances are restarted, so a rollback needs no rebuild and takes seconds.
 The packaging plan gives the full install and rollback sequence, including the database snapshots a migration adds.

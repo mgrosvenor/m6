@@ -51,6 +51,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# Every job starts read-only. The one job that writes (the release .deb) grants
+# itself the three write permissions it needs, and nothing else.
+permissions:
+  contents: read
+
 jobs:
   # `main` takes a pull request from `develop` and from nothing else, which
   # CLAUDE.md has said since 2026-09-14 and nothing checked until #196.
@@ -1119,26 +1124,39 @@ jobs:
   # nothing else running (owner, 2026-12-08). On a shared runner the t-test
   # flagged classes whose means were identical to 0.1 ns: it measured the runner.
 
-  # The Debian package, first step of the packaging plan. DRAFT until the
-  # release wiring is agreed: it builds the one `m6` .deb on a release tag and
-  # attaches it to the GitHub release. The `softprops/action-gh-release` step
-  # creates the release from the tag if the release does not exist yet, which is
-  # the gap the trusted session still has to confirm before this is live.
+  # The Debian package, one step of the packaging plan. It builds the one `m6`
+  # .deb on a release tag, writes a SHA256SUMS over it, attests the pair and
+  # uploads both to the release the tag already names. It never creates a
+  # release and never overwrites an asset.
+  #
+  # The actions are pinned by commit SHA, the review's rule, because a moving
+  # tag (like `stable` or `v2`) is a supply-chain door. Each SHA is a released
+  # tag's commit, named in the comment beside it, and is updated deliberately.
   deb:
     name: build the .deb
     if: startsWith(github.ref, 'refs/tags/v')
+    # Every gate job that runs on a tag. The deb is attached to the release only
+    # after the whole suite proved the tag, so a release never carries a package
+    # from a commit that failed its build or tests.
+    needs: [clippy, build-and-test, build-and-test-macos, build-and-test-linux-arm64, conformance, tls-attack-suites, dependencies, shell, commit-hashes, perf-tools, examples, msrv]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # stable (v1 tag)
+        with:
+          toolchain: stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # cargo-deb is installed locked, the same way the plan names it, so the
-      # package is built by the exact tool the plan pinned.
+      # cargo-deb is installed at a pinned version, locked, so the package is
+      # built by the exact tool the plan names, not whatever `latest` is.
       - name: Install cargo-deb
-        run: cargo install --locked cargo-deb
+        run: cargo install cargo-deb --version 3.8.0 --locked
 
       # `cargo deb -p m6` builds the eight application binaries in release and
       # packages them with their units, users, directories and example configs.
@@ -1146,15 +1164,29 @@ jobs:
       - name: Build the .deb
         run: cargo deb -p m6
 
-      - name: Find the .deb
-        id: deb
-        run: echo "path=$(ls target/debian/m6_*_amd64.deb)" >> "$GITHUB_OUTPUT"
+      # The checksum is the release's integrity record, and the attestation
+      # signs it, so a deploy verifies the bytes it installs.
+      - name: Checksum the .deb
+        working-directory: target/debian
+        run: |
+          sha256sum m6_*_amd64.deb > SHA256SUMS
+          cat SHA256SUMS
 
-      # Attach the package to the GitHub release named by the tag. The action
-      # creates the release when the tag has none, and appends the asset when
-      # one exists, so a re-run does not overwrite anything silently.
-      - name: Attach to the release
-        uses: softprops/action-gh-release@v2
+      - name: Attest the package
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
-          files: ${{ steps.deb.outputs.path }}
-          fail_on_unmatched_files: true
+          subject-path: |
+            target/debian/m6_*_amd64.deb
+            target/debian/SHA256SUMS
+
+      # Upload to the release the tag already names. The tag is cut at release
+      # time and its release exists before this job runs, so a missing release
+      # fails here rather than being created. No --clobber: an existing asset
+      # is an error, never an overwrite.
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            target/debian/m6_*_amd64.deb \
+            target/debian/SHA256SUMS

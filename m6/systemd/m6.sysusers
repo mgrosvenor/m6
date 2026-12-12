@@ -8,9 +8,9 @@
 # root:m6) and read each other's group-readable files. No single `m6` user
 # exists, and no user has a home or a login shell.
 #
-# The same users and group are created imperatively by the package postinst,
-# which is the source of truth in a container or chroot where systemd is not
-# PID 1 and systemd-sysusers never runs. The postinst is idempotent.
+# The same users and group are applied by the package postinst with
+# `systemd-sysusers /usr/lib/sysusers.d/m6.conf`, so a container or chroot
+# where systemd is not PID 1 still gets them. The call is idempotent.
 #
 # m6-md and m6-auth-cli are command-line tools an operator runs, so they get
 # no system user.

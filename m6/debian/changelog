@@ -1,8 +1,8 @@
-m6 (1.20.0-1) unstable; urgency=medium
+m6 (1.20.1) unstable; urgency=medium
 
-  * First Debian package: the eight applications, their systemd template
-    units, the m6 group and one system user per serving daemon, the shared
-    /etc/m6 and /run/m6 directories and the example configs under
-    /usr/share/m6/examples.
+  * The Debian package: the eight applications, their systemd template units,
+    the m6 group and one system user per serving daemon, the shared /etc/m6
+    and /run/m6 directories and the example configs under /usr/share/m6.
+    The version is the workspace version with no Debian revision.
 
  -- Matthew P. Grosvenor <mgrosvenor@users.noreply.github.com>  Mon, 07 Dec 2026 00:00:00 +0000

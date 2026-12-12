@@ -18,6 +18,17 @@ StandardError=journal
 SyslogIdentifier=m6-file-%i
 
 NoNewPrivileges=true
+# Generic hardening shared by every daemon. Only the capability and address
+# family lines differ per daemon.
+UMask=0027
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+MemoryDenyWriteExecute=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/m6

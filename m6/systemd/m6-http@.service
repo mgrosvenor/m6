@@ -36,6 +36,17 @@ SyslogIdentifier=m6-http-%i
 
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
+# Generic hardening shared by every daemon. Only the capability and address
+# family lines differ per daemon.
+UMask=0027
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallFilter=@system-service
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+MemoryDenyWriteExecute=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/m6

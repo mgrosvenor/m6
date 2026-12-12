@@ -1,5 +1,5 @@
 # The shared directories, created at boot on a systemd host and by the package
-# postinst in a container or chroot.
+# postinst with `systemd-tmpfiles --create` in a container or chroot.
 #
 # /run/m6 is 0770 root:m6. The m6 group is every service user's primary group,
 # so each service can bind its socket there while unrelated users cannot. The
