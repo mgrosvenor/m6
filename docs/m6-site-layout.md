@@ -89,12 +89,10 @@ If splitting the roots forces you to rewrite paths, those paths were encoding th
 Systemd makes the separation structural rather than conventional.
 
 ```ini
-ExecStart=/usr/local/bin/m6-file /srv/site/apps/file /srv/site/configs/m6-file.conf
+ExecStart=/usr/bin/m6-file /srv/site/apps/file /srv/site/configs/m6-file.conf
 ReadOnlyPaths=/srv/site
 InaccessiblePaths=/srv/site/apps/contact /srv/site/apps/html
 ```
-
-The Debian package installs the binaries to `/usr/bin` instead of `/usr/local/bin`. See `docs/m6-install.md`.
 
 The root argument stops m6-file serving another app's files.
 `InaccessiblePaths` stops it reading them.
