@@ -85,12 +85,11 @@ assets = [
     ["share/m6/examples/m6-monitor.conf",  "usr/share/m6/examples/", "644"],
     ["share/m6/examples/README",           "usr/share/m6/examples/", "644"],
 
-    # The Debian changelog, gzipped, written by `cargo run -p m6 --bin
-    # gen-deb-changelog` from the workspace version before `cargo deb` runs.
-    # The package is native (no Debian revision), so lintian wants
-    # changelog.gz, the name cargo-deb's own `changelog` option does not write,
-    # and the version must be the version cargo-deb builds, which a committed
-    # file hardcodes and drifts from. No keys, certificates or secrets are
-    # packaged.
+    # The Debian changelog, gzipped, written by `tools/gen-deb-changelog.sh`
+    # from the workspace version before `cargo deb` runs. The package is native
+    # (no Debian revision), so lintian wants changelog.gz, the name cargo-deb's
+    # own `changelog` option does not write, and the version must be the version
+    # cargo-deb builds, which a committed file hardcodes and drifts from. No
+    # keys, certificates or secrets are packaged.
     ["../target/m6-deb/changelog.gz", "usr/share/doc/m6/", "644"],
 ]

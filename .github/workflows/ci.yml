@@ -1158,15 +1158,15 @@ jobs:
       - name: Install cargo-deb
         run: cargo install cargo-deb --version 3.8.0 --locked
 
-      # `gen-deb-changelog` writes the Debian changelog from the workspace
-      # version first, so the changelog names the version cargo-deb builds
-      # rather than a committed copy that drifts. Then `cargo deb -p m6` builds
-      # the eight application binaries in release and packages them with their
-      # units, users, directories and example configs. The .deb lands in
+      # `tools/gen-deb-changelog.sh` writes the Debian changelog from the
+      # workspace version first, so the changelog names the version cargo-deb
+      # builds rather than a committed copy that drifts. Then `cargo deb -p m6`
+      # builds the eight application binaries in release and packages them with
+      # their units, users, directories and example configs. The .deb lands in
       # target/debian/.
       - name: Build the .deb
         run: |
-          cargo run -q -p m6 --bin gen-deb-changelog
+          ./tools/gen-deb-changelog.sh
           cargo deb -p m6
 
       # The checksum is the release's integrity record, and the attestation
