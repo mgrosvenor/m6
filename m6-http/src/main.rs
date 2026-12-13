@@ -7544,12 +7544,19 @@ fn flush_batch(
     if let Some(datagrams) = test_send_seam::partial_after() {
         // The socket took the first `datagrams` and refused the next: what
         // the per-datagram path does when its buffer fills part way through.
-        let sent = (datagrams * segment_size).min(buf.len());
-        if sent > 0 {
-            let _ = batch.send(udp, &buf[..sent], segment_size, dest);
-        }
-        test_send_stats::record(sent, segment_size);
-        return SendOutcome::Blocked { sent };
+        let wanted = (datagrams * segment_size).min(buf.len());
+        // Record what the socket really took, and keep only what it did not.
+        // A send that fails must not be counted as sent and then read back as
+        // nothing, so the retry sends it again instead of losing it.
+        let taken = if wanted == 0 {
+            0
+        } else {
+            batch
+                .send(udp, &buf[..wanted], segment_size, dest)
+                .unwrap_or_default()
+        };
+        test_send_stats::record(taken, segment_size);
+        return SendOutcome::Blocked { sent: taken };
     }
     #[cfg(test)]
     test_send_stats::record(buf.len(), segment_size);
