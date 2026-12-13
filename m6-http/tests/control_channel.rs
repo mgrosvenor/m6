@@ -33,7 +33,7 @@ fn write_site(dir: &std::path::Path, name: &str) {
 
 /// Start an origin with a control listener whose admitted peers are
 /// `internal_peers`, and an h2c backbone the cache node reaches it over.
-fn start_origin(dir: &std::path::Path, peers: &str) -> (Service, PortClaim, PortClaim) {
+fn start_origin(dir: &std::path::Path, peers: &str) -> (PortClaim, PortClaim, PortClaim, Service) {
     let tls = claim_port();
     let h2c = claim_port();
     let control = claim_port();
@@ -51,18 +51,26 @@ fn start_origin(dir: &std::path::Path, peers: &str) -> (Service, PortClaim, Port
         ),
     )
     .unwrap();
+    // The TLS claim is returned and held beside the service for the service's
+    // whole life. Dropping it here would release the port before the spawned
+    // process binds it, so another test could claim the port and race the
+    // process's own bind with Address already in use.
     let origin = Service::spawn(
         "m6-http",
         Command::new(binary("m6-http"))
             .arg(dir)
             .arg(dir.join("system.toml")),
     );
-    (origin, h2c, control)
+    (tls, h2c, control, origin)
 }
 
 /// Start a cache node that registers with the origin's control listener and
 /// forwards content over the origin's h2c backbone.
-fn start_cache(dir: &std::path::Path, origin_h2c: &str, origin_control: &str) -> Service {
+fn start_cache(
+    dir: &std::path::Path,
+    origin_h2c: &str,
+    origin_control: &str,
+) -> (PortClaim, Service) {
     let tls = claim_port();
     std::fs::write(
         dir.join("system.toml"),
@@ -88,12 +96,15 @@ fn start_cache(dir: &std::path::Path, origin_h2c: &str, origin_control: &str) ->
         ),
     )
     .unwrap();
-    Service::spawn(
+    // As in start_origin: the TLS claim stays held beside the service, so the
+    // port is not claimed again before the spawned process binds it.
+    let cache = Service::spawn(
         "m6-http",
         Command::new(binary("m6-http"))
             .arg(dir)
             .arg(dir.join("system.toml")),
-    )
+    );
+    (tls, cache)
 }
 
 /// A control listener admits a peer named in `[server] internal_peers` and
@@ -106,7 +117,7 @@ fn a_peer_in_internal_peers_registers_and_gets_the_counter() {
         .unwrap();
     cert(dir.path());
     write_site(dir.path(), "origin");
-    let (mut origin, _h2c, control) = start_origin(dir.path(), "\"127.0.0.1\"");
+    let (_tls, _h2c, control, mut origin) = start_origin(dir.path(), "\"127.0.0.1\"");
     origin.wait_for_started(m6_core::testkit::STARTUP_BOUND);
 
     let mut stream = TcpStream::connect(control.addr()).expect("connect to the control listener");
@@ -136,7 +147,7 @@ fn a_peer_not_in_internal_peers_is_refused() {
     cert(dir.path());
     write_site(dir.path(), "origin");
     // The test connects from 127.0.0.1; the list names only 127.0.0.2.
-    let (mut origin, _h2c, control) = start_origin(dir.path(), "\"127.0.0.2\"");
+    let (_tls, _h2c, control, mut origin) = start_origin(dir.path(), "\"127.0.0.2\"");
     origin.wait_for_started(m6_core::testkit::STARTUP_BOUND);
 
     let mut stream = TcpStream::connect(control.addr()).expect("connect to the control listener");
@@ -163,7 +174,7 @@ fn a_cache_node_serves_held_when_its_origin_drops() {
         .unwrap();
     cert(dir.path());
     write_site(dir.path(), "origin");
-    let (mut origin, h2c, control) = start_origin(dir.path(), "\"127.0.0.1\"");
+    let (_tls, h2c, control, mut origin) = start_origin(dir.path(), "\"127.0.0.1\"");
     origin.wait_for_started(m6_core::testkit::STARTUP_BOUND);
 
     let cache_dir = tempfile::Builder::new()
@@ -171,7 +182,7 @@ fn a_cache_node_serves_held_when_its_origin_drops() {
         .tempdir_in(m6_core::testkit::socket_scratch_root())
         .unwrap();
     cert(cache_dir.path());
-    let mut cache = start_cache(cache_dir.path(), &h2c.addr(), &control.addr());
+    let (_cache_tls, mut cache) = start_cache(cache_dir.path(), &h2c.addr(), &control.addr());
     cache.wait_for_started(m6_core::testkit::STARTUP_BOUND);
 
     // The cache registers on its accounting tick (once a second), so a short
@@ -195,8 +206,11 @@ fn a_cache_node_serves_held_when_its_origin_drops() {
 /// The origin here is the test itself, so it can close the connection.
 #[test]
 fn a_cache_node_whose_connection_closes_registers_again() {
-    let control = claim_port();
-    let listener = std::net::TcpListener::bind(control.addr()).expect("bind the fake origin");
+    // The fake origin binds port 0 and uses the port the kernel chose: the
+    // listener itself is the claim, so nothing can take the port between a
+    // claim and this bind.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the fake origin");
+    let control = listener.local_addr().expect("the fake origin's address");
     // Nothing listens on the h2c backbone: the control channel needs no
     // content.
     let h2c = claim_port();
@@ -206,7 +220,7 @@ fn a_cache_node_whose_connection_closes_registers_again() {
         .tempdir_in(m6_core::testkit::socket_scratch_root())
         .unwrap();
     cert(cache_dir.path());
-    let mut cache = start_cache(cache_dir.path(), &h2c.addr(), &control.addr());
+    let (_cache_tls, mut cache) = start_cache(cache_dir.path(), &h2c.addr(), &control.to_string());
     cache.wait_for_started(m6_core::testkit::STARTUP_BOUND);
 
     // A blocking accept would hang the test if the cache never connects, so
