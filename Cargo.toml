@@ -12,6 +12,10 @@ members = [
     "m6-auth-server",
     "m6-redirect",
     "m6-md",
+    # The Debian package, built with cargo-deb (a doc-only packaging crate). It
+    # collects the eight application binaries and their units, user, directories
+    # and example configs into one `.deb`; see docs/m6-install.md.
+    "m6",
     # The two Rust backend examples, docs/m6-backend-examples.md. Workspace
     # members rather than standalone crates so the normal build compiles them,
     # the zero-warnings rule covers them, and clippy is held to silence on them

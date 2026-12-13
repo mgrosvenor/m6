@@ -1,0 +1,15 @@
+# Example m6-http system config, the node's own state. It names the TLS
+# credential paths that the LoadCredential lines in m6-http@.service deliver.
+# Copy this to /etc/m6/<site>/m6-http.toml and edit the bind and node name.
+# See docs/m6-site-toml.md §3 for the split between this file and site.toml.
+#
+# `[auth]` is optional. A site that protects routes adds it with the name of
+# its check backend, as docs/m6-auth.md §7 sets out.
+
+[server]
+bind     = "0.0.0.0:443"
+tls_cert = "/run/credentials/m6-http@.service/tls-cert.pem"
+tls_key  = "/run/credentials/m6-http@.service/tls-key.pem"
+
+[node]
+name = "origin"

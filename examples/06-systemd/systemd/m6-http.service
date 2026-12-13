@@ -5,11 +5,8 @@ After=network.target m6-html.service m6-file.service m6-auth.service render-cms.
 
 [Service]
 Type=simple
-User=m6
+User=m6-http
 Group=m6
-RuntimeDirectory=m6
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 
 WorkingDirectory=/var/www/my-blog
 

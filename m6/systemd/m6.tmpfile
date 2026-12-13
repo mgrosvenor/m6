@@ -1,0 +1,16 @@
+# The shared directories, created at boot on a systemd host and by the package
+# postinst with `systemd-tmpfiles --create` in a container or chroot.
+#
+# /run/m6 is 0770 root:m6. The m6 group is every service user's primary group,
+# so each service can bind its socket there while unrelated users cannot. The
+# units deliberately do NOT declare RuntimeDirectory=m6: systemd would chown
+# the shared directory to whichever service started first, and each service
+# would then take it from the others. tmpfiles.d and the postinst own it.
+#
+# /etc/m6 is 0750 root:m6: the configs are root-owned and group-readable, and
+# the keys stay root-only (mode 0600) and reach a unit through LoadCredential.
+#
+# Each service's own state directory is created by the unit's
+# StateDirectory=<service> line under /var/lib, not here.
+d /etc/m6 0750 root m6 -
+d /run/m6 0770 root m6 -

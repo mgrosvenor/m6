@@ -11,15 +11,22 @@ echo "=== Installing dependencies ==="
 apt-get update -q
 apt-get install -y wireguard certbot ufw
 
-echo "=== Creating m6 user ==="
-id m6 &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin m6
+echo "=== Creating the m6 group and the per-service users ==="
+getent group m6 &>/dev/null || groupadd --system m6
+for u in m6-http m6-file m6-html m6-auth-server render-cms; do
+    id "$u" &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin --gid m6 "$u"
+done
 
 echo "=== Creating site directory ==="
 mkdir -p "$SITE_DIR"
-chown m6:m6 "$SITE_DIR"
+chown root:m6 "$SITE_DIR"
 
-echo "=== Setting up /etc/m6 ==="
-mkdir -p /etc/m6
+echo "=== Setting up /etc/m6 and /run/m6 ==="
+install -d -o root -g m6 -m 0750 /etc/m6
+cat > /etc/tmpfiles.d/m6.conf << 'CONF'
+d /run/m6 0770 root m6 -
+CONF
+systemd-tmpfiles --create /etc/tmpfiles.d/m6.conf
 
 # Auth signing keys
 if [ ! -f /etc/m6/auth.pem ]; then

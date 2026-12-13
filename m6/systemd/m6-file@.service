@@ -1,0 +1,38 @@
+# m6-file for one site. The instance name `%i` is the site name. The config is
+# /etc/m6/%i/m6-file.conf.
+[Unit]
+Description=m6-file renderer for site %i
+After=network.target
+
+[Service]
+Type=simple
+User=m6-file
+Group=m6
+
+ExecStart=/usr/bin/m6-file /srv/m6/%i/apps/file /etc/m6/%i/m6-file.conf
+
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m6-file-%i
+
+NoNewPrivileges=true
+# Generic hardening shared by every daemon. Only the capability and address
+# family lines differ per daemon.
+UMask=0027
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+MemoryDenyWriteExecute=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/m6
+ReadOnlyPaths=/srv/m6/%i /etc/m6
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,42 @@
+# m6-redirect for one site. The instance name `%i` is the site name. The config
+# is /etc/m6/%i/m6-redirect.conf, and the rules list defaults to
+# /var/lib/m6-redirect/rules.json, which StateDirectory= owns.
+[Unit]
+Description=m6-redirect engine for site %i
+After=network.target
+
+[Service]
+Type=simple
+User=m6-redirect
+Group=m6
+
+StateDirectory=m6-redirect
+StateDirectoryMode=0700
+
+ExecStart=/usr/bin/m6-redirect /srv/m6/%i /etc/m6/%i/m6-redirect.conf
+
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m6-redirect-%i
+
+NoNewPrivileges=true
+# Generic hardening shared by every daemon. Only the capability and address
+# family lines differ per daemon.
+UMask=0027
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+MemoryDenyWriteExecute=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/m6
+ReadOnlyPaths=/srv/m6/%i /etc/m6
+
+[Install]
+WantedBy=multi-user.target
