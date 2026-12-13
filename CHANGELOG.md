@@ -45,6 +45,12 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
+## Unreleased
+
+### Added
+
+- **m6 ships as one Debian package.** `m6_<version>_amd64.deb` holds the eight binaries, one systemd template unit per daemon, the `m6` group and one system user per serving daemon, the shared `/etc/m6` and `/run/m6` directories, and example configs. The postinst applies the users and directories with `systemd-sysusers` and `systemd-tmpfiles`, the binaries install to `/usr/bin`, and a release tag builds the package in CI and attaches it to the release with a `SHA256SUMS` and build attestation. See `docs/m6-install.md`.
+
 ## 1.20.1, 2026-12-07
 
 **Every secret m6 compares itself is compared in constant time through the audited `subtle` crate, a TLS connection closes with a close_notify on a graceful teardown and with nothing after a fatal alert, and the parsing entry points a peer or a file reaches now each have a fuzz target and a recorded TLS attack-suite floor.**

@@ -937,6 +937,8 @@ Sections 7.5 to 7.14 install them, verify the stack, and cover logs, journal rot
 
 ### 7.1. Server preparation
 
+`docs/m6-install.md` describes the Debian package, which installs the binaries to `/usr/bin` and ships the template units this section writes by hand, so a deployment can skip the manual units.
+
 The server needs one system user per service, a shared group, a site directory, the auth signing keys and a *TLS* (Transport Layer Security) certificate.
 Create the group, the users and the two directories first:
 

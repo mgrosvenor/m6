@@ -94,6 +94,8 @@ ReadOnlyPaths=/srv/site
 InaccessiblePaths=/srv/site/apps/contact /srv/site/apps/html
 ```
 
+The Debian package installs the binaries to `/usr/bin` instead of `/usr/local/bin`. See `docs/m6-install.md`.
+
 The root argument stops m6-file serving another app's files.
 `InaccessiblePaths` stops it reading them.
 Together they move the boundary out of config and into the process.
