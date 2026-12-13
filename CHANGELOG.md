@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.21.0-rc.1, 2026-12-14](#1210-rc1-2026-12-14)
 - [1.20.1, 2026-12-07](#1201-2026-12-07)
 - [1.20.0, 2026-12-05](#1200-2026-12-05)
 - [1.19.0, 2026-12-02](#1190-2026-12-02)
@@ -45,7 +46,22 @@ The released versions, newest first:
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
 
-## Unreleased
+## 1.21.0-rc.1, 2026-12-14
+
+**m6 ships as one Debian package, built and attested by CI on a release tag, and the email transport moves past five published advisories.**
+This is a release candidate, a develop build on staging and not a release.
+
+### Security
+
+- **lettre 0.11.24 to 0.11.26, for five published advisories (#421).**
+  0.11.24 let CR and LF in custom header names inject headers and line breaks in SMTP command arguments inject commands, read files outside its directory through `FileTransport::read`, converted line endings in quadratic time, and used predictable MIME boundaries on wasm32.
+  m6-core's email feature uses the builder and the SMTP transport, so the lock file moves to the patched release.
+  Verified: `cargo deny check advisories` reports no advisory, where it failed on all five before.
+
+### Fixed
+
+- **Two tests no longer depend on timing (#418, #422).**
+  The stats interval test reads the timestamps written in the perf lines instead of when it saw them. The control-channel helpers hold a service's TLS port claim until the service is gone, and the QUIC partial-send test hook records what the socket really took.
 
 ### Added
 
