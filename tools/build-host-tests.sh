@@ -159,11 +159,22 @@ info "syncing to $BUILD_HOST:$BUILD_ROOT/m6"
 # shellcheck disable=SC2086
 ssh $SSH_OPTS "$BUILD_HOST" "mkdir -p $BUILD_ROOT" || die "cannot reach $BUILD_HOST"
 # shellcheck disable=SC2086
-rsync -az -e "ssh $SSH_OPTS" --delete --exclude 'target/' --exclude '.git/' \
+rsync -az -e "ssh $SSH_OPTS" --delete --exclude 'target/' --exclude '.git' \
     "$ROOT/" "$BUILD_HOST:$BUILD_ROOT/m6/" || die "rsync failed"
 # shellcheck disable=SC2086
 ssh $SSH_OPTS "$BUILD_HOST" \
     "find $BUILD_ROOT/m6 \\( -name '*.rs' -o -name 'Cargo.toml' -o -name 'Cargo.lock' \\) -exec touch {} +"
+# The synced tree carries no repository: `--exclude '.git'` drops a clone's
+# `.git` directory and a worktree's `.git` file alike (a worktree's `.git` is a
+# file naming a path on the machine that checked it out, which the host cannot
+# open). The no-site-names gate in m6-http/tests runs `git ls-files`, so it
+# needs a real repository. Initialize one from the synced tree: `git add -A`
+# builds the index and the gate reads only that, so no commit and no identity
+# are needed. This is the same tracked set CI scans.
+# shellcheck disable=SC2086
+ssh $SSH_OPTS "$BUILD_HOST" \
+    "cd $BUILD_ROOT/m6 && git init -q && git add -A" \
+    || die "cannot initialize a repository on the build host"
 ok "source synced and restamped"
 
 # ── The performance base ─────────────────────────────────────────────────────
