@@ -6,9 +6,14 @@
 //! arms the counter when its run loop starts, logs the count at a mark the test
 //! names, and logs it again at stop. A row runs the server twice, once for
 //! N = 1,000 requests and once for 2N = 2,000, each on one warm keep-alive
-//! connection. Both runs set `M6_ALLOC_MARK_AFTER=1`, so the mark is read at the
-//! first turn after the warm-up response is on the wire, and the row's window is
-//! the requests after it. The per-request figure is
+//! connection. Both runs set `M6_ALLOC_MARK_AFTER=3`, so the mark is read at the
+//! first turn after the third response is on the wire, and the row's window is
+//! the requests after it. The mark sits three responses in, not one, because a
+//! connection reaches its steady state only after its post-handshake flights
+//! have flushed: the TLS session tickets and the HTTP/2 preface acknowledgements
+//! ride out with the first two responses, and their record boundaries move with
+//! the peer's timing. Reading the counter past that flush keeps it out of the
+//! figure. The per-request figure is
 //! `((2N stop - 2N mark) - (N stop - N mark)) / N`, so the difference is the N
 //! requests and nothing else.
 //!
@@ -65,8 +70,9 @@ use m6_http_lib::h2s_client::H2sTlsClientConn;
 // The budgets, in calls per 1,000 requests, measured on macOS on 2026-11-15
 // with the difference of two runs: N = 1,000 and 2N = 2,000 on one warm
 // connection, per-request figure `(2N - N) / N`. Each run's mark is read after
-// its warm-up, so the run's one TLS handshake and its backend connection are in
-// neither reading. Each change that removes an allocation lowers the row it
+// its warm-up and two settling responses, so the run's one TLS handshake, its
+// post-handshake flights and its backend connection are in neither reading.
+// Each change that removes an allocation lowers the row it
 // attacks, in calls per 1,000 requests on the four rows this test drives:
 // rustls's buffers, the cache and the rendering path. The only calls allowed
 // above a row's own per-request calls are the two named TLS-buffer allowances,
@@ -94,6 +100,18 @@ use m6_http_lib::h2s_client::H2sTlsClientConn;
 // shutdown landed rather than with anything a request did. Both paths now build
 // the error from the kind, so the close allocates nothing and 3,000 is the
 // whole request path.
+//
+// The h2 row read 3.003 on the build host at 1.21.0-rc.1, three calls over a
+// budget of 3.001, on a tree that touched nothing on the hit path: the only
+// m6-http source change since 1.20.1 is a test-only QUIC seam, and the
+// dependency bumps are email and build-time crates. The three extra calls were
+// in the run's fixed part, not in a request. With the mark after the warm-up,
+// this host's N = 1,000 run counted 3,011 or 3,012 calls and its 2N run 6,011:
+// the difference moved with the two responses right after the warm-up, where
+// the TLS session tickets and the HTTP/2 preface acknowledgement flush, and
+// their record boundaries follow the peer's timing. Moving the mark to the
+// third response puts that flush before the mark, and the row then reads 3.000
+// on every run. The per-request calls are still exactly three.
 //
 // The h1 row read 2.000 to 2.003 before its fix, and the extra was ours too: the
 // TLS close path in `advance_tls` built `io::Error::new(UnexpectedEof,
@@ -280,12 +298,14 @@ impl Fixture {
         cmd.arg(&self.site)
             .arg(&self.system)
             .env("RUST_LOG", "info")
-            // Read the counter after the warm-up request, so the run's TLS
-            // handshake and its backend connection are outside the measured
-            // window. A handshake's allocation count varies with the read
-            // sizes the peer's flight arrives in, and that variance was what
-            // the h1 hit row counted above its two rustls calls.
-            .env("M6_ALLOC_MARK_AFTER", "1")
+            // Read the counter after the warm-up request and two settling
+            // responses, so the run's TLS handshake, its post-handshake
+            // flights and its backend connection are outside the measured
+            // window. The TLS session tickets and the HTTP/2 preface
+            // acknowledgement flush with those first responses, and their
+            // record boundaries move with the peer's timing, which is what
+            // the h2 hit row counted above its three rustls calls.
+            .env("M6_ALLOC_MARK_AFTER", "3")
             // The periodic stats emit is not per request, and a slow run that
             // crossed the ten-second tick would add its allocations to one K
             // and not the other. The interval is the debug build's documented
@@ -385,10 +405,10 @@ fn h1_tls_new_connection_per_connection() {
 
 /// Measure a row over N = [`REQUESTS`] and over 2N, record the difference as
 /// calls and bytes per request (or per connection), and hold the request rows
-/// to their budgets. Each run's own warm-up, handshake and backend connection
-/// sit before its mark and cancel inside that run, so the difference is the N
-/// requests and nothing else. The new-connection row is printed and not
-/// asserted.
+/// to their budgets. Each run's own warm-up, settling responses, handshake and
+/// backend connection sit before its mark and cancel inside that run, so the
+/// difference is the N requests and nothing else. The new-connection row is
+/// printed and not asserted.
 fn check(row: Row) {
     let (small_calls, small_bytes) = measure(row, REQUESTS);
     let (large_calls, large_bytes) = measure(row, 2 * REQUESTS);
@@ -433,8 +453,9 @@ fn check(row: Row) {
 }
 
 /// One server run for `requests` requests, returning the calls and bytes
-/// between the mark and stop. The mark is read after the run's warm-up, so the
-/// handshake and the first backend connection are in neither reading.
+/// between the mark and stop. The mark is read after the run's warm-up and two
+/// settling responses, so the handshake, the post-handshake flights and the
+/// first backend connection are in neither reading.
 fn measure(row: Row, requests: usize) -> (u64, u64) {
     let fixture = Fixture::new();
     fixture.start_backend();
