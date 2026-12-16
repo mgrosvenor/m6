@@ -62,7 +62,8 @@ The release is 1.21.0-rc.1 below plus one measurement fix.
 
 ### Verified
 
-- The full CI set passed on the release pull request, and `tools/build-host-tests.sh` passed on the build host for rc.1 with the allocation row the only failure, which #424 fixes.
+- The full CI set passed on the release pull request. `tools/build-host-tests.sh` ran on the build host for rc.1 with two failures, the allocation row and the site-names check from a worktree, and #424 fixes both.
+- **Timing gate: passed** on the build host at commit `78c9f09b7b2b`, 2026-12-15: dudect largest |t| = 0.00 against a threshold of 4.5, login timing passed.
 
 ## 1.21.0-rc.1, 2026-12-14
 
