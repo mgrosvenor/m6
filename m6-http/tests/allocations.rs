@@ -393,6 +393,26 @@ fn h2_tls_hit() {
     check(Row::H2TlsHit);
 }
 
+/// The counted window is the requests only, never the connection teardown.
+///
+/// When the stop reading is taken at shutdown, closing the client connection
+/// first puts the server's own close_notify reply inside the window, while a
+/// slow machine that reads the stop before it processes that close does not.
+/// The two orderings then differ by the close path's allocations, which is how
+/// `h2_tls_hit` moved on the slow CI machine. Terminating the server while the
+/// connection is open and closing it first must measure the same figure.
+#[test]
+fn h2_tls_hit_teardown_is_not_counted() {
+    let closed = measure(Row::H2TlsHit, REQUESTS, true);
+    let open = measure(Row::H2TlsHit, REQUESTS, false);
+    assert_eq!(
+        closed, open,
+        "the window counts the connection teardown: closing the connection before \
+         the stop reading measured {closed:?}, terminating the server while it was \
+         open measured {open:?}"
+    );
+}
+
 #[test]
 fn h1_tls_miss_insert() {
     check(Row::H1TlsMissInsert);
@@ -410,8 +430,8 @@ fn h1_tls_new_connection_per_connection() {
 /// difference is the N requests and nothing else. The new-connection row is
 /// printed and not asserted.
 fn check(row: Row) {
-    let (small_calls, small_bytes) = measure(row, REQUESTS);
-    let (large_calls, large_bytes) = measure(row, 2 * REQUESTS);
+    let (small_calls, small_bytes) = measure(row, REQUESTS, true);
+    let (large_calls, large_bytes) = measure(row, 2 * REQUESTS, true);
 
     assert!(
         large_calls >= small_calls && large_bytes >= small_bytes,
@@ -455,12 +475,18 @@ fn check(row: Row) {
 /// One server run for `requests` requests, returning the calls and bytes
 /// between the mark and stop. The mark is read after the run's warm-up and two
 /// settling responses, so the handshake, the post-handshake flights and the
-/// first backend connection are in neither reading.
-fn measure(row: Row, requests: usize) -> (u64, u64) {
+/// first backend connection are in neither reading. When `close_first` is
+/// false the h2 row holds its connection open until after the server stops, so
+/// the window cannot contain the server's reply to the client's close_notify.
+fn measure(row: Row, requests: usize, close_first: bool) -> (u64, u64) {
     let fixture = Fixture::new();
     fixture.start_backend();
     let mut svc = fixture.start();
     let port = fixture.port();
+
+    // The h2 row can carry its connection past the stop reading, so a test can
+    // measure the window with and without the connection teardown inside it.
+    let mut held: Option<H2sTlsClientConn> = None;
 
     match row {
         Row::H1TlsHit | Row::H1TlsMissInsert => {
@@ -490,10 +516,14 @@ fn measure(row: Row, requests: usize) -> (u64, u64) {
                     .unwrap_or_else(|e| panic!("{}: request {i}: {e}", row.name()));
                 assert_eq!(status, 200, "{}: request {i} answered {status}", row.name());
             }
+            if !close_first {
+                held = Some(conn);
+            }
         }
     }
 
     let status = svc.terminate(m6_core::testkit::STARTUP_BOUND);
+    drop(held);
     assert!(
         status.success(),
         "{}: m6-http exited {status} on SIGTERM\n{}",
