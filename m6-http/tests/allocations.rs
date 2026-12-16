@@ -4,16 +4,23 @@
 //! Each row starts the `m6-http` binary cargo built for this test, which holds
 //! the counting allocator behind its `count-allocations` feature. The server
 //! arms the counter when its run loop starts, logs the count at a mark the test
-//! names, and logs it again at stop. A row runs the server twice, once for
-//! N = 1,000 requests and once for 2N = 2,000, each on one warm keep-alive
-//! connection. Both runs set `M6_ALLOC_MARK_AFTER=3`, so the mark is read at the
-//! first turn after the third response is on the wire, and the row's window is
-//! the requests after it. The mark sits three responses in, not one, because a
-//! connection reaches its steady state only after its post-handshake flights
-//! have flushed: the TLS session tickets and the HTTP/2 preface acknowledgements
-//! ride out with the first two responses, and their record boundaries move with
-//! the peer's timing. Reading the counter past that flush keeps it out of the
-//! figure. The per-request figure is
+//! names, and logs it again at a stop the test names. A row runs the server
+//! twice, once for N = 1,000 requests and once for 2N = 2,000, each on one warm
+//! keep-alive connection. Both runs set `M6_ALLOC_MARK_AFTER=3`, so the mark is
+//! read at the first turn after the third response is on the wire, and set
+//! `M6_ALLOC_STOP_AFTER` to one plus the run's request count, so the stop is
+//! read at the turn after the run's last response. The row's window is the
+//! requests between the two thresholds. The mark sits three responses in, not
+//! one,
+//! because a connection reaches its steady state only after its post-handshake
+//! flights have flushed: the TLS session tickets and the HTTP/2 preface
+//! acknowledgements ride out with the first two responses, and their record
+//! boundaries move with the peer's timing. Reading the counter past that flush
+//! keeps it out of the figure. The stop sits at a request threshold rather than
+//! at shutdown, because a shutdown reading contains the connection teardown:
+//! the server's close_notify reply races the SIGTERM a client sends right after
+//! closing, so a slow machine counts it in one run and not the other. The
+//! per-request figure is
 //! `((2N stop - 2N mark) - (N stop - N mark)) / N`, so the difference is the N
 //! requests and nothing else.
 //!
@@ -293,7 +300,7 @@ impl Fixture {
         });
     }
 
-    fn start(&self) -> Service {
+    fn start(&self, requests: usize) -> Service {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_m6-http"));
         cmd.arg(&self.site)
             .arg(&self.system)
@@ -306,6 +313,15 @@ impl Fixture {
             // record boundaries move with the peer's timing, which is what
             // the h2 hit row counted above its three rustls calls.
             .env("M6_ALLOC_MARK_AFTER", "3")
+            // Read the counter again at the turn after the last response is on
+            // the wire, so the window is the requests alone. The warm-up is one
+            // request, so the run's last response is request `1 + requests`.
+            // Reading at a request threshold instead of at shutdown keeps the
+            // connection teardown out of the figure: the server's close_notify
+            // reply races the SIGTERM the client sends right after closing, and
+            // a slow machine can read the shutdown count before it processes
+            // the close.
+            .env("M6_ALLOC_STOP_AFTER", (1 + requests).to_string())
             // The periodic stats emit is not per request, and a slow run that
             // crossed the ten-second tick would add its allocations to one K
             // and not the other. The interval is the debug build's documented
@@ -481,7 +497,7 @@ fn check(row: Row) {
 fn measure(row: Row, requests: usize, close_first: bool) -> (u64, u64) {
     let fixture = Fixture::new();
     fixture.start_backend();
-    let mut svc = fixture.start();
+    let mut svc = fixture.start(requests);
     let port = fixture.port();
 
     // The h2 row can carry its connection past the stop reading, so a test can
@@ -547,7 +563,7 @@ fn measure(row: Row, requests: usize, close_first: bool) -> (u64, u64) {
 fn run_counts(output: &str, row: &str) -> ((u64, u64), (u64, u64)) {
     (
         line_counts(output, row, "allocations at mark"),
-        line_counts(output, row, "allocations during the run"),
+        line_counts(output, row, "allocations at stop"),
     )
 }
 
