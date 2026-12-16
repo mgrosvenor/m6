@@ -13,6 +13,8 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.21.0, 2026-12-16](#1210-2026-12-16)
+- [1.21.0-rc.1, 2026-12-14](#1210-rc1-2026-12-14)
 - [1.20.1, 2026-12-07](#1201-2026-12-07)
 - [1.20.0, 2026-12-05](#1200-2026-12-05)
 - [1.19.0, 2026-12-02](#1190-2026-12-02)
@@ -44,6 +46,48 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.21.0, 2026-12-16
+
+**m6 ships as one Debian package, built and attested by CI on a release tag, and the email transport moves past five published advisories.**
+The release is 1.21.0-rc.1 below plus one measurement fix.
+
+### Fixed
+
+- **The `h2_tls_hit` allocation row reads its mark after the post-handshake flights (#424).**
+  The mark was read while the TLS session tickets and the HTTP/2 preface acknowledgement were still being written, and their record boundaries move with peer timing, so a busy host read 3.003 calls per request against a 3.001 budget.
+  The row now reads the mark three responses in. No budget changed and the hit path is unchanged since 1.20.1. A second race remained at the end of the window, which #430 removes.
+- **The `h2_tls_hit` allocation window ends at a request count, not at shutdown (#430).**
+  The window ran to the count taken after the server stopped, so the connection teardown (rustls's close_notify, two allocations) fell inside or outside it depending on whether the client closed first. The macOS CI host read 3.003 against the 3.001 budget after #424.
+  The server now reads a stop threshold, `M6_ALLOC_STOP_AFTER`, one request past the run, and the row reads 3.000. A test that measures both orderings fails every run on the old code. No budget changed.
+- **`tools/build-host-tests.sh` runs from a git worktree (#424).**
+  The script copied a worktree's `.git` pointer file to the build host, so the site-names check found no repository there. The host now gets a repository of its own built from the synced tree, the same file set CI reads.
+
+### Verified
+
+- The full CI set passed on the release pull request. `tools/build-host-tests.sh` ran on the build host for rc.1 with two failures, the allocation row and the site-names check from a worktree, and #424 fixes both.
+- **Timing gate: passed** on the build host at commit `78c9f09b7b2b`, 2026-12-15: dudect largest |t| = 0.00 against a threshold of 4.5, login timing passed.
+
+## 1.21.0-rc.1, 2026-12-14
+
+**m6 ships as one Debian package, built and attested by CI on a release tag, and the email transport moves past five published advisories.**
+This is a release candidate, a develop build on staging and not a release.
+
+### Security
+
+- **lettre 0.11.24 to 0.11.26, for five published advisories (#421).**
+  0.11.24 let CR and LF in custom header names inject headers and line breaks in SMTP command arguments inject commands, read files outside its directory through `FileTransport::read`, converted line endings in quadratic time, and used predictable MIME boundaries on wasm32.
+  m6-core's email feature uses the builder and the SMTP transport, so the lock file moves to the patched release.
+  Verified: `cargo deny check advisories` reports no advisory, where it failed on all five before.
+
+### Fixed
+
+- **Two tests no longer depend on timing (#418, #422).**
+  The stats interval test reads the timestamps written in the perf lines instead of when it saw them. The control-channel helpers hold a service's TLS port claim until the service is gone, and the QUIC partial-send test hook records what the socket really took.
+
+### Added
+
+- **m6 ships as one Debian package.** `m6_<version>_amd64.deb` holds the eight binaries, one systemd template unit per daemon, the `m6` group and one system user per serving daemon, the shared `/etc/m6` and `/run/m6` directories, and example configs. The postinst applies the users and directories with `systemd-sysusers` and `systemd-tmpfiles`, the binaries install to `/usr/bin`, and a release tag builds the package in CI and attaches it to the release with a `SHA256SUMS` and build attestation. See `docs/m6-install.md`.
 
 ## 1.20.1, 2026-12-07
 

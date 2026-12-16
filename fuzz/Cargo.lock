@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "m6-auth"
-version = "1.20.1"
+version = "1.21.0-rc.1"
 dependencies = [
  "anyhow",
  "bcrypt",
@@ -1385,7 +1385,7 @@ dependencies = [
 
 [[package]]
 name = "m6-core"
-version = "1.20.1"
+version = "1.21.0-rc.1"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "m6-http"
-version = "1.20.1"
+version = "1.21.0-rc.1"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1465,7 +1465,7 @@ dependencies = [
 
 [[package]]
 name = "m6-log"
-version = "1.20.1"
+version = "1.21.0-rc.1"
 dependencies = [
  "itoa",
  "m6-platform",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "m6-platform"
-version = "1.20.1"
+version = "1.21.0-rc.1"
 dependencies = [
  "libc",
  "libproc",
@@ -1490,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "m6-redirect"
-version = "1.20.1"
+version = "1.21.0-rc.1"
 dependencies = [
  "anyhow",
  "m6-core",

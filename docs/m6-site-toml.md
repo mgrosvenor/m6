@@ -201,7 +201,7 @@ In production the service unit names the server copy.
 m6-http "$SITE" "$SITE/configs/m6-http-dev.toml"
 
 # Production service unit
-ExecStart=/usr/local/bin/m6-http /var/www/my-blog /etc/m6/my-blog.toml
+ExecStart=/usr/bin/m6-http /var/www/my-blog /etc/m6/my-blog.toml
 ```
 
 The system config accepts `[server]`, `[node]`, `[auth]`, `[registration]`, `[cache]` and `[limits]`.

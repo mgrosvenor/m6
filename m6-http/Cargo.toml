@@ -163,6 +163,10 @@ tempfile      = "3"
 # directory to prove the sweep looks at age at all. Already in the lock as a
 # transitive dependency, so this adds no new source or licence for cargo-deny.
 filetime      = "0.2"
+# The interval test reads the `type=perf` line's own timestamp, which is the
+# one RFC3339 text m6-log writes. Already in the lock through m6-core, so this
+# adds no new source or licence for cargo-deny.
+chrono        = "0.4"
 anyhow        = "1"
 criterion     = { version = "0.5", features = ["html_reports"] }
 # The custom-harness tests speak libtest's protocol (`--list --format terse`,

@@ -1,0 +1,51 @@
+# m6-auth-server for one site. The instance name `%i` is the site name. The
+# config is /etc/m6/%i/m6-auth.conf and the database lives in
+# /var/lib/m6-auth, which StateDirectory= owns.
+#
+# One process binds both sockets (login and check). To split them, as
+# docs/m6-user-guide.md §7.4 recommends for production, copy this unit into
+# /etc/systemd/system/ and add --login-only or --check-only.
+[Unit]
+Description=m6-auth service for site %i
+After=network.target
+
+[Service]
+Type=simple
+User=m6-auth-server
+Group=m6
+
+ExecStart=/usr/bin/m6-auth-server /srv/m6/%i /etc/m6/%i/m6-auth.conf
+
+# The signing keys arrive as credentials; the config names the
+# /run/credentials/<unit>/<name> paths.
+# LoadCredential=auth.pem:/etc/m6/%i/auth.pem
+# LoadCredential=auth.pub:/etc/m6/%i/auth.pub
+
+StateDirectory=m6-auth
+StateDirectoryMode=0700
+
+Restart=on-failure
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=m6-auth-server-%i
+
+NoNewPrivileges=true
+# Generic hardening shared by every daemon. Only the capability and address
+# family lines differ per daemon.
+UMask=0027
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+SystemCallFilter=@system-service
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+MemoryDenyWriteExecute=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/m6
+ReadOnlyPaths=/srv/m6/%i /etc/m6
+
+[Install]
+WantedBy=multi-user.target

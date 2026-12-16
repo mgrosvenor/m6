@@ -4,7 +4,8 @@ After=network.target
 
 [Service]
 Type=simple
-User=m6
+User=m6-http
+Group=m6
 # NODE_CONFIG is set in /etc/m6/node-config — e.g. /etc/m6/cache-edge-a.toml
 EnvironmentFile=-/etc/m6/node-config
 ExecStart=/usr/local/bin/m6-http \

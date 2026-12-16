@@ -4,11 +4,23 @@
 //! Each row starts the `m6-http` binary cargo built for this test, which holds
 //! the counting allocator behind its `count-allocations` feature. The server
 //! arms the counter when its run loop starts, logs the count at a mark the test
-//! names, and logs it again at stop. A row runs the server twice, once for
-//! N = 1,000 requests and once for 2N = 2,000, each on one warm keep-alive
-//! connection. Both runs set `M6_ALLOC_MARK_AFTER=1`, so the mark is read at the
-//! first turn after the warm-up response is on the wire, and the row's window is
-//! the requests after it. The per-request figure is
+//! names, and logs it again at a stop the test names. A row runs the server
+//! twice, once for N = 1,000 requests and once for 2N = 2,000, each on one warm
+//! keep-alive connection. Both runs set `M6_ALLOC_MARK_AFTER=3`, so the mark is
+//! read at the first turn after the third response is on the wire, and set
+//! `M6_ALLOC_STOP_AFTER` to one plus the run's request count, so the stop is
+//! read at the turn after the run's last response. The row's window is the
+//! requests between the two thresholds. The mark sits three responses in, not
+//! one,
+//! because a connection reaches its steady state only after its post-handshake
+//! flights have flushed: the TLS session tickets and the HTTP/2 preface
+//! acknowledgements ride out with the first two responses, and their record
+//! boundaries move with the peer's timing. Reading the counter past that flush
+//! keeps it out of the figure. The stop sits at a request threshold rather than
+//! at shutdown, because a shutdown reading contains the connection teardown:
+//! the server's close_notify reply races the SIGTERM a client sends right after
+//! closing, so a slow machine counts it in one run and not the other. The
+//! per-request figure is
 //! `((2N stop - 2N mark) - (N stop - N mark)) / N`, so the difference is the N
 //! requests and nothing else.
 //!
@@ -65,8 +77,9 @@ use m6_http_lib::h2s_client::H2sTlsClientConn;
 // The budgets, in calls per 1,000 requests, measured on macOS on 2026-11-15
 // with the difference of two runs: N = 1,000 and 2N = 2,000 on one warm
 // connection, per-request figure `(2N - N) / N`. Each run's mark is read after
-// its warm-up, so the run's one TLS handshake and its backend connection are in
-// neither reading. Each change that removes an allocation lowers the row it
+// its warm-up and two settling responses, so the run's one TLS handshake, its
+// post-handshake flights and its backend connection are in neither reading.
+// Each change that removes an allocation lowers the row it
 // attacks, in calls per 1,000 requests on the four rows this test drives:
 // rustls's buffers, the cache and the rendering path. The only calls allowed
 // above a row's own per-request calls are the two named TLS-buffer allowances,
@@ -94,6 +107,18 @@ use m6_http_lib::h2s_client::H2sTlsClientConn;
 // shutdown landed rather than with anything a request did. Both paths now build
 // the error from the kind, so the close allocates nothing and 3,000 is the
 // whole request path.
+//
+// The h2 row read 3.003 on the build host at 1.21.0-rc.1, three calls over a
+// budget of 3.001, on a tree that touched nothing on the hit path: the only
+// m6-http source change since 1.20.1 is a test-only QUIC seam, and the
+// dependency bumps are email and build-time crates. The three extra calls were
+// in the run's fixed part, not in a request. With the mark after the warm-up,
+// this host's N = 1,000 run counted 3,011 or 3,012 calls and its 2N run 6,011:
+// the difference moved with the two responses right after the warm-up, where
+// the TLS session tickets and the HTTP/2 preface acknowledgement flush, and
+// their record boundaries follow the peer's timing. Moving the mark to the
+// third response puts that flush before the mark, and the row then reads 3.000
+// on every run. The per-request calls are still exactly three.
 //
 // The h1 row read 2.000 to 2.003 before its fix, and the extra was ours too: the
 // TLS close path in `advance_tls` built `io::Error::new(UnexpectedEof,
@@ -275,17 +300,28 @@ impl Fixture {
         });
     }
 
-    fn start(&self) -> Service {
+    fn start(&self, requests: usize) -> Service {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_m6-http"));
         cmd.arg(&self.site)
             .arg(&self.system)
             .env("RUST_LOG", "info")
-            // Read the counter after the warm-up request, so the run's TLS
-            // handshake and its backend connection are outside the measured
-            // window. A handshake's allocation count varies with the read
-            // sizes the peer's flight arrives in, and that variance was what
-            // the h1 hit row counted above its two rustls calls.
-            .env("M6_ALLOC_MARK_AFTER", "1")
+            // Read the counter after the warm-up request and two settling
+            // responses, so the run's TLS handshake, its post-handshake
+            // flights and its backend connection are outside the measured
+            // window. The TLS session tickets and the HTTP/2 preface
+            // acknowledgement flush with those first responses, and their
+            // record boundaries move with the peer's timing, which is what
+            // the h2 hit row counted above its three rustls calls.
+            .env("M6_ALLOC_MARK_AFTER", "3")
+            // Read the counter again at the turn after the last response is on
+            // the wire, so the window is the requests alone. The warm-up is one
+            // request, so the run's last response is request `1 + requests`.
+            // Reading at a request threshold instead of at shutdown keeps the
+            // connection teardown out of the figure: the server's close_notify
+            // reply races the SIGTERM the client sends right after closing, and
+            // a slow machine can read the shutdown count before it processes
+            // the close.
+            .env("M6_ALLOC_STOP_AFTER", (1 + requests).to_string())
             // The periodic stats emit is not per request, and a slow run that
             // crossed the ten-second tick would add its allocations to one K
             // and not the other. The interval is the debug build's documented
@@ -373,6 +409,30 @@ fn h2_tls_hit() {
     check(Row::H2TlsHit);
 }
 
+/// The counted window is the requests only, never the connection teardown.
+///
+/// When the stop reading is taken at shutdown, closing the client connection
+/// first puts the server's own close_notify reply inside the window, while a
+/// slow machine that reads the stop before it processes that close does not.
+/// The two orderings then differ by the close path's allocations, which is how
+/// `h2_tls_hit` moved on the slow CI machine. Terminating the server while the
+/// connection is open and closing it first must measure the same figure.
+#[test]
+fn h2_tls_hit_teardown_is_not_counted() {
+    // Calls, the figure the budgets hold. The teardown is two calls
+    // (close_notify), so a window that counts it differs by two. The byte
+    // figure moves by a few bytes between runs of the same ordering (5 on
+    // the macOS CI host, 2026-12-16), so it cannot tell the orderings apart.
+    let closed = measure(Row::H2TlsHit, REQUESTS, true).0;
+    let open = measure(Row::H2TlsHit, REQUESTS, false).0;
+    assert_eq!(
+        closed, open,
+        "the window counts the connection teardown: closing the connection before \
+         the stop reading measured {closed:?}, terminating the server while it was \
+         open measured {open:?}"
+    );
+}
+
 #[test]
 fn h1_tls_miss_insert() {
     check(Row::H1TlsMissInsert);
@@ -385,13 +445,13 @@ fn h1_tls_new_connection_per_connection() {
 
 /// Measure a row over N = [`REQUESTS`] and over 2N, record the difference as
 /// calls and bytes per request (or per connection), and hold the request rows
-/// to their budgets. Each run's own warm-up, handshake and backend connection
-/// sit before its mark and cancel inside that run, so the difference is the N
-/// requests and nothing else. The new-connection row is printed and not
-/// asserted.
+/// to their budgets. Each run's own warm-up, settling responses, handshake and
+/// backend connection sit before its mark and cancel inside that run, so the
+/// difference is the N requests and nothing else. The new-connection row is
+/// printed and not asserted.
 fn check(row: Row) {
-    let (small_calls, small_bytes) = measure(row, REQUESTS);
-    let (large_calls, large_bytes) = measure(row, 2 * REQUESTS);
+    let (small_calls, small_bytes) = measure(row, REQUESTS, true);
+    let (large_calls, large_bytes) = measure(row, 2 * REQUESTS, true);
 
     assert!(
         large_calls >= small_calls && large_bytes >= small_bytes,
@@ -433,13 +493,20 @@ fn check(row: Row) {
 }
 
 /// One server run for `requests` requests, returning the calls and bytes
-/// between the mark and stop. The mark is read after the run's warm-up, so the
-/// handshake and the first backend connection are in neither reading.
-fn measure(row: Row, requests: usize) -> (u64, u64) {
+/// between the mark and stop. The mark is read after the run's warm-up and two
+/// settling responses, so the handshake, the post-handshake flights and the
+/// first backend connection are in neither reading. When `close_first` is
+/// false the h2 row holds its connection open until after the server stops, so
+/// the window cannot contain the server's reply to the client's close_notify.
+fn measure(row: Row, requests: usize, close_first: bool) -> (u64, u64) {
     let fixture = Fixture::new();
     fixture.start_backend();
-    let mut svc = fixture.start();
+    let mut svc = fixture.start(requests);
     let port = fixture.port();
+
+    // The h2 row can carry its connection past the stop reading, so a test can
+    // measure the window with and without the connection teardown inside it.
+    let mut held: Option<H2sTlsClientConn> = None;
 
     match row {
         Row::H1TlsHit | Row::H1TlsMissInsert => {
@@ -469,10 +536,14 @@ fn measure(row: Row, requests: usize) -> (u64, u64) {
                     .unwrap_or_else(|e| panic!("{}: request {i}: {e}", row.name()));
                 assert_eq!(status, 200, "{}: request {i} answered {status}", row.name());
             }
+            if !close_first {
+                held = Some(conn);
+            }
         }
     }
 
     let status = svc.terminate(m6_core::testkit::STARTUP_BOUND);
+    drop(held);
     assert!(
         status.success(),
         "{}: m6-http exited {status} on SIGTERM\n{}",
@@ -496,7 +567,7 @@ fn measure(row: Row, requests: usize) -> (u64, u64) {
 fn run_counts(output: &str, row: &str) -> ((u64, u64), (u64, u64)) {
     (
         line_counts(output, row, "allocations at mark"),
-        line_counts(output, row, "allocations during the run"),
+        line_counts(output, row, "allocations at stop"),
     )
 }
 

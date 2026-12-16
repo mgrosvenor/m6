@@ -622,12 +622,21 @@ name = "test-node"
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
 
+/// One `type=perf` line: its own emission timestamp and its metrics document.
+struct PerfLine {
+    at: std::time::SystemTime,
+    document: serde_json::Value,
+}
+
 /// The `type=perf` lines in the service's stdout, newest last.
 ///
 /// The metrics line goes to stdout, which journald carries, rather than to
 /// the analytics file. A read can catch the writer mid-line, so a line that
 /// does not parse is skipped: it is complete on the next read.
-fn read_perf_lines(output: &str) -> Vec<serde_json::Value> {
+///
+/// Each line keeps its own timestamp beside the document, so an interval is
+/// read off the lines rather than off when the test happened to observe them.
+fn read_perf_lines(output: &str) -> Vec<PerfLine> {
     output
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -636,7 +645,15 @@ fn read_perf_lines(output: &str) -> Vec<serde_json::Value> {
             if v.get("type")?.as_str()? != "perf" {
                 return None;
             }
-            Some(v["fields"]["perf"].clone())
+            let at = v
+                .get("timestamp")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(std::time::SystemTime::from)?;
+            Some(PerfLine {
+                at,
+                document: v["fields"]["perf"].clone(),
+            })
         })
         .collect()
 }
@@ -689,7 +706,7 @@ fn without_http_blocks(mut document: serde_json::Value) -> serde_json::Value {
     document
 }
 
-fn wait_for_perf_lines(srv: &Server, want: usize) -> Vec<serde_json::Value> {
+fn wait_for_perf_lines(srv: &Server, want: usize) -> Vec<PerfLine> {
     let ok = m6_core::testkit::wait::until(m6_core::testkit::STARTUP_BOUND, || {
         read_perf_lines(&srv.http.borrow().output()).len() >= want
     });
@@ -741,15 +758,15 @@ fn the_stats_line_carries_the_perf_document() {
     let seen = m6_core::testkit::wait::until(m6_core::testkit::STARTUP_BOUND, || {
         read_perf_lines(&srv.http.borrow().output())
             .last()
-            .is_some_and(|document| {
-                document["metrics"]["requests_total"]
+            .is_some_and(|line| {
+                line.document["metrics"]["requests_total"]
                     .as_u64()
                     .is_some_and(|n| n >= 1)
             })
     });
     assert!(seen, "no type=perf line reported the request");
     let lines = read_perf_lines(&srv.http.borrow().output());
-    let from_line = lines.last().expect("a line").clone();
+    let from_line = lines.last().expect("a line").document.clone();
 
     let parsed: m6_core::monitoring::PerfReport =
         serde_json::from_value(from_line.clone()).expect("the line parses as a PerfReport");
@@ -798,24 +815,38 @@ fn the_stats_line_carries_the_perf_document() {
     );
 }
 
-/// The configured interval is honoured: two more lines are at least two
-/// intervals apart, and no slower than a generous bound.
+/// The configured interval is honoured, measured on the lines' own timestamps.
+///
+/// The test cannot time this with a wall clock started when it first SEES a
+/// line: under load the poll that notices the first line runs late, so the two
+/// lines after it look like they arrive too fast (1.12 s measured here, and
+/// 1.03 s and 1.56 s in the gate run, for a one-second interval). The lines
+/// carry the server's own emission time, so the interval is read off the
+/// lines and does not depend on when the test observed them.
 #[test]
 fn the_stats_interval_is_honoured() {
     let srv = start_server();
-    // The first line proves the tick is running; the two after it are timed.
+    // The first line proves the tick is running; the three after it are timed.
     wait_for_perf_lines(&srv, 1);
-    let started = Instant::now();
     let lines = wait_for_perf_lines(&srv, 3);
-    let elapsed = started.elapsed();
     assert!(lines.len() >= 3);
+    let first = &lines[lines.len() - 3];
+    let second = &lines[lines.len() - 2];
+    let third = &lines[lines.len() - 1];
+    let first_to_second = second.at.duration_since(first.at).unwrap_or_default();
+    let second_to_third = third.at.duration_since(second.at).unwrap_or_default();
     assert!(
-        elapsed >= Duration::from_millis(1_800),
-        "three lines arrived in {elapsed:?} with a one-second interval: the          configured interval was not honoured"
+        first_to_second >= Duration::from_secs(1),
+        "two consecutive lines arrived {first_to_second:?} apart, below the one-second interval"
     );
     assert!(
-        elapsed < Duration::from_secs(6),
-        "two intervals took {elapsed:?} with a one-second interval"
+        second_to_third >= Duration::from_secs(1),
+        "two consecutive lines arrived {second_to_third:?} apart, below the one-second interval"
+    );
+    let span = third.at.duration_since(first.at).unwrap_or_default();
+    assert!(
+        span < Duration::from_secs(6),
+        "two intervals took {span:?} with a one-second interval"
     );
 }
 

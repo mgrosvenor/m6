@@ -1,0 +1,28 @@
+#!/bin/sh
+set -e
+
+# The system users and the shared directories come from the declarative files
+# the package installs (/usr/lib/sysusers.d/m6.conf and
+# /usr/lib/tmpfiles.d/m6.conf). systemd-sysusers and systemd-tmpfiles apply
+# them here, the way dh_installsysusers and dh_installtmpfiles do, so an
+# install in a container or chroot with no systemd PID 1 still gets the same
+# users and directories. Both calls are idempotent, and each is skipped when
+# its tool is not installed.
+if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/m6.conf
+fi
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/m6.conf
+fi
+
+# An upgrade or a downgrade replaced the binaries and the unit files. Restart
+# the template instances that are already running so they run the new build,
+# and leave stopped instances alone. The package never enables or starts a
+# unit, so there is nothing to enable or start here.
+if [ "$1" = "configure" ] && [ -d /run/systemd/system ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+    deb-systemd-invoke try-restart \
+        'm6-http@*' 'm6-file@*' 'm6-html@*' \
+        'm6-redirect@*' 'm6-auth-server@*' 'm6-monitor@*' >/dev/null || true
+fi
+
+exit 0
