@@ -317,16 +317,8 @@ impl Fixture {
         let claim = claim_port();
         let port = claim.port();
         std::fs::write(site.join("site.toml"), site_toml(backends)).expect("site.toml");
-        std::fs::write(
-            site.join("system.toml"),
-            format!(
-                "[server]\nbind = \"127.0.0.1:{port}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\n\
-                 [node]\nname = \"qua019-early\"\n",
-                cert.display(),
-                key.display()
-            ),
-        )
-        .expect("system.toml");
+        std::fs::write(site.join("system.toml"), system_toml(port, &cert, &key))
+            .expect("system.toml");
 
         let mut service = Service::spawn(
             tag,
@@ -346,6 +338,16 @@ impl Fixture {
     fn port(&self) -> u16 {
         self.port
     }
+}
+
+/// The `system.toml` every early-response fixture writes.
+fn system_toml(port: u16, cert: &std::path::Path, key: &std::path::Path) -> String {
+    format!(
+        "[server]\nbind = \"127.0.0.1:{port}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\n\
+         [node]\nname = \"qua019-early\"\n",
+        cert.display(),
+        key.display()
+    )
 }
 
 fn site_toml(backends: &str) -> String {
@@ -494,5 +496,63 @@ fn rfc9112_9_6_an_https_backend_that_closes_mid_head_is_a_502() {
         "an incomplete head must answer 502: {:?}\n--- m6-http ---\n{}",
         String::from_utf8_lossy(&resp),
         fx.service.output()
+    );
+}
+
+/// The early-response fixture serves under a finite RLIMIT_MEMLOCK.
+///
+/// m6-http's `[server] lock_memory` (default true) refuses to start when the
+/// account's memlock limit is finite, and the refusal lands after the listener
+/// is bound, so a client that connected first meets a reset on its first write
+/// (ConnectionReset) instead of the 502 it asked for. The fixture disables
+/// pinning, which this test proves by running the same service under
+/// `ulimit -l 8192` and asking it for the 502.
+#[test]
+fn the_fixture_serves_under_a_finite_memlock_limit() {
+    if std::env::consts::OS != "linux" {
+        return;
+    }
+    let backend = spawn_tls_backend(Refusal::PartialHead);
+    let port = backend.port;
+    let dir = tempfile::tempdir_in(m6_core::testkit::socket_scratch_root()).expect("tempdir");
+    let site = dir.path();
+    let ck =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("certificate");
+    let cert = site.join("cert.pem");
+    let key = site.join("key.pem");
+    std::fs::write(&cert, ck.cert.pem()).expect("cert");
+    std::fs::write(&key, ck.key_pair.serialize_pem()).expect("key");
+
+    let claim = claim_port();
+    let front = claim.port();
+    std::fs::write(
+        site.join("site.toml"),
+        site_toml(&format!(
+            "[[backend]]\nname = \"app\"\nurl = \"https://127.0.0.1:{port}\"\n\
+             tls_skip_verify = true"
+        )),
+    )
+    .expect("site.toml");
+    std::fs::write(site.join("system.toml"), system_toml(front, &cert, &key)).expect("system.toml");
+
+    // Lower the memlock limit the way the CI runner's account has it, then
+    // exec m6-http from the shell that did the lowering.
+    let mut service = Service::spawn(
+        "m6-http-early-memlock",
+        Command::new("sh")
+            .args(["-c", "ulimit -l 8192 && exec \"$0\" \"$@\""])
+            .arg(binary("m6-http"))
+            .arg(site)
+            .arg(site.join("system.toml")),
+    );
+    service.wait_for_tcp(front, m6_core::testkit::STARTUP_BOUND);
+    let resp = send(front, "/public/big.txt");
+    assert_eq!(
+        status(&resp),
+        502,
+        "a finite memlock limit must not reset the client: {:?}\n--- m6-http ---\n{}",
+        String::from_utf8_lossy(&resp),
+        service.output()
     );
 }
