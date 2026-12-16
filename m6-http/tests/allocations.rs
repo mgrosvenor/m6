@@ -419,8 +419,12 @@ fn h2_tls_hit() {
 /// connection is open and closing it first must measure the same figure.
 #[test]
 fn h2_tls_hit_teardown_is_not_counted() {
-    let closed = measure(Row::H2TlsHit, REQUESTS, true);
-    let open = measure(Row::H2TlsHit, REQUESTS, false);
+    // Calls, the figure the budgets hold. The teardown is two calls
+    // (close_notify), so a window that counts it differs by two. The byte
+    // figure moves by a few bytes between runs of the same ordering (5 on
+    // the macOS CI host, 2026-12-16), so it cannot tell the orderings apart.
+    let closed = measure(Row::H2TlsHit, REQUESTS, true).0;
+    let open = measure(Row::H2TlsHit, REQUESTS, false).0;
     assert_eq!(
         closed, open,
         "the window counts the connection teardown: closing the connection before \
