@@ -341,9 +341,15 @@ impl Fixture {
 }
 
 /// The `system.toml` every early-response fixture writes.
+///
+/// `lock_memory = false` on purpose: the fixture exercises the early-response
+/// path, not memory pinning. Pinning needs an unlimited RLIMIT_MEMLOCK, which
+/// an ordinary runner account (8 MiB) does not have, and the refusal to pin
+/// lands after the listener is bound, so a client that connected first meets a
+/// reset on its first write instead of the answer it asked for.
 fn system_toml(port: u16, cert: &std::path::Path, key: &std::path::Path) -> String {
     format!(
-        "[server]\nbind = \"127.0.0.1:{port}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\n\n\
+        "[server]\nbind = \"127.0.0.1:{port}\"\ntls_cert = \"{}\"\ntls_key = \"{}\"\nlock_memory = false\n\n\
          [node]\nname = \"qua019-early\"\n",
         cert.display(),
         key.display()
