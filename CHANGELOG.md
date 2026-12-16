@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.21.0, 2026-12-16](#1210-2026-12-16)
 - [1.21.0-rc.1, 2026-12-14](#1210-rc1-2026-12-14)
 - [1.20.1, 2026-12-07](#1201-2026-12-07)
 - [1.20.0, 2026-12-05](#1200-2026-12-05)
@@ -45,6 +46,23 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.21.0, 2026-12-16
+
+**m6 ships as one Debian package, built and attested by CI on a release tag, and the email transport moves past five published advisories.**
+The release is 1.21.0-rc.1 below plus one measurement fix.
+
+### Fixed
+
+- **The `h2_tls_hit` allocation row reads its mark after the post-handshake flights (#424).**
+  The mark was read while the TLS session tickets and the HTTP/2 preface acknowledgement were still being written, and their record boundaries move with peer timing, so a busy host read 3.003 calls per request against a 3.001 budget.
+  The row now reads the mark three responses in and reads 3.000 on every run, under load too. No budget changed and the hit path is unchanged since 1.20.1.
+- **`tools/build-host-tests.sh` runs from a git worktree (#424).**
+  The script copied a worktree's `.git` pointer file to the build host, so the site-names check found no repository there. The host now gets a repository of its own built from the synced tree, the same file set CI reads.
+
+### Verified
+
+- The full CI set passed on the release pull request, and `tools/build-host-tests.sh` passed on the build host for rc.1 with the allocation row the only failure, which #424 fixes.
 
 ## 1.21.0-rc.1, 2026-12-14
 
