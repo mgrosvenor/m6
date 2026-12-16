@@ -3119,6 +3119,23 @@ fn event_loop(
         .filter(|after| *after > 0);
     #[cfg(feature = "count-allocations")]
     let mut marked = mark_after.is_none();
+    // The symmetric end of the counted window. The test sets
+    // `M6_ALLOC_STOP_AFTER` to the request number to read the counter at and
+    // takes that reading as the run's stop, so the window is the requests
+    // between the two thresholds and nothing else. Reading at a request
+    // threshold rather than at shutdown keeps the connection teardown out of
+    // the figure: a client that closes its connection right before it sends
+    // SIGTERM races the close_notify against the signal, and whether the
+    // server processes the close first decides whether the close path's
+    // allocations land inside a window that ends at shutdown. Off unless the
+    // feature and the variable are both present.
+    #[cfg(feature = "count-allocations")]
+    let stop_after: Option<u64> = std::env::var("M6_ALLOC_STOP_AFTER")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|after| *after > 0);
+    #[cfg(feature = "count-allocations")]
+    let mut stopped = stop_after.is_none();
 
     'run: loop {
         #[cfg(feature = "count-allocations")]
@@ -3126,6 +3143,12 @@ fn event_loop(
             marked = true;
             let (calls, bytes) = m6_core::testkit::alloc_count::count();
             info!(calls, bytes, "allocations at mark");
+        }
+        #[cfg(feature = "count-allocations")]
+        if !stopped && state.stats.requests_total >= stop_after.unwrap_or(u64::MAX) {
+            stopped = true;
+            let (calls, bytes) = m6_core::testkit::alloc_count::count();
+            info!(calls, bytes, "allocations at stop");
         }
         // The wait is the earliest of three bounds: the 1 s accounting tick,
         // every deadline table (connections, upstreams and h2 streams), and
@@ -3612,9 +3635,11 @@ fn event_loop(
         listener.close_refusals();
     }
 
-    // One operational line, which `tests/allocations.rs` reads from
-    // the child's output. It is written after the count is taken, so logging
-    // the number is not part of it.
+    // One operational line, written after the count is taken so logging the
+    // number is not part of it. A run that set `M6_ALLOC_STOP_AFTER` already
+    // wrote its stop reading at the threshold, before the teardown this line
+    // still counts; `tests/allocations.rs` then reads the threshold line
+    // instead of this one.
     #[cfg(feature = "count-allocations")]
     {
         let (calls, bytes) = m6_core::testkit::alloc_count::count();

@@ -56,7 +56,10 @@ The release is 1.21.0-rc.1 below plus one measurement fix.
 
 - **The `h2_tls_hit` allocation row reads its mark after the post-handshake flights (#424).**
   The mark was read while the TLS session tickets and the HTTP/2 preface acknowledgement were still being written, and their record boundaries move with peer timing, so a busy host read 3.003 calls per request against a 3.001 budget.
-  The row now reads the mark three responses in and reads 3.000 on every run, under load too. No budget changed and the hit path is unchanged since 1.20.1.
+  The row now reads the mark three responses in. No budget changed and the hit path is unchanged since 1.20.1. A second race remained at the end of the window, which #430 removes.
+- **The `h2_tls_hit` allocation window ends at a request count, not at shutdown (#430).**
+  The window ran to the count taken after the server stopped, so the connection teardown (rustls's close_notify, two allocations) fell inside or outside it depending on whether the client closed first. The macOS CI host read 3.003 against the 3.001 budget after #424.
+  The server now reads a stop threshold, `M6_ALLOC_STOP_AFTER`, one request past the run, and the row reads 3.000. A test that measures both orderings fails every run on the old code. No budget changed.
 - **`tools/build-host-tests.sh` runs from a git worktree (#424).**
   The script copied a worktree's `.git` pointer file to the build host, so the site-names check found no repository there. The host now gets a repository of its own built from the synced tree, the same file set CI reads.
 
