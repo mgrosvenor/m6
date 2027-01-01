@@ -15,7 +15,7 @@
 //!
 //! The parser runs on the single event loop, so an ordinary request must not be
 //! able to spend an unbounded amount of it. Before a body is parsed,
-//! [`try_minify_js_with`](crate::minify::try_minify_js_with) checks two limits
+//! [`try_minify_js_with`] checks two limits
 //! from config: the body's size ([`crate::limits::MINIFY_PARSE`]) and its
 //! bracket nesting ([`crate::limits::MINIFY_NESTING`]). A body over either is
 //! served as written, with one log line, never truncated. A recursive-descent
@@ -30,12 +30,12 @@
 //!
 //! # Logging one fallback
 //!
-//! [`warn_unminified`](crate::minify::warn_unminified) writes at most one line
+//! [`warn_unminified`] writes at most one line
 //! per distinct subject (a file version, or a template's inline body) and
 //! carries the running total, so a client looping on one URL cannot flood the
 //! journal. The file path itself calls this only on the parse, from a cache
 //! keyed by path, size and mtime.
-//! [`warn_unminified_render`](crate::minify::warn_unminified_render) serves a
+//! [`warn_unminified_render`] serves a
 //! rendered body, which has no version, so it also caps new subjects in time. A
 //! handler that varies a failing body on every request writes one line a second
 //! rather than one a request.

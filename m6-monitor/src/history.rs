@@ -1878,7 +1878,7 @@ pub fn health_page(
                 expired: cache_expired,
                 fill: cache_bytes
                     .zip(cache_limit)
-                    .and_then(|(b, l)| (l > 0).then(|| b as f64 / l as f64)),
+                    .and_then(|(b, l)| (l > 0).then_some(b as f64 / l as f64)),
             });
             let tunnel_probe: Option<String> = r.get(37)?;
             let tunnel = match tunnel_probe {

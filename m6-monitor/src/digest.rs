@@ -1197,7 +1197,7 @@ pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
             // cached path a visitor relies on has already missed. Fill is the
             // same `bytes / limit` fraction every view reads, derived once here.
             if let Some(c) = &p.cache {
-                let fill = (c.limit > 0).then(|| c.bytes as f64 / c.limit as f64);
+                let fill = (c.limit > 0).then_some(c.bytes as f64 / c.limit as f64);
                 d.cache = Some(CacheDigest {
                     bytes: c.bytes,
                     limit: c.limit,

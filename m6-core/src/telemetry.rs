@@ -1118,6 +1118,192 @@ impl TrafficSummary {
     }
 }
 
+// ── The metrics document ────────────────────────────────────────────────────
+//
+// The wire format of the metrics document. Here rather than in the binary
+// that produces it, because anything reading a fleet needs the same types the
+// nodes write, and a consumer holding its own copy of the shape is a consumer
+// that drifts from it. That is the mistake the analytics stream made: no type
+// anywhere, and every reader squinting at a sample.
+//
+// `version` and `iface` are `String` rather than `&'static str` for the same
+// reason. The producer knows them at compile time; a deserializing client
+// cannot. It costs two short allocations per channel when the document is
+// built, and it is on no hot path.
+/// One channel's figures, as carried in the metrics document.
+///
+/// Cumulative counters, unlike the aggregate percentiles, which are windowed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChannelSnapshot {
+    /// e.g. `"http/2/external"`.
+    pub channel: String,
+    pub version: String,
+    pub iface: String,
+    pub requests: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub backend_errors: u64,
+    pub hit_samples: usize,
+    pub hit_p50_ns: u64,
+    pub hit_p99_ns: u64,
+    pub miss_samples: usize,
+    pub miss_p50_ns: u64,
+    pub miss_p99_ns: u64,
+    /// Connection setup cost on this channel, and NOT comparable across
+    /// channels.
+    ///
+    /// For `http/1.1` and `http/2` this is the rustls handshake, timed from
+    /// `ServerConnection::new` to the point it stops handshaking. It EXCLUDES
+    /// the TCP round trip, which completed before rustls saw the socket.
+    ///
+    /// For `http/3` it is the QUIC handshake to `is_established()`, which
+    /// INCLUDES the equivalent of that round trip, because QUIC folds transport
+    /// and crypto setup together.
+    ///
+    /// They are reported per channel and never summed for that reason. A single
+    /// figure across all three would track the protocol mix rather than the cost
+    /// of anything -- the same error as an aggregate that blends resumed and full
+    /// handshakes, or the pre-2026-09-15 `/perf` aggregate.
+    ///
+    /// Split by whether the session was RESUMED, and never combined, for the same
+    /// reason the channels are never combined.
+    ///
+    /// A resumed handshake skips the certificate and the signature, so it is far
+    /// cheaper than a full one. Blending them produces a figure that moves when
+    /// the mix of returning and first-time visitors moves, while the cost of
+    /// either is unchanged. That is not a measurement of anything.
+    ///
+    /// This is not hypothetical here. rustls with the `std` feature defaults to a
+    /// 256-session in-memory store, so h1 and h2 resumption happens whether or
+    /// not anyone configured it, and h3 resumption becomes common as soon as
+    /// 0-RTT is enabled.
+    ///
+    /// The ratio of the two `total` fields IS the resumption rate, so nothing is
+    /// lost by splitting: a reader who wants the mix can compute it, where a
+    /// reader given only a blend cannot recover the parts.
+    #[serde(default)]
+    pub handshake_full: HandshakeStats,
+    #[serde(default)]
+    pub handshake_resumed: HandshakeStats,
+}
+
+/// Handshake durations for one channel and one resumption state.
+///
+/// `samples` is what the percentiles were taken over and saturates at the
+/// reservoir size. `total` is every handshake ever recorded and does not. A
+/// channel reporting `samples 1024, total 40119` has served 40,119 handshakes and
+/// its percentiles describe the last 1024; `mean`, `min` and `max` span all of
+/// them, so a long-running node keeps its worst case instead of forgetting it as
+/// soon as 1024 further connections arrive.
+///
+/// All zero means no handshake of this kind has completed, which is not the same
+/// as one taking zero nanoseconds. Check `total` before reading any of the rest.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandshakeStats {
+    pub samples: usize,
+    pub p50_ns: u64,
+    pub p99_ns: u64,
+    pub total: u64,
+    pub mean_ns: u64,
+    pub min_ns: u64,
+    pub max_ns: u64,
+}
+
+/// A read-only view of the counters, for the metrics document.
+///
+/// Cumulative fields are monotonic for the life of the process, which is what
+/// makes "the request count stopped increasing" a usable liveness signal.
+///
+/// The percentile fields are **not** cumulative. They describe the most recent
+/// samples held in the ring, which on a quiet node can cover hours, and which
+/// may hold very few samples or none. That is why `hit_samples`/`miss_samples`
+/// are reported alongside: a p99 drawn from three samples is noise, and a
+/// consumer that cannot see the sample count has no way to tell it apart from
+/// a real one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StatsSnapshot {
+    pub requests_total: u64,
+    pub cache_hits_total: u64,
+    pub cache_misses_total: u64,
+    /// The hit/miss pair split into the four facts a cache actually has.
+    ///
+    /// A hit on an entry still inside its freshness lifetime and a hit on one
+    /// past it are different events, and so are a miss answered by a backend
+    /// fetch and a miss answered by this node itself. The two totals above stay
+    /// as they were: `cache_hits_total` is the sum of the two hit fields, and
+    /// `cache_misses_total` the sum of the two miss fields.
+    ///
+    /// `#[serde(default)]` so a node older than these fields reads as 0, the
+    /// same shape `backend_errors_by_name` and `event_loop` use.
+    #[serde(default)]
+    pub cache_hits_valid_total: u64,
+    #[serde(default)]
+    pub cache_hits_invalid_total: u64,
+    #[serde(default)]
+    pub cache_misses_fetched_total: u64,
+    #[serde(default)]
+    pub cache_misses_answered_locally_total: u64,
+    pub backend_errors_total: u64,
+    /// The same errors, attributed to the backend that produced them.
+    ///
+    /// `#[serde(default)]` so a node older than 1.3.0 parses as an empty map rather
+    /// than failing. The total alone cannot say WHICH service is failing, and for
+    /// render-contact that distinction is the difference between seeing silent mail
+    /// loss and not: a submission whose SMTP send fails returns 500 and is counted
+    /// only here.
+    #[serde(default)]
+    pub backend_errors_by_name: std::collections::BTreeMap<String, u64>,
+    /// Every request in the monitor population: a `/health` poll, and any
+    /// request on the TLS or QUIC listener from a private network address.
+    /// Cumulative, and deliberately excluded from `requests_total` so a stalled
+    /// site is still detectable while a monitor keeps polling. Reported rather
+    /// than discarded so the monitor itself is observable: a check that stops,
+    /// or one that floods, shows up here.
+    pub monitor_requests_total: u64,
+    pub monitor_samples: usize,
+    pub monitor_p50_ns: u64,
+    pub monitor_p99_ns: u64,
+    pub rps_peak: u64,
+    /// Samples backing the hit percentiles in the ring.
+    pub hit_samples: usize,
+    pub hit_p50_ns: u64,
+    pub hit_p99_ns: u64,
+    pub hit_max_ns: u64,
+    /// Samples backing the miss percentiles in the ring.
+    pub miss_samples: usize,
+    pub miss_p50_ns: u64,
+    pub miss_p99_ns: u64,
+    pub miss_max_ns: u64,
+    /// Per (version, interface) breakdown. Channels that have seen no traffic
+    /// are omitted rather than reported as rows of zeros, so the list shows
+    /// what this node actually serves.
+    pub channels: Vec<ChannelSnapshot>,
+    /// Response codes actually emitted, keyed by code. Codes never returned
+    /// are omitted entirely: a fixed 100..599 table would be 500 rows of
+    /// zeros around the four that matter, and the useful signal here is
+    /// exactly which codes appeared.
+    pub status_counts: std::collections::BTreeMap<u16, u64>,
+    /// The event loop's own figures: how long it waited against how long it
+    /// worked, per kind of event that woke it, since the last accounting tick.
+    ///
+    /// `#[serde(default)]` so a node older than this field still parses.
+    #[serde(default)]
+    pub event_loop: Vec<LoopTriggerSnapshot>,
+}
+
+/// One trigger's event-loop figures in a [`StatsSnapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LoopTriggerSnapshot {
+    pub name: String,
+    pub count: u64,
+    pub wait_min_ns: u64,
+    pub wait_max_ns: u64,
+    pub wait_mean_ns: u64,
+    pub work_min_ns: u64,
+    pub work_max_ns: u64,
+    pub work_mean_ns: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1968,190 +2154,4 @@ mod tests {
         assert_eq!(parse_analytics(&text, "2026-09-11T05:00").count(), 1);
         assert_eq!(parse_analytics(&text, "").count(), 2);
     }
-}
-
-// ── The metrics document ────────────────────────────────────────────────────
-//
-// The wire format of the metrics document. Here rather than in the binary
-// that produces it, because anything reading a fleet needs the same types the
-// nodes write, and a consumer holding its own copy of the shape is a consumer
-// that drifts from it. That is the mistake the analytics stream made: no type
-// anywhere, and every reader squinting at a sample.
-//
-// `version` and `iface` are `String` rather than `&'static str` for the same
-// reason. The producer knows them at compile time; a deserializing client
-// cannot. It costs two short allocations per channel when the document is
-// built, and it is on no hot path.
-/// One channel's figures, as carried in the metrics document.
-///
-/// Cumulative counters, unlike the aggregate percentiles, which are windowed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ChannelSnapshot {
-    /// e.g. `"http/2/external"`.
-    pub channel: String,
-    pub version: String,
-    pub iface: String,
-    pub requests: u64,
-    pub hits: u64,
-    pub misses: u64,
-    pub backend_errors: u64,
-    pub hit_samples: usize,
-    pub hit_p50_ns: u64,
-    pub hit_p99_ns: u64,
-    pub miss_samples: usize,
-    pub miss_p50_ns: u64,
-    pub miss_p99_ns: u64,
-    /// Connection setup cost on this channel, and NOT comparable across
-    /// channels.
-    ///
-    /// For `http/1.1` and `http/2` this is the rustls handshake, timed from
-    /// `ServerConnection::new` to the point it stops handshaking. It EXCLUDES
-    /// the TCP round trip, which completed before rustls saw the socket.
-    ///
-    /// For `http/3` it is the QUIC handshake to `is_established()`, which
-    /// INCLUDES the equivalent of that round trip, because QUIC folds transport
-    /// and crypto setup together.
-    ///
-    /// They are reported per channel and never summed for that reason. A single
-    /// figure across all three would track the protocol mix rather than the cost
-    /// of anything -- the same error as an aggregate that blends resumed and full
-    /// handshakes, or the pre-2026-09-15 `/perf` aggregate.
-    ///
-    /// Split by whether the session was RESUMED, and never combined, for the same
-    /// reason the channels are never combined.
-    ///
-    /// A resumed handshake skips the certificate and the signature, so it is far
-    /// cheaper than a full one. Blending them produces a figure that moves when
-    /// the mix of returning and first-time visitors moves, while the cost of
-    /// either is unchanged. That is not a measurement of anything.
-    ///
-    /// This is not hypothetical here. rustls with the `std` feature defaults to a
-    /// 256-session in-memory store, so h1 and h2 resumption happens whether or
-    /// not anyone configured it, and h3 resumption becomes common as soon as
-    /// 0-RTT is enabled.
-    ///
-    /// The ratio of the two `total` fields IS the resumption rate, so nothing is
-    /// lost by splitting: a reader who wants the mix can compute it, where a
-    /// reader given only a blend cannot recover the parts.
-    #[serde(default)]
-    pub handshake_full: HandshakeStats,
-    #[serde(default)]
-    pub handshake_resumed: HandshakeStats,
-}
-
-/// Handshake durations for one channel and one resumption state.
-///
-/// `samples` is what the percentiles were taken over and saturates at the
-/// reservoir size. `total` is every handshake ever recorded and does not. A
-/// channel reporting `samples 1024, total 40119` has served 40,119 handshakes and
-/// its percentiles describe the last 1024; `mean`, `min` and `max` span all of
-/// them, so a long-running node keeps its worst case instead of forgetting it as
-/// soon as 1024 further connections arrive.
-///
-/// All zero means no handshake of this kind has completed, which is not the same
-/// as one taking zero nanoseconds. Check `total` before reading any of the rest.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HandshakeStats {
-    pub samples: usize,
-    pub p50_ns: u64,
-    pub p99_ns: u64,
-    pub total: u64,
-    pub mean_ns: u64,
-    pub min_ns: u64,
-    pub max_ns: u64,
-}
-
-/// A read-only view of the counters, for the metrics document.
-///
-/// Cumulative fields are monotonic for the life of the process, which is what
-/// makes "the request count stopped increasing" a usable liveness signal.
-///
-/// The percentile fields are **not** cumulative. They describe the most recent
-/// samples held in the ring, which on a quiet node can cover hours, and which
-/// may hold very few samples or none. That is why `hit_samples`/`miss_samples`
-/// are reported alongside: a p99 drawn from three samples is noise, and a
-/// consumer that cannot see the sample count has no way to tell it apart from
-/// a real one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StatsSnapshot {
-    pub requests_total: u64,
-    pub cache_hits_total: u64,
-    pub cache_misses_total: u64,
-    /// The hit/miss pair split into the four facts a cache actually has.
-    ///
-    /// A hit on an entry still inside its freshness lifetime and a hit on one
-    /// past it are different events, and so are a miss answered by a backend
-    /// fetch and a miss answered by this node itself. The two totals above stay
-    /// as they were: `cache_hits_total` is the sum of the two hit fields, and
-    /// `cache_misses_total` the sum of the two miss fields.
-    ///
-    /// `#[serde(default)]` so a node older than these fields reads as 0, the
-    /// same shape `backend_errors_by_name` and `event_loop` use.
-    #[serde(default)]
-    pub cache_hits_valid_total: u64,
-    #[serde(default)]
-    pub cache_hits_invalid_total: u64,
-    #[serde(default)]
-    pub cache_misses_fetched_total: u64,
-    #[serde(default)]
-    pub cache_misses_answered_locally_total: u64,
-    pub backend_errors_total: u64,
-    /// The same errors, attributed to the backend that produced them.
-    ///
-    /// `#[serde(default)]` so a node older than 1.3.0 parses as an empty map rather
-    /// than failing. The total alone cannot say WHICH service is failing, and for
-    /// render-contact that distinction is the difference between seeing silent mail
-    /// loss and not: a submission whose SMTP send fails returns 500 and is counted
-    /// only here.
-    #[serde(default)]
-    pub backend_errors_by_name: std::collections::BTreeMap<String, u64>,
-    /// Every request in the monitor population: a `/health` poll, and any
-    /// request on the TLS or QUIC listener from a private network address.
-    /// Cumulative, and deliberately excluded from `requests_total` so a stalled
-    /// site is still detectable while a monitor keeps polling. Reported rather
-    /// than discarded so the monitor itself is observable: a check that stops,
-    /// or one that floods, shows up here.
-    pub monitor_requests_total: u64,
-    pub monitor_samples: usize,
-    pub monitor_p50_ns: u64,
-    pub monitor_p99_ns: u64,
-    pub rps_peak: u64,
-    /// Samples backing the hit percentiles in the ring.
-    pub hit_samples: usize,
-    pub hit_p50_ns: u64,
-    pub hit_p99_ns: u64,
-    pub hit_max_ns: u64,
-    /// Samples backing the miss percentiles in the ring.
-    pub miss_samples: usize,
-    pub miss_p50_ns: u64,
-    pub miss_p99_ns: u64,
-    pub miss_max_ns: u64,
-    /// Per (version, interface) breakdown. Channels that have seen no traffic
-    /// are omitted rather than reported as rows of zeros, so the list shows
-    /// what this node actually serves.
-    pub channels: Vec<ChannelSnapshot>,
-    /// Response codes actually emitted, keyed by code. Codes never returned
-    /// are omitted entirely: a fixed 100..599 table would be 500 rows of
-    /// zeros around the four that matter, and the useful signal here is
-    /// exactly which codes appeared.
-    pub status_counts: std::collections::BTreeMap<u16, u64>,
-    /// The event loop's own figures: how long it waited against how long it
-    /// worked, per kind of event that woke it, since the last accounting tick.
-    ///
-    /// `#[serde(default)]` so a node older than this field still parses.
-    #[serde(default)]
-    pub event_loop: Vec<LoopTriggerSnapshot>,
-}
-
-/// One trigger's event-loop figures in a [`StatsSnapshot`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LoopTriggerSnapshot {
-    pub name: String,
-    pub count: u64,
-    pub wait_min_ns: u64,
-    pub wait_max_ns: u64,
-    pub wait_mean_ns: u64,
-    pub work_min_ns: u64,
-    pub work_max_ns: u64,
-    pub work_mean_ns: u64,
 }
