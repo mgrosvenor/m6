@@ -27,9 +27,13 @@ pub struct BuildIdentity {
     /// Whether a tracked file was modified or a change staged at build time.
     /// Untracked files do not count.
     pub dirty: bool,
+    /// Whether HEAD is on the first-parent chain of `origin/main`. A dirty
+    /// tree on main prints `X.Y.Z+`, so this is a fact of its own and not
+    /// folded into `release`.
+    pub on_main: bool,
     /// Whether this is a release build: a clean tree whose HEAD is on the
     /// first-parent chain of `origin/main`. A release carries the bare
-    /// `X.Y.Z` with no build metadata.
+    /// `X.Y.Z` with no suffix.
     pub release: bool,
 }
 
@@ -40,6 +44,7 @@ impl BuildIdentity {
         version: &'static str,
         commit: &'static str,
         dirty: bool,
+        on_main: bool,
         release: bool,
     ) -> Self {
         Self {
@@ -47,36 +52,43 @@ impl BuildIdentity {
             version,
             commit,
             dirty,
+            on_main,
             release,
         }
     }
 
     /// The tag form: `v1.16.0` or `v1.16.0-rc.1`.
     ///
-    /// This is `--version`. It carries no crate name, no build metadata and no
-    /// dirty marker, so it matches the git tag exactly. The metadata belongs to
-    /// [`full`](Self::full).
+    /// This is `--version`. It carries no crate name, no commit and no
+    /// dirty marker, so it matches the git tag exactly. The commit and the
+    /// dirty marker belong to [`full`](Self::full).
     pub fn tag(&self) -> String {
         format!("v{}", self.version)
     }
 
-    /// The full SemVer 2.0.0 string with build metadata.
+    /// The full version string under the owner's scheme `X.Y.Z[-hash][+]`.
     ///
-    /// `1.16.0` on a release build, a clean tree whose HEAD is on the
-    /// first-parent chain of `origin/main`.
-    /// `1.16.0-rc.1+abc123def456` on a clean build off main, and
-    /// `1.16.0-rc.1+abc123def456.dirty` on a tree with uncommitted changes. A
-    /// source tarball has no git and reads `1.16.0-rc.1+unknown`.
+    /// A release build, a clean tree whose HEAD is on the first-parent chain of
+    /// `origin/main`, reads the bare `X.Y.Z` with no suffix.
+    /// A committed build off main reads `X.Y.Z-<commit>`, and a dirty tree
+    /// appends `+`, so `X.Y.Z-<commit>+`.
+    /// A dirty tree on main reads `X.Y.Z+` with no commit: the commit is the
+    /// release line's own, and naming it would misread the build as off main.
+    /// A source tarball has no git and reads `X.Y.Z-unknown`.
     pub fn full(&self) -> String {
         if self.release {
             return self.version.to_string();
         }
-        let mut full = String::with_capacity(self.version.len() + self.commit.len() + 8);
+        let mut full = String::with_capacity(self.version.len() + self.commit.len() + 2);
         full.push_str(self.version);
-        full.push('+');
-        full.push_str(self.commit);
-        if self.dirty {
-            full.push_str(".dirty");
+        if self.on_main {
+            full.push('+');
+        } else {
+            full.push('-');
+            full.push_str(self.commit);
+            if self.dirty {
+                full.push('+');
+            }
         }
         full
     }
@@ -90,7 +102,7 @@ impl BuildIdentity {
         Self { name, ..self }
     }
 
-    /// One `--version-full` line: `<crate> - <full SemVer>`.
+    /// One `--version-full` line: `<crate> - <full version>`.
     pub fn line(&self) -> String {
         format!("{} - {}", self.name, self.full())
     }
@@ -110,6 +122,7 @@ macro_rules! build_identity {
             env!("M6_BUILD_VERSION"),
             env!("M6_BUILD_COMMIT"),
             env!("M6_BUILD_DIRTY") == "1",
+            env!("M6_BUILD_ON_MAIN") == "1",
             env!("M6_BUILD_RELEASE") == "1",
         )
     };
@@ -165,52 +178,62 @@ pub fn full_lines(own: BuildIdentity, linked: &[BuildIdentity]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use semver::Version;
-
     use super::*;
 
-    fn id(version: &'static str, commit: &'static str, dirty: bool) -> BuildIdentity {
-        BuildIdentity::new("m6-http", version, commit, dirty, false)
+    fn id(
+        version: &'static str,
+        commit: &'static str,
+        dirty: bool,
+        on_main: bool,
+    ) -> BuildIdentity {
+        BuildIdentity::new(
+            "m6-http",
+            version,
+            commit,
+            dirty,
+            on_main,
+            !dirty && on_main,
+        )
     }
 
+    /// A release, a clean tree on main, is the bare version with no suffix.
     #[test]
-    fn a_release_tag_is_the_bare_tag_and_the_full_string_is_semver() {
-        let release = id("1.16.0", "abc123def456", false);
+    fn a_release_is_the_bare_version_with_no_suffix() {
+        let release = id("1.16.0", "abc123def456", false, true);
         assert_eq!(release.tag(), "v1.16.0");
-        assert_eq!(release.full(), "1.16.0+abc123def456");
-
-        let parsed = Version::parse(&release.full()).expect("the full form is SemVer 2.0.0");
-        assert!(parsed.pre.is_empty());
-        assert_eq!(parsed.build.as_str(), "abc123def456");
+        assert_eq!(release.full(), "1.16.0");
     }
 
+    /// A committed build off main carries the commit after a dash, and a
+    /// prerelease stays where it was.
     #[test]
-    fn a_release_candidate_keeps_its_prerelease_before_the_metadata() {
-        let rc = id("1.16.0-rc.1", "abc123def456", false);
-        assert_eq!(rc.tag(), "v1.16.0-rc.1");
-        assert_eq!(rc.full(), "1.16.0-rc.1+abc123def456");
-
-        let parsed = Version::parse(&rc.full()).expect("the full form is SemVer 2.0.0");
-        assert_eq!(parsed.pre.as_str(), "rc.1");
-        assert_eq!(parsed.build.as_str(), "abc123def456");
+    fn a_committed_build_off_main_carries_the_commit_after_a_dash() {
+        let off = id("1.16.0-rc.1", "abc123def456", false, false);
+        assert_eq!(off.tag(), "v1.16.0-rc.1");
+        assert_eq!(off.full(), "1.16.0-rc.1-abc123def456");
     }
 
+    /// A dirty build off main appends `+`, and the tag form is unchanged.
     #[test]
-    fn a_dirty_build_marks_the_metadata_and_leaves_the_tag_alone() {
-        let dirty = id("1.16.0-rc.1", "abc123def456", true);
+    fn a_dirty_build_off_main_appends_a_plus_and_leaves_the_tag_alone() {
+        let dirty = id("1.16.0-rc.1", "abc123def456", true, false);
         assert_eq!(dirty.tag(), "v1.16.0-rc.1");
-        assert_eq!(dirty.full(), "1.16.0-rc.1+abc123def456.dirty");
-
-        let parsed = Version::parse(&dirty.full()).expect("the dirty form is SemVer 2.0.0");
-        assert_eq!(parsed.pre.as_str(), "rc.1");
-        assert_eq!(parsed.build.as_str(), "abc123def456.dirty");
+        assert_eq!(dirty.full(), "1.16.0-rc.1-abc123def456+");
     }
 
+    /// A dirty tree on main is not a release and carries `+` with no commit.
     #[test]
-    fn a_build_without_git_says_unknown() {
-        let tarball = id("1.16.0-rc.1", "unknown", false);
-        assert_eq!(tarball.full(), "1.16.0-rc.1+unknown");
-        Version::parse(&tarball.full()).expect("unknown is a legal metadata identifier");
+    fn a_dirty_tree_on_main_carries_only_a_plus() {
+        let on_main = id("1.16.0", "abc123def456", true, true);
+        assert_eq!(on_main.tag(), "v1.16.0");
+        assert_eq!(on_main.full(), "1.16.0+");
+    }
+
+    /// A build without git says `-unknown`, off main and clean.
+    #[test]
+    fn a_build_without_git_says_unknown_after_a_dash() {
+        let tarball = id("1.16.0-rc.1", "unknown", false, false);
+        assert_eq!(tarball.full(), "1.16.0-rc.1-unknown");
     }
 
     /// One git command in `dir`, with no user or global config to change it.
@@ -267,18 +290,12 @@ mod tests {
 
     /// The rule this change exists for: prod must not run a hash or a dirty
     /// release. A clean tree whose HEAD is on main reports the bare `X.Y.Z`,
-    /// with no `+` and no commit.
+    /// with no dash and no commit.
     #[test]
-    fn a_release_build_is_the_bare_version_with_no_metadata() {
-        let release = BuildIdentity::new("m6-http", "1.21.0", "abc123def456", false, true);
+    fn a_release_build_is_the_bare_version_with_no_suffix() {
+        let release = BuildIdentity::new("m6-http", "1.21.0", "abc123def456", false, true, true);
         assert_eq!(release.full(), "1.21.0");
         assert_eq!(release.tag(), "v1.21.0");
-
-        let parsed = Version::parse(&release.full()).expect("the bare form is SemVer 2.0.0");
-        assert!(
-            parsed.build.is_empty(),
-            "a release carries no build metadata"
-        );
     }
 
     /// A clean tree whose HEAD is on the first-parent chain of `origin/main`
@@ -371,16 +388,23 @@ mod tests {
 
     #[test]
     fn version_full_names_each_crate_once_in_order() {
-        let own = id("1.16.0-rc.1", "abc123def456", false);
-        let core = BuildIdentity::new("m6-core", "1.16.0-rc.1", "abc123def456", false, false);
-        let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false, false);
+        let own = id("1.16.0-rc.1", "abc123def456", false, false);
+        let core = BuildIdentity::new(
+            "m6-core",
+            "1.16.0-rc.1",
+            "abc123def456",
+            false,
+            false,
+            false,
+        );
+        let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false, false, false);
         let lines = full_lines(own, &[own, core, log, core]);
         assert_eq!(
             lines,
             vec![
-                "m6-http - 1.16.0-rc.1+abc123def456",
-                "m6-core - 1.16.0-rc.1+abc123def456",
-                "m6-log - 1.16.0-rc.1+abc123def456",
+                "m6-http - 1.16.0-rc.1-abc123def456",
+                "m6-core - 1.16.0-rc.1-abc123def456",
+                "m6-log - 1.16.0-rc.1-abc123def456",
             ]
         );
     }

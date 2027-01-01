@@ -33,7 +33,7 @@ m6-md <input-dir> --output <file> [--log-level <level>] [--version] [--version-f
 | `--output <file>` | yes | Path of the JSON file to write. |
 | `--log-level <level>` | no | `trace`, `debug`, `info`, `warn` (or `warning`) or `error`, in any letter case. Default `info`. Any other value is a usage error, exit 2. |
 | `--version`, `-V` | no | Print the tag form, `v1.16.0-rc.1`, and exit 0. |
-| `--version-full` | no | Print one `<crate> - <full SemVer>` line per m6 crate in the binary, then exit 0. |
+| `--version-full` | no | Print one `<crate> - <full version>` line per m6 crate in the binary, then exit 0. |
 
 **Table 1: every command-line argument and flag, whether it is required, and what it does.**
 The two version flags write no file.

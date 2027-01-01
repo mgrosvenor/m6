@@ -2944,7 +2944,6 @@ dependencies = [
  "mio",
  "nix",
  "rustix",
- "semver",
  "serde",
  "serde_json",
  "socket2",

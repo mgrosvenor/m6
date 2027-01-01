@@ -6,13 +6,13 @@
 //
 // Cargo runs a build script once per crate, and `cargo:rustc-env` names a
 // variable for that crate's compilation only. That is why every crate emits its
-// own five constants. A binary that links two m6 crates built from different
+// own six constants. A binary that links two m6 crates built from different
 // commits carries both answers, and `--version-full` shows the difference.
 
 use std::process::{Command, Stdio};
 
-/// Emit this crate's name, version, commit, dirty flag and release flag for
-/// its build.
+/// Emit this crate's name, version, commit, dirty flag, on-main flag and
+/// release flag for its build.
 ///
 /// `cargo:rustc-env` writes a variable into the environment rustc sees when it
 /// compiles this crate. `build_identity!` reads them back with `env!`, so a
@@ -27,12 +27,14 @@ pub fn emit() {
     let name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".to_string());
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (commit, dirty) = git_identity(&manifest_dir);
-    let release = is_release(&manifest_dir);
+    let on_main = on_main(&manifest_dir);
+    let release = !dirty && on_main;
 
     println!("cargo:rustc-env=M6_BUILD_NAME={name}");
     println!("cargo:rustc-env=M6_BUILD_VERSION={version}");
     println!("cargo:rustc-env=M6_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=M6_BUILD_DIRTY={}", u8::from(dirty));
+    println!("cargo:rustc-env=M6_BUILD_ON_MAIN={}", u8::from(on_main));
     println!("cargo:rustc-env=M6_BUILD_RELEASE={}", u8::from(release));
 
     // The commit and the index are what `rev-parse` and `status` read, so a new
@@ -87,11 +89,12 @@ fn git_identity(dir: &str) -> (String, bool) {
 /// Whether HEAD is on the first-parent chain of `refs/remotes/origin/main`.
 ///
 /// The owner's version rule names `main`, not a tag: a clean tree whose HEAD
-/// is on `main` prints the bare `X.Y.Z`, and anything else carries its commit
-/// hash. `main` is `refs/remotes/origin/main`, the full reference name, and
-/// only its first-parent chain counts. A feature commit that a merge brought
-/// into main is an ancestor of `origin/main` but sits on a side branch, not on
-/// that chain, so it is not a release. A checkout with no `origin/main` is not
+/// is on `main` prints the bare `X.Y.Z`, a dirty tree on `main` prints
+/// `X.Y.Z+`, and a tree off main carries its commit hash. `main` is
+/// `refs/remotes/origin/main`, the full reference name, and only its
+/// first-parent chain counts. A feature commit that a merge brought into main
+/// is an ancestor of `origin/main` but sits on a side branch, not on that
+/// chain, so it is not a release. A checkout with no `origin/main` is not
 /// a release either: a local `main` in a cargo git-dependency checkout points
 /// at one pinned commit and must not mark it released. Git missing, no commit
 /// or no `origin/main` ref is not a release.
@@ -105,6 +108,12 @@ fn on_main(dir: &str) -> bool {
 
 /// Whether `dir` holds a release: a clean tree whose HEAD is on the
 /// first-parent chain of `origin/main`.
+///
+/// The build script does not call this: it reads `git_identity` and `on_main`
+/// once each and combines them, so the tree is not walked twice. The
+/// git-level decision stays available to the module's tests, which exercise it
+/// directly.
+#[cfg(test)]
 fn is_release(dir: &str) -> bool {
     !git_identity(dir).1 && on_main(dir)
 }

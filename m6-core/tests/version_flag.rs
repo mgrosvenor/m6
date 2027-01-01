@@ -2,9 +2,10 @@
 //! constants.
 //!
 //! `--version` prints only the tag form, `v1.16.0-rc.1`, with no crate name and
-//! no build metadata. `--version-full` prints one `<crate> - <full SemVer>` line
-//! per m6 crate in the binary, the binary first, and each line comes from that
-//! crate's own build script. A mixed build therefore shows two commits.
+//! no commit or dirty marker. `--version-full` prints one `<crate> - <full
+//! version>` line per m6 crate in the binary, the binary first, and each line
+//! comes from that crate's own build script. A mixed build therefore shows two
+//! commits.
 //!
 //! The binary list and each binary's expected crate set come from `cargo
 //! metadata`, so a new binary or a new m6 dependency fails this test until it is
@@ -208,13 +209,34 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Whether this checkout is a release, read from the build-time identity the
-/// build script emitted. The test no longer re-derives the decision with git:
-/// it reads `identity().release`, so a change to the decision cannot make the
-/// test and the build disagree. A release build carries the bare version and
-/// no build metadata.
-fn is_release() -> bool {
-    m6_core::build_info::identity().release
+/// The build-time identity of this checkout, read from the constants the build
+/// script emitted. The test no longer re-derives the decision with git: it
+/// reads `identity()`, so a change to the decision cannot make the test and the
+/// build disagree. A release build carries the bare version and no suffix.
+fn identity() -> m6_core::build_info::BuildIdentity {
+    m6_core::build_info::identity()
+}
+
+/// The full version string the build rule names for this tree: the version
+/// alone on a release, `X.Y.Z+` on a dirty tree on main, `X.Y.Z-<commit>` on a
+/// committed build off main, plus a `+` when that tree is dirty.
+fn expected_full(
+    version: &Version,
+    id: &m6_core::build_info::BuildIdentity,
+    commit: Option<&str>,
+) -> String {
+    if id.release {
+        return version.to_string();
+    }
+    if id.on_main {
+        return format!("{version}+");
+    }
+    let commit = commit.unwrap_or("unknown");
+    if id.dirty {
+        format!("{version}-{commit}+")
+    } else {
+        format!("{version}-{commit}")
+    }
 }
 
 /// Run a binary with one flag and return its stdout, asserting success.
@@ -232,11 +254,11 @@ fn run(binary_name: &str, flag: &str) -> String {
     String::from_utf8(out.stdout).expect("version output is UTF-8")
 }
 
-/// Split one `--version-full` line into the crate and its full SemVer string.
+/// Split one `--version-full` line into the crate and its full version string.
 fn split_line(line: &str) -> (&str, &str) {
     let (name, full) = line
         .split_once(" - ")
-        .unwrap_or_else(|| panic!("{line:?} is not '<crate> - <full SemVer>'"));
+        .unwrap_or_else(|| panic!("{line:?} is not '<crate> - <full version>'"));
     assert!(
         !name.contains(" - "),
         "{line:?} has more than one separator"
@@ -259,11 +281,11 @@ fn version_prints_only_the_tag_form() {
         assert_eq!(
             line, expected_tag,
             "{}: --version must print only the tag form, with no crate name \
-             and no build metadata",
+             and no commit or dirty marker",
             bin.name
         );
         assert!(
-            !line.contains('+') && !line.contains("dirty") && !line.contains(' '),
+            !line.contains('+') && !line.contains(' '),
             "{}: --version carried more than the tag: {line:?}",
             bin.name
         );
@@ -274,7 +296,7 @@ fn version_prints_only_the_tag_form() {
 fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
     let expected = Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is SemVer");
     let commit = git(&["rev-parse", "--short=12", "HEAD"]);
-    let release = is_release();
+    let id = identity();
 
     for bin in binaries() {
         let stdout = run(&bin.name, "--version-full");
@@ -297,43 +319,18 @@ fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
             let (name, full) = split_line(line);
             listed.insert(name.to_string());
 
-            let parsed = Version::parse(full)
-                .unwrap_or_else(|e| panic!("{}: {full:?} is not SemVer: {e}", bin.name));
-            assert_eq!(parsed.major, expected.major, "{}: {line:?}", bin.name);
-            assert_eq!(parsed.minor, expected.minor, "{}: {line:?}", bin.name);
-            assert_eq!(parsed.patch, expected.patch, "{}: {line:?}", bin.name);
-            assert_eq!(parsed.pre, expected.pre, "{}: {line:?}", bin.name);
-            if release {
-                assert!(
-                    parsed.build.is_empty(),
-                    "{}: {line:?} is a release and must carry the bare version",
-                    bin.name
-                );
-            } else {
-                assert!(
-                    !parsed.build.is_empty(),
-                    "{}: {line:?} has no build metadata",
-                    bin.name
-                );
-            }
+            assert_eq!(
+                full,
+                expected_full(&expected, &id, commit.as_deref()),
+                "{}: {line:?} does not carry the full version the build rule names",
+                bin.name
+            );
             assert_eq!(
                 format!("{name} - {full}"),
                 *line,
-                "{}: the line is not '<crate> - <full SemVer>'",
+                "{}: the line is not '<crate> - <full version>'",
                 bin.name
             );
-
-            if !release {
-                if let Some(commit) = &commit {
-                    let metadata = parsed.build.as_str();
-                    assert!(
-                        metadata == commit || metadata == format!("{commit}.dirty"),
-                        "{}: {line:?} does not carry this tree's commit {commit} and an \
-                         optional .dirty suffix",
-                        bin.name
-                    );
-                }
-            }
         }
 
         assert!(

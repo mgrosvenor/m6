@@ -267,7 +267,7 @@ Table 7 gives the `part` value on each line.
 
 | `part` | lines | what the line carries |
 |---|---|---|
-| `identity` | one | `app`, `version` as the full SemVer string, `tag` as the tag form, and `crates`: one `"<crate> - <semver>"` string per m6 crate in the binary, the binary's own name first |
+| `identity` | one | `app`, `version` as the full version string, `tag` as the tag form, and `crates`: one `"<crate> - <version>"` string per m6 crate in the binary, the binary's own name first |
 | `invocation` | one | `argv`, `flags` and `environment`. Every declared flag and variable is listed, and an unset one has a null `value`. A passed flag carries its argument, or `true` for a flag that takes none |
 | `config_file` | one per file | `role` (`config`, `secrets` or `site`), `path`, and `sha256` of the bytes as read |
 | `config_section` | one per table | `section`, the table's dotted path, `file` when the record knows it, and `settings`: every key with its `value` and `source` |
@@ -287,7 +287,7 @@ Every line repeats the keys in Table 8, so a reader that filters one `part` stil
 | `seq` | the line's position in the record, from 1 |
 | `part` | one of Table 7's words |
 | `app` | the application's name, the same string as the `-` line of `--version-full` |
-| `version` | the full SemVer string, build metadata included |
+| `version` | the full version string, commit and dirty marker included |
 | `node` | the node the run is on: the app's configured node name when it has one, and the platform facts' `hostname` otherwise, read once at start. The empty string when neither names one |
 | `node_source` | `configured` when the app's config named the node, `hostname` when the platform facts did, and `none` when neither did |
 | `node_unknown` | present only when `node` is empty: the reason no name was available |

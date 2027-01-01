@@ -122,7 +122,7 @@ Take from it that the two positional arguments are required and every flag is op
 | `--log-level <level>` | overrides the configured log level for this run |
 | `--dump-config` | prints the site directory, config paths, socket, server settings and routes, validates the auth tables and the key files, then exits |
 | `--version` or `-V` | prints the tag form, `v1.16.0-rc.1`, then exits |
-| `--version-full` | prints one `<crate> - <full SemVer>` line per m6 crate in the binary, starting with `m6-auth-server`, then exits |
+| `--version-full` | prints one `<crate> - <full version>` line per m6 crate in the binary, starting with `m6-auth-server`, then exits |
 | `--login-only` | binds the primary socket and serves the six login routes |
 | `--check-only` | binds the check socket and serves `/check` |
 
