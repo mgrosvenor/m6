@@ -208,6 +208,14 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Whether this checkout is a release: a clean tree whose HEAD is exactly a
+/// release tag. The build script makes the same decision, so a release build
+/// carries the bare version and no build metadata.
+fn is_release() -> bool {
+    git(&["describe", "--exact-match", "--tags", "--match", "v[0-9]*"]).is_some()
+        && git(&["status", "--porcelain", "--untracked-files=no"]).is_none()
+}
+
 /// Run a binary with one flag and return its stdout, asserting success.
 fn run(binary_name: &str, flag: &str) -> String {
     let out = Command::new(binary(binary_name))
@@ -265,6 +273,7 @@ fn version_prints_only_the_tag_form() {
 fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
     let expected = Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is SemVer");
     let commit = git(&["rev-parse", "--short=12", "HEAD"]);
+    let release = is_release();
 
     for bin in binaries() {
         let stdout = run(&bin.name, "--version-full");
@@ -293,11 +302,19 @@ fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
             assert_eq!(parsed.minor, expected.minor, "{}: {line:?}", bin.name);
             assert_eq!(parsed.patch, expected.patch, "{}: {line:?}", bin.name);
             assert_eq!(parsed.pre, expected.pre, "{}: {line:?}", bin.name);
-            assert!(
-                !parsed.build.is_empty(),
-                "{}: {line:?} has no build metadata",
-                bin.name
-            );
+            if release {
+                assert!(
+                    parsed.build.is_empty(),
+                    "{}: {line:?} is a release and must carry the bare version",
+                    bin.name
+                );
+            } else {
+                assert!(
+                    !parsed.build.is_empty(),
+                    "{}: {line:?} has no build metadata",
+                    bin.name
+                );
+            }
             assert_eq!(
                 format!("{name} - {full}"),
                 *line,
@@ -305,14 +322,16 @@ fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
                 bin.name
             );
 
-            if let Some(commit) = &commit {
-                let metadata = parsed.build.as_str();
-                assert!(
-                    metadata == commit || metadata == format!("{commit}.dirty"),
-                    "{}: {line:?} does not carry this tree's commit {commit} and an \
-                     optional .dirty suffix",
-                    bin.name
-                );
+            if !release {
+                if let Some(commit) = &commit {
+                    let metadata = parsed.build.as_str();
+                    assert!(
+                        metadata == commit || metadata == format!("{commit}.dirty"),
+                        "{}: {line:?} does not carry this tree's commit {commit} and an \
+                         optional .dirty suffix",
+                        bin.name
+                    );
+                }
             }
         }
 

@@ -11,7 +11,8 @@
 
 use std::process::{Command, Stdio};
 
-/// Emit this crate's name, version, commit and dirty flag for its build.
+/// Emit this crate's name, version, commit, dirty flag and release flag for
+/// its build.
 ///
 /// `cargo:rustc-env` writes a variable into the environment rustc sees when it
 /// compiles this crate. `build_identity!` reads them back with `env!`, so a
@@ -26,11 +27,13 @@ pub fn emit() {
     let name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".to_string());
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (commit, dirty) = git_identity(&manifest_dir);
+    let tagged = release_tag(&manifest_dir, &version).is_some() && !dirty;
 
     println!("cargo:rustc-env=M6_BUILD_NAME={name}");
     println!("cargo:rustc-env=M6_BUILD_VERSION={version}");
     println!("cargo:rustc-env=M6_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=M6_BUILD_DIRTY={}", u8::from(dirty));
+    println!("cargo:rustc-env=M6_BUILD_TAGGED={}", u8::from(tagged));
 
     // The commit and the index are what `rev-parse` and `status` read, so a new
     // commit or a staged change rebuilds the crate that carries the identity.
@@ -64,6 +67,28 @@ fn git_identity(dir: &str) -> (String, bool) {
     let dirty = git(dir, &["status", "--porcelain", "--untracked-files=no"])
         .is_some_and(|s| !s.is_empty());
     (commit, dirty)
+}
+
+/// The release tag this crate's HEAD sits on, or `None` when HEAD is not a
+/// release tag for this crate.
+///
+/// A release build is a clean tree whose HEAD is exactly the tag `v{version}`,
+/// which is what `tag.sh` writes. A tag at HEAD that disagrees with the Cargo
+/// version fails the build rather than ship a binary that reports one version
+/// under another version's tag. A crate whose version has no tag in the
+/// repository (the examples carry their own `0.1.0` and are never tagged) is
+/// not a release crate and is not checked.
+fn release_tag(dir: &str, version: &str) -> Option<String> {
+    let tag = git(dir, &["describe", "--exact-match", "--tags", "--match", "v[0-9]*"])?;
+    let expected = format!("v{version}");
+    if tag != expected && git(dir, &["tag", "--list", &expected]).is_some_and(|s| !s.is_empty())
+    {
+        panic!(
+            "HEAD is tagged {tag} but Cargo.toml says version {version}: \
+             a release tag and the Cargo version must agree"
+        );
+    }
+    (tag == expected).then_some(tag)
 }
 
 /// One git command, trimmed, or `None` when git is missing or the command fails.

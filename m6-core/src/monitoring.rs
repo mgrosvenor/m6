@@ -572,8 +572,9 @@ mod tests {
         assert!(!String::from_utf8_lossy(&body).contains("unauthorised"));
     }
 
-    /// The build identity reaches the wire, whole, and the commit travels in
-    /// the version string's build metadata. An aggregator cannot report drift it
+    /// The build identity reaches the wire, whole. The commit travels in the
+    /// version string's build metadata, and a release build carries the bare
+    /// version with no metadata at all. An aggregator cannot report drift it
     /// never receives, and a release tag alone cannot tell two builds apart.
     #[test]
     fn the_report_carries_the_running_build_identity() {
@@ -601,19 +602,23 @@ mod tests {
 
         // The metadata is the commit the build script read, and a source
         // tarball has no git and says `unknown`. A dirty build appends
-        // `.dirty`. Any other shape means the version string is malformed.
+        // `.dirty`. Any other shape means the version string is malformed. A
+        // release build carries no metadata, so the bare version is accepted
+        // as the release itself.
         let metadata = parsed.build.as_str();
-        let mut parts = metadata.split('.');
-        let commit = parts.next().expect("build metadata is not empty");
-        assert!(
-            commit == "unknown"
-                || (commit.len() == 12 && commit.chars().all(|c| c.is_ascii_hexdigit())),
-            "build metadata {metadata:?} must start with a twelve-character commit or `unknown`"
-        );
-        assert!(
-            parts.next().is_none_or(|rest| rest == "dirty") && parts.next().is_none(),
-            "build metadata {metadata:?} is the commit with an optional `.dirty`"
-        );
+        if !metadata.is_empty() {
+            let mut parts = metadata.split('.');
+            let commit = parts.next().expect("build metadata is not empty");
+            assert!(
+                commit == "unknown"
+                    || (commit.len() == 12 && commit.chars().all(|c| c.is_ascii_hexdigit())),
+                "build metadata {metadata:?} must start with a twelve-character commit or `unknown`"
+            );
+            assert!(
+                parts.next().is_none_or(|rest| rest == "dirty") && parts.next().is_none(),
+                "build metadata {metadata:?} is the commit with an optional `.dirty`"
+            );
+        }
 
         // The hash field is gone from the wire, not merely empty. A reader that
         // still expects it is reading a document no node sends.

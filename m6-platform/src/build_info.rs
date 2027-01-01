@@ -26,6 +26,9 @@ pub struct BuildIdentity {
     /// Whether a tracked file was modified or a change staged at build time.
     /// Untracked files do not count.
     pub dirty: bool,
+    /// Whether this is a release build: a clean tree whose HEAD is exactly its
+    /// release tag. A release carries the bare `X.Y.Z` with no build metadata.
+    pub tagged: bool,
 }
 
 impl BuildIdentity {
@@ -35,12 +38,14 @@ impl BuildIdentity {
         version: &'static str,
         commit: &'static str,
         dirty: bool,
+        tagged: bool,
     ) -> Self {
         Self {
             name,
             version,
             commit,
             dirty,
+            tagged,
         }
     }
 
@@ -55,10 +60,14 @@ impl BuildIdentity {
 
     /// The full SemVer 2.0.0 string with build metadata.
     ///
-    /// `1.16.0-rc.1+abc123def456` on a clean build, and
+    /// `1.16.0` on a release build, a clean tree whose HEAD is exactly its
+    /// release tag. `1.16.0-rc.1+abc123def456` on a clean build off a tag, and
     /// `1.16.0-rc.1+abc123def456.dirty` on a tree with uncommitted changes. A
     /// source tarball has no git and reads `1.16.0-rc.1+unknown`.
     pub fn full(&self) -> String {
+        if self.tagged {
+            return self.version.to_string();
+        }
         let mut full = String::with_capacity(self.version.len() + self.commit.len() + 8);
         full.push_str(self.version);
         full.push('+');
@@ -98,6 +107,7 @@ macro_rules! build_identity {
             env!("M6_BUILD_VERSION"),
             env!("M6_BUILD_COMMIT"),
             env!("M6_BUILD_DIRTY") == "1",
+            env!("M6_BUILD_TAGGED") == "1",
         )
     };
 }
@@ -157,7 +167,7 @@ mod tests {
     use super::*;
 
     fn id(version: &'static str, commit: &'static str, dirty: bool) -> BuildIdentity {
-        BuildIdentity::new("m6-http", version, commit, dirty)
+        BuildIdentity::new("m6-http", version, commit, dirty, false)
     }
 
     #[test]
@@ -252,11 +262,73 @@ mod tests {
         assert!(git_identity(at).1, "a staged new file is dirty");
     }
 
+    /// The rule this change exists for: prod must not run a hash or a dirty
+    /// release. A clean tree whose HEAD is exactly its release tag reports the
+    /// bare `X.Y.Z`, with no `+` and no commit.
+    #[test]
+    fn a_release_build_is_the_bare_version_with_no_metadata() {
+        let release = BuildIdentity::new("m6-http", "1.21.0", "abc123def456", false, true);
+        assert_eq!(release.full(), "1.21.0");
+        assert_eq!(release.tag(), "v1.21.0");
+
+        let parsed = Version::parse(&release.full()).expect("the bare form is SemVer 2.0.0");
+        assert!(
+            parsed.build.is_empty(),
+            "a release carries no build metadata"
+        );
+    }
+
+    /// HEAD at a release tag is detected, and a version with no tag of its own
+    /// (the examples carry `0.1.0`) is not a release.
+    #[test]
+    fn a_release_tag_is_detected_and_a_version_without_a_tag_is_not_a_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let at = path.to_str().expect("utf-8 path");
+        git_in(path, &["init", "-q"]);
+        std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
+        git_in(path, &["add", "lib.rs"]);
+        git_in(path, &["commit", "-q", "-m", "one"]);
+        git_in(path, &["tag", "v1.0.0"]);
+
+        assert_eq!(release_tag(at, "1.0.0").as_deref(), Some("v1.0.0"));
+
+        git_in(path, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        assert!(
+            release_tag(at, "1.0.0").is_none(),
+            "an untagged commit is not a release"
+        );
+
+        git_in(path, &["checkout", "-q", "v1.0.0"]);
+        assert!(
+            release_tag(at, "0.1.0").is_none(),
+            "a version with no tag of its own is not a release"
+        );
+    }
+
+    /// A tag at HEAD that disagrees with the Cargo version fails the build.
+    #[test]
+    #[should_panic(expected = "must agree")]
+    fn a_tag_that_disagrees_with_the_cargo_version_fails_the_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let at = path.to_str().expect("utf-8 path");
+        git_in(path, &["init", "-q"]);
+        std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
+        git_in(path, &["add", "lib.rs"]);
+        git_in(path, &["commit", "-q", "-m", "one"]);
+        git_in(path, &["tag", "v0.9.0"]);
+        git_in(path, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        git_in(path, &["tag", "v1.0.0"]);
+
+        release_tag(at, "0.9.0");
+    }
+
     #[test]
     fn version_full_names_each_crate_once_in_order() {
         let own = id("1.16.0-rc.1", "abc123def456", false);
-        let core = BuildIdentity::new("m6-core", "1.16.0-rc.1", "abc123def456", false);
-        let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false);
+        let core = BuildIdentity::new("m6-core", "1.16.0-rc.1", "abc123def456", false, false);
+        let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false, false);
         let lines = full_lines(own, &[own, core, log, core]);
         assert_eq!(
             lines,
