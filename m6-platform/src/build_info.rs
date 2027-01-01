@@ -26,9 +26,9 @@ pub struct BuildIdentity {
     /// Whether a tracked file was modified or a change staged at build time.
     /// Untracked files do not count.
     pub dirty: bool,
-    /// Whether this is a release build: a clean tree whose HEAD is exactly its
-    /// release tag. A release carries the bare `X.Y.Z` with no build metadata.
-    pub tagged: bool,
+    /// Whether this is a release build: a clean tree whose HEAD is on `main`.
+    /// A release carries the bare `X.Y.Z` with no build metadata.
+    pub on_main: bool,
 }
 
 impl BuildIdentity {
@@ -38,14 +38,14 @@ impl BuildIdentity {
         version: &'static str,
         commit: &'static str,
         dirty: bool,
-        tagged: bool,
+        on_main: bool,
     ) -> Self {
         Self {
             name,
             version,
             commit,
             dirty,
-            tagged,
+            on_main,
         }
     }
 
@@ -60,12 +60,12 @@ impl BuildIdentity {
 
     /// The full SemVer 2.0.0 string with build metadata.
     ///
-    /// `1.16.0` on a release build, a clean tree whose HEAD is exactly its
-    /// release tag. `1.16.0-rc.1+abc123def456` on a clean build off a tag, and
+    /// `1.16.0` on a release build, a clean tree whose HEAD is on `main`.
+    /// `1.16.0-rc.1+abc123def456` on a clean build off main, and
     /// `1.16.0-rc.1+abc123def456.dirty` on a tree with uncommitted changes. A
     /// source tarball has no git and reads `1.16.0-rc.1+unknown`.
     pub fn full(&self) -> String {
-        if self.tagged {
+        if self.on_main {
             return self.version.to_string();
         }
         let mut full = String::with_capacity(self.version.len() + self.commit.len() + 8);
@@ -107,7 +107,7 @@ macro_rules! build_identity {
             env!("M6_BUILD_VERSION"),
             env!("M6_BUILD_COMMIT"),
             env!("M6_BUILD_DIRTY") == "1",
-            env!("M6_BUILD_TAGGED") == "1",
+            env!("M6_BUILD_ON_MAIN") == "1",
         )
     };
 }
@@ -263,8 +263,8 @@ mod tests {
     }
 
     /// The rule this change exists for: prod must not run a hash or a dirty
-    /// release. A clean tree whose HEAD is exactly its release tag reports the
-    /// bare `X.Y.Z`, with no `+` and no commit.
+    /// release. A clean tree whose HEAD is on main reports the bare `X.Y.Z`,
+    /// with no `+` and no commit.
     #[test]
     fn a_release_build_is_the_bare_version_with_no_metadata() {
         let release = BuildIdentity::new("m6-http", "1.21.0", "abc123def456", false, true);
@@ -278,42 +278,40 @@ mod tests {
         );
     }
 
-    /// HEAD at a release tag is detected, and a version with no tag of its own
-    /// (the examples carry `0.1.0`) is not a release.
+    /// HEAD on main is a release, and a branch off main is not. `origin/main`
+    /// is preferred, and the local `main` covers a checkout with no remote.
     #[test]
-    fn a_release_tag_is_detected_and_a_version_without_a_tag_is_not_a_release() {
+    fn head_on_main_is_a_release_and_a_branch_off_main_is_not() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         let at = path.to_str().expect("utf-8 path");
-        git_in(path, &["init", "-q"]);
+        git_in(path, &["init", "-q", "-b", "main"]);
         std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
         git_in(path, &["add", "lib.rs"]);
         git_in(path, &["commit", "-q", "-m", "one"]);
-        git_in(path, &["tag", "v1.0.0"]);
 
-        assert_eq!(release_tag(at, "1.0.0").as_deref(), Some("v1.0.0"));
+        assert!(
+            on_main(at),
+            "the initial branch is main, so HEAD is on main"
+        );
 
+        git_in(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(on_main(at), "HEAD on origin/main is a release");
+
+        git_in(path, &["checkout", "-q", "-b", "topic"]);
         git_in(path, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        assert!(
-            release_tag(at, "1.0.0").is_none(),
-            "an untagged commit is not a release"
-        );
-
-        git_in(path, &["checkout", "-q", "v1.0.0"]);
-        assert!(
-            release_tag(at, "0.1.0").is_none(),
-            "a version with no tag of its own is not a release"
-        );
+        assert!(!on_main(at), "a commit off main is not a release");
     }
 
-    /// A tag at HEAD that disagrees with the Cargo version fails the build.
+    /// The tag check survives the change to main: a tag at HEAD that disagrees
+    /// with the Cargo version fails the build, whether or not HEAD is on main.
     #[test]
     #[should_panic(expected = "must agree")]
     fn a_tag_that_disagrees_with_the_cargo_version_fails_the_build() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         let at = path.to_str().expect("utf-8 path");
-        git_in(path, &["init", "-q"]);
+        git_in(path, &["init", "-q", "-b", "main"]);
         std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
         git_in(path, &["add", "lib.rs"]);
         git_in(path, &["commit", "-q", "-m", "one"]);
@@ -321,7 +319,7 @@ mod tests {
         git_in(path, &["commit", "-q", "--allow-empty", "-m", "two"]);
         git_in(path, &["tag", "v1.0.0"]);
 
-        release_tag(at, "0.9.0");
+        check_release_tag(at, "0.9.0");
     }
 
     #[test]

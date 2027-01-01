@@ -11,7 +11,7 @@
 
 use std::process::{Command, Stdio};
 
-/// Emit this crate's name, version, commit, dirty flag and release flag for
+/// Emit this crate's name, version, commit, dirty flag and on-main flag for
 /// its build.
 ///
 /// `cargo:rustc-env` writes a variable into the environment rustc sees when it
@@ -27,13 +27,14 @@ pub fn emit() {
     let name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".to_string());
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (commit, dirty) = git_identity(&manifest_dir);
-    let tagged = release_tag(&manifest_dir, &version).is_some() && !dirty;
+    check_release_tag(&manifest_dir, &version);
+    let on_main = !dirty && on_main(&manifest_dir);
 
     println!("cargo:rustc-env=M6_BUILD_NAME={name}");
     println!("cargo:rustc-env=M6_BUILD_VERSION={version}");
     println!("cargo:rustc-env=M6_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=M6_BUILD_DIRTY={}", u8::from(dirty));
-    println!("cargo:rustc-env=M6_BUILD_TAGGED={}", u8::from(tagged));
+    println!("cargo:rustc-env=M6_BUILD_ON_MAIN={}", u8::from(on_main));
 
     // The commit and the index are what `rev-parse` and `status` read, so a new
     // commit or a staged change rebuilds the crate that carries the identity.
@@ -69,17 +70,32 @@ fn git_identity(dir: &str) -> (String, bool) {
     (commit, dirty)
 }
 
-/// The release tag this crate's HEAD sits on, or `None` when HEAD is not a
-/// release tag for this crate.
+/// Whether HEAD is on `main`, preferring the remote.
 ///
-/// A release build is a clean tree whose HEAD is exactly the tag `v{version}`,
-/// which is what `tag.sh` writes. A tag at HEAD that disagrees with the Cargo
-/// version fails the build rather than ship a binary that reports one version
-/// under another version's tag. A crate whose version has no tag in the
-/// repository (the examples carry their own `0.1.0` and are never tagged) is
-/// not a release crate and is not checked.
-fn release_tag(dir: &str, version: &str) -> Option<String> {
-    let tag = git(dir, &["describe", "--exact-match", "--tags", "--match", "v[0-9]*"])?;
+/// The owner's version rule names `main`, not a tag: a clean tree whose HEAD
+/// is on `main` prints the bare `X.Y.Z`, and anything else carries its commit
+/// hash. A checkout prefers `origin/main` and falls back to the local `main`
+/// when there is no remote. Git missing, no commit or no `main` ref is not on
+/// main.
+fn on_main(dir: &str) -> bool {
+    if git(dir, &["merge-base", "--is-ancestor", "HEAD", "origin/main"]).is_some() {
+        return true;
+    }
+    git(dir, &["merge-base", "--is-ancestor", "HEAD", "main"]).is_some()
+}
+
+/// A release tag at HEAD must agree with the Cargo version.
+///
+/// What is a release is decided by `on_main`, not by tags: a work branch on
+/// its way to main is never a release, even one that happens to sit on a tag.
+/// A tag at HEAD that disagrees with the Cargo version still fails the build,
+/// rather than ship a binary that reports one version under another version's
+/// tag. A crate whose version has no tag of its own in the repository (the
+/// examples carry their own `0.1.0` and are never tagged) is not checked.
+fn check_release_tag(dir: &str, version: &str) {
+    let Some(tag) = git(dir, &["describe", "--exact-match", "--tags", "--match", "v[0-9]*"]) else {
+        return;
+    };
     let expected = format!("v{version}");
     if tag != expected && git(dir, &["tag", "--list", &expected]).is_some_and(|s| !s.is_empty())
     {
@@ -88,7 +104,6 @@ fn release_tag(dir: &str, version: &str) -> Option<String> {
              a release tag and the Cargo version must agree"
         );
     }
-    (tag == expected).then_some(tag)
 }
 
 /// One git command, trimmed, or `None` when git is missing or the command fails.
