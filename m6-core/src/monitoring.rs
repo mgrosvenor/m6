@@ -603,10 +603,15 @@ mod tests {
         // The metadata is the commit the build script read, and a source
         // tarball has no git and says `unknown`. A dirty build appends
         // `.dirty`. Any other shape means the version string is malformed. A
-        // release build carries no metadata, so the bare version is accepted
-        // as the release itself.
+        // release build carries no metadata, so an empty build string is
+        // accepted only when the build identity says this is a release.
         let metadata = parsed.build.as_str();
-        if !metadata.is_empty() {
+        if metadata.is_empty() {
+            assert!(
+                crate::build_info::identity().release,
+                "a non-release build must carry build metadata, the commit or `unknown`"
+            );
+        } else {
             let mut parts = metadata.split('.');
             let commit = parts.next().expect("build metadata is not empty");
             assert!(

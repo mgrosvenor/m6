@@ -1,4 +1,5 @@
-//! The identity a crate was built from: its version, commit and dirty flag.
+//! The identity a crate was built from: its version, commit, dirty flag and
+//! release flag.
 //!
 //! Every m6 crate linked into a binary carries the constants its own build
 //! script emitted. [`identity`] answers for m6-platform, [`linked`] answers for
@@ -26,9 +27,10 @@ pub struct BuildIdentity {
     /// Whether a tracked file was modified or a change staged at build time.
     /// Untracked files do not count.
     pub dirty: bool,
-    /// Whether this is a release build: a clean tree whose HEAD is on `main`.
-    /// A release carries the bare `X.Y.Z` with no build metadata.
-    pub on_main: bool,
+    /// Whether this is a release build: a clean tree whose HEAD is on the
+    /// first-parent chain of `origin/main`. A release carries the bare
+    /// `X.Y.Z` with no build metadata.
+    pub release: bool,
 }
 
 impl BuildIdentity {
@@ -38,14 +40,14 @@ impl BuildIdentity {
         version: &'static str,
         commit: &'static str,
         dirty: bool,
-        on_main: bool,
+        release: bool,
     ) -> Self {
         Self {
             name,
             version,
             commit,
             dirty,
-            on_main,
+            release,
         }
     }
 
@@ -60,12 +62,13 @@ impl BuildIdentity {
 
     /// The full SemVer 2.0.0 string with build metadata.
     ///
-    /// `1.16.0` on a release build, a clean tree whose HEAD is on `main`.
+    /// `1.16.0` on a release build, a clean tree whose HEAD is on the
+    /// first-parent chain of `origin/main`.
     /// `1.16.0-rc.1+abc123def456` on a clean build off main, and
     /// `1.16.0-rc.1+abc123def456.dirty` on a tree with uncommitted changes. A
     /// source tarball has no git and reads `1.16.0-rc.1+unknown`.
     pub fn full(&self) -> String {
-        if self.on_main {
+        if self.release {
             return self.version.to_string();
         }
         let mut full = String::with_capacity(self.version.len() + self.commit.len() + 8);
@@ -107,7 +110,7 @@ macro_rules! build_identity {
             env!("M6_BUILD_VERSION"),
             env!("M6_BUILD_COMMIT"),
             env!("M6_BUILD_DIRTY") == "1",
-            env!("M6_BUILD_ON_MAIN") == "1",
+            env!("M6_BUILD_RELEASE") == "1",
         )
     };
 }
@@ -278,10 +281,10 @@ mod tests {
         );
     }
 
-    /// HEAD on main is a release, and a branch off main is not. `origin/main`
-    /// is preferred, and the local `main` covers a checkout with no remote.
+    /// A clean tree whose HEAD is on the first-parent chain of `origin/main`
+    /// is a release.
     #[test]
-    fn head_on_main_is_a_release_and_a_branch_off_main_is_not() {
+    fn a_clean_tree_on_the_origin_main_first_parent_chain_is_a_release() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         let at = path.to_str().expect("utf-8 path");
@@ -289,25 +292,16 @@ mod tests {
         std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
         git_in(path, &["add", "lib.rs"]);
         git_in(path, &["commit", "-q", "-m", "one"]);
-
-        assert!(
-            on_main(at),
-            "the initial branch is main, so HEAD is on main"
-        );
-
         git_in(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        assert!(on_main(at), "HEAD on origin/main is a release");
 
-        git_in(path, &["checkout", "-q", "-b", "topic"]);
-        git_in(path, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        assert!(!on_main(at), "a commit off main is not a release");
+        assert!(on_main(at), "HEAD on origin/main is a release");
+        assert!(is_release(at), "a clean tree on origin/main is a release");
     }
 
-    /// The tag check survives the change to main: a tag at HEAD that disagrees
-    /// with the Cargo version fails the build, whether or not HEAD is on main.
+    /// A feature commit that a merge brought into main is an ancestor of
+    /// `origin/main` but not on its first-parent chain, so it is not a release.
     #[test]
-    #[should_panic(expected = "must agree")]
-    fn a_tag_that_disagrees_with_the_cargo_version_fails_the_build() {
+    fn a_feature_commit_merged_into_main_is_not_a_release() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path();
         let at = path.to_str().expect("utf-8 path");
@@ -315,11 +309,64 @@ mod tests {
         std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
         git_in(path, &["add", "lib.rs"]);
         git_in(path, &["commit", "-q", "-m", "one"]);
-        git_in(path, &["tag", "v0.9.0"]);
-        git_in(path, &["commit", "-q", "--allow-empty", "-m", "two"]);
-        git_in(path, &["tag", "v1.0.0"]);
+        git_in(path, &["checkout", "-q", "-b", "topic"]);
+        std::fs::write(path.join("lib.rs"), "fn two() {}\n").expect("write");
+        git_in(path, &["commit", "-q", "-am", "two"]);
+        git_in(path, &["checkout", "-q", "main"]);
+        git_in(
+            path,
+            &["merge", "-q", "--no-ff", "topic", "-m", "merge topic"],
+        );
+        git_in(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
-        check_release_tag(at, "0.9.0");
+        git_in(path, &["checkout", "-q", "topic"]);
+        assert!(
+            !on_main(at),
+            "a merged feature commit is an ancestor of main but not a release"
+        );
+
+        git_in(path, &["checkout", "-q", "main"]);
+        assert!(
+            on_main(at),
+            "main itself, after the merge, is on the first-parent chain"
+        );
+    }
+
+    /// A local `main` with no `origin/main` is not a release: a cargo
+    /// git-dependency checkout pins one commit and must not mark it released.
+    #[test]
+    fn a_local_main_without_origin_main_is_not_a_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let at = path.to_str().expect("utf-8 path");
+        git_in(path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
+        git_in(path, &["add", "lib.rs"]);
+        git_in(path, &["commit", "-q", "-m", "one"]);
+
+        assert!(!on_main(at), "no origin/main means not on main");
+        assert!(!is_release(at), "no origin/main means not a release");
+    }
+
+    /// A dirty tree is not a release, even when its HEAD is on `origin/main`.
+    #[test]
+    fn a_dirty_tree_on_origin_main_is_not_a_release() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let at = path.to_str().expect("utf-8 path");
+        git_in(path, &["init", "-q", "-b", "main"]);
+        std::fs::write(path.join("lib.rs"), "fn one() {}\n").expect("write");
+        git_in(path, &["add", "lib.rs"]);
+        git_in(path, &["commit", "-q", "-m", "one"]);
+        git_in(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+        assert!(is_release(at), "a clean tree on origin/main is a release");
+
+        std::fs::write(path.join("lib.rs"), "fn two() {}\n").expect("write");
+        assert!(
+            !is_release(at),
+            "a modified tracked file is dirty, so the tree is not a release"
+        );
     }
 
     #[test]

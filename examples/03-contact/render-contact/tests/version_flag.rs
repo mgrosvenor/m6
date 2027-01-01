@@ -30,16 +30,16 @@ fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
         let (name, full) = line
             .split_once(" - ")
             .unwrap_or_else(|| panic!("{line:?} is not '<crate> - <full SemVer>'"));
-        // A linked m6 crate built from its release tag reports the bare version
-        // with no `+`. The example's own binary is never a release, so it always
-        // carries a commit.
-        if let Some((version, metadata)) = full.split_once('+') {
+        // A release build carries the bare version with no `+`. A non-release
+        // build carries `+commit[.dirty]`, whose shape the next block checks.
+        let version = full.split_once('+').map_or(full, |(v, _)| v);
+        if i == 0 {
+            assert_eq!(name, "render-contact", "the binary comes first");
+            assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        }
+        if let Some((_, metadata)) = full.split_once('+') {
             let commit = metadata.strip_suffix(".dirty").unwrap_or(metadata);
             assert!(!commit.is_empty(), "{line:?} has an empty commit");
-            if i == 0 {
-                assert_eq!(name, "render-contact", "the binary comes first");
-                assert_eq!(version, env!("CARGO_PKG_VERSION"));
-            }
         }
         names.push(name);
     }

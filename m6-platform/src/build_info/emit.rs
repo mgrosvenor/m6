@@ -6,12 +6,12 @@
 //
 // Cargo runs a build script once per crate, and `cargo:rustc-env` names a
 // variable for that crate's compilation only. That is why every crate emits its
-// own three constants. A binary that links two m6 crates built from different
+// own five constants. A binary that links two m6 crates built from different
 // commits carries both answers, and `--version-full` shows the difference.
 
 use std::process::{Command, Stdio};
 
-/// Emit this crate's name, version, commit, dirty flag and on-main flag for
+/// Emit this crate's name, version, commit, dirty flag and release flag for
 /// its build.
 ///
 /// `cargo:rustc-env` writes a variable into the environment rustc sees when it
@@ -27,26 +27,40 @@ pub fn emit() {
     let name = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "unknown".to_string());
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (commit, dirty) = git_identity(&manifest_dir);
-    check_release_tag(&manifest_dir, &version);
-    let on_main = !dirty && on_main(&manifest_dir);
+    let release = is_release(&manifest_dir);
 
     println!("cargo:rustc-env=M6_BUILD_NAME={name}");
     println!("cargo:rustc-env=M6_BUILD_VERSION={version}");
     println!("cargo:rustc-env=M6_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=M6_BUILD_DIRTY={}", u8::from(dirty));
-    println!("cargo:rustc-env=M6_BUILD_ON_MAIN={}", u8::from(on_main));
+    println!("cargo:rustc-env=M6_BUILD_RELEASE={}", u8::from(release));
 
     // The commit and the index are what `rev-parse` and `status` read, so a new
     // commit or a staged change rebuilds the crate that carries the identity.
     // An unstaged change to a file in this package is caught by the directory
     // watch below. A change in another package is that package's own rebuild,
     // and the dirty flag describes the tree at this crate's build.
+    //
+    // `origin/main` moves when a merge lands, and the answer goes stale unless
+    // the build script re-runs. The ref lives as a loose file or packed, so
+    // both are watched. The workspace root's Cargo.toml and Cargo.lock name the
+    // version a release reports, so a version bump rebuilds the identity.
     if let Some(git_dir) = git(&manifest_dir, &["rev-parse", "--absolute-git-dir"]) {
         println!("cargo:rerun-if-changed={git_dir}/HEAD");
         println!("cargo:rerun-if-changed={git_dir}/index");
+        println!("cargo:rerun-if-changed={git_dir}/refs/remotes/origin/main");
+        println!("cargo:rerun-if-changed={git_dir}/packed-refs");
     }
     if !manifest_dir.is_empty() {
         println!("cargo:rerun-if-changed={manifest_dir}");
+        if let Some(root) = std::path::Path::new(&manifest_dir).parent() {
+            for file in ["Cargo.toml", "Cargo.lock"] {
+                let path = root.join(file);
+                if path.exists() {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+            }
+        }
     }
 }
 
@@ -70,40 +84,29 @@ fn git_identity(dir: &str) -> (String, bool) {
     (commit, dirty)
 }
 
-/// Whether HEAD is on `main`, preferring the remote.
+/// Whether HEAD is on the first-parent chain of `refs/remotes/origin/main`.
 ///
 /// The owner's version rule names `main`, not a tag: a clean tree whose HEAD
 /// is on `main` prints the bare `X.Y.Z`, and anything else carries its commit
-/// hash. A checkout prefers `origin/main` and falls back to the local `main`
-/// when there is no remote. Git missing, no commit or no `main` ref is not on
-/// main.
+/// hash. `main` is `refs/remotes/origin/main`, the full reference name, and
+/// only its first-parent chain counts. A feature commit that a merge brought
+/// into main is an ancestor of `origin/main` but sits on a side branch, not on
+/// that chain, so it is not a release. A checkout with no `origin/main` is not
+/// a release either: a local `main` in a cargo git-dependency checkout points
+/// at one pinned commit and must not mark it released. Git missing, no commit
+/// or no `origin/main` ref is not a release.
 fn on_main(dir: &str) -> bool {
-    if git(dir, &["merge-base", "--is-ancestor", "HEAD", "origin/main"]).is_some() {
-        return true;
-    }
-    git(dir, &["merge-base", "--is-ancestor", "HEAD", "main"]).is_some()
+    let Some(head) = git(dir, &["rev-parse", "HEAD"]).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    git(dir, &["rev-list", "--first-parent", "refs/remotes/origin/main"])
+        .is_some_and(|mainline| mainline.lines().any(|line| line == head))
 }
 
-/// A release tag at HEAD must agree with the Cargo version.
-///
-/// What is a release is decided by `on_main`, not by tags: a work branch on
-/// its way to main is never a release, even one that happens to sit on a tag.
-/// A tag at HEAD that disagrees with the Cargo version still fails the build,
-/// rather than ship a binary that reports one version under another version's
-/// tag. A crate whose version has no tag of its own in the repository (the
-/// examples carry their own `0.1.0` and are never tagged) is not checked.
-fn check_release_tag(dir: &str, version: &str) {
-    let Some(tag) = git(dir, &["describe", "--exact-match", "--tags", "--match", "v[0-9]*"]) else {
-        return;
-    };
-    let expected = format!("v{version}");
-    if tag != expected && git(dir, &["tag", "--list", &expected]).is_some_and(|s| !s.is_empty())
-    {
-        panic!(
-            "HEAD is tagged {tag} but Cargo.toml says version {version}: \
-             a release tag and the Cargo version must agree"
-        );
-    }
+/// Whether `dir` holds a release: a clean tree whose HEAD is on the
+/// first-parent chain of `origin/main`.
+fn is_release(dir: &str) -> bool {
+    !git_identity(dir).1 && on_main(dir)
 }
 
 /// One git command, trimmed, or `None` when git is missing or the command fails.

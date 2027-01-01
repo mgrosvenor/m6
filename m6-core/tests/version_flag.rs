@@ -208,31 +208,13 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-/// Whether HEAD is on `main`, the same check the build script makes: HEAD is
-/// an ancestor of `origin/main`, or of the local `main` when there is no
-/// remote. `merge-base --is-ancestor` writes nothing, so it is run for its
-/// exit status rather than through `git`, which drops empty output.
-fn head_is_on_main() -> bool {
-    for refname in ["origin/main", "main"] {
-        let ok = Command::new("git")
-            .arg("-C")
-            .arg(workspace_root())
-            .args(["merge-base", "--is-ancestor", "HEAD", refname])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether this checkout is a release: a clean tree whose HEAD is on main.
-/// The build script makes the same decision, so a release build carries the
-/// bare version and no build metadata.
+/// Whether this checkout is a release, read from the build-time identity the
+/// build script emitted. The test no longer re-derives the decision with git:
+/// it reads `identity().release`, so a change to the decision cannot make the
+/// test and the build disagree. A release build carries the bare version and
+/// no build metadata.
 fn is_release() -> bool {
-    head_is_on_main() && git(&["status", "--porcelain", "--untracked-files=no"]).is_none()
+    m6_core::build_info::identity().release
 }
 
 /// Run a binary with one flag and return its stdout, asserting success.
