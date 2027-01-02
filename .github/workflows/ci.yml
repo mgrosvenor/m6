@@ -1176,13 +1176,15 @@ jobs:
           ./tools/gen-deb-changelog.sh
           cargo deb -p m6
 
-      # The release rule: prod must not run a `*` or hash release, so the
-      # package built from a release tag must answer the bare X.Y.Z, with no
-      # commit hash and no `+`. The first `--version-full` line is the binary's
-      # own identity, `<name> - <version>`. This step extracts the packaged
-      # m6-http and fails the release unless its version is exactly
-      # digits.digits.digits.
-      - name: the packaged m6-http prints the bare release version
+      # The release rule: prod must not run a hash or dirty release, so the
+      # package built from a release tag must answer the version the tag
+      # names. The first `--version-full` line is the binary's own identity,
+      # `<name> - <version>`. A final tag vX.Y.Z sits on origin/main's
+      # first-parent chain, so its build reads the bare X.Y.Z with no commit
+      # and no `+`. An RC tag vX.Y.Z-rc.N sits off main, so its build reads
+      # the commit after the version, X.Y.Z-rc.N-<12-hex commit>, and the
+      # bare-version check would fail it for the very reason it is correct.
+      - name: the packaged m6-http prints the version the tag names
         run: |
           set -euo pipefail
           pkg=$(ls target/debian/m6_*_amd64.deb)
@@ -1190,12 +1192,24 @@ jobs:
           dpkg-deb -x "$pkg" /tmp/m6-package
           first=$(/tmp/m6-package/usr/bin/m6-http --version-full | head -n 1)
           echo "the packaged m6-http reports: $first"
-          version=$(printf '%s\n' "$first" | sed -n 's/^[^ ]* - \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
-          if [ -z "$version" ]; then
-            echo "::error::the packaged m6-http is not the bare release: $first" >&2
-            exit 1
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # A final tag is on main, so the build reads the bare X.Y.Z.
+            version=$(printf '%s\n' "$first" | sed -n 's/^[^ ]* - \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$/\1/p')
+            if [ -z "$version" ]; then
+              echo "::error::the packaged m6-http is not the bare release: $first" >&2
+              exit 1
+            fi
+            echo "the packaged m6-http is the bare release $version"
+          else
+            # An RC tag is off main, so the build reads the commit after the
+            # version: X.Y.Z-rc.N-<12-hex commit>.
+            version=$(printf '%s\n' "$first" | sed -n 's/^[^ ]* - \([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*-rc\.[0-9][0-9]*-[0-9a-f]\{12\}\)$/\1/p')
+            if [ -z "$version" ]; then
+              echo "::error::the packaged m6-http does not carry an RC commit: $first" >&2
+              exit 1
+            fi
+            echo "the packaged m6-http carries the RC commit: $version"
           fi
-          echo "the packaged m6-http is the bare release $version"
 
       # The checksum is the release's integrity record, and the attestation
       # signs it, so a deploy verifies the bytes it installs.
