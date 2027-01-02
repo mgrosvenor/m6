@@ -856,64 +856,36 @@ pub(crate) fn fmt_uptime(secs: u64) -> String {
     }
 }
 
-/// Whether a token is a commit the owner's version scheme names: twelve
-/// hexadecimal characters, or `unknown` when the build had no git.
-fn is_commit(token: &str) -> bool {
-    token == "unknown" || (token.len() == 12 && token.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
 /// The release part of a full version string under the owner's scheme
 /// `X.Y.Z[-hash][+]`: the version and its pre-release, with the commit and the
-/// dirty `+` dropped.
-///
-/// The commit is the last `-`-separated token when it is twelve hexadecimal
-/// characters or `unknown`, and the trailing `+` is the dirty marker. A string
-/// with neither is returned whole, because there is no suffix to drop.
+/// dirty `+` dropped. [`m6_core::build_info::parse_version`] does the split;
+/// this is the release half of it.
 ///
 /// Version drift compares this. `1.16.0-rc.1-aaaaaaaaaaaa` and
 /// `1.16.0-rc.1-bbbbbbbbbbbb` are one release built twice, which is build
 /// drift and not version drift.
 pub fn release(version: &str) -> String {
-    let bare = version.strip_suffix('+').unwrap_or(version);
-    match bare.rsplit_once('-') {
-        Some((release, commit)) if is_commit(commit) => release.to_string(),
-        _ => bare.to_string(),
-    }
-}
-
-/// The commit and the dirty flag a full version string names, under the
-/// owner's scheme `X.Y.Z[-hash][+]`.
-///
-/// [`m6_core::build_info`] writes the twelve-character commit after a dash and
-/// appends a `+` when the tree had uncommitted changes, so
-/// `1.16.0-abc123def456+` is a different build from `1.16.0-abc123def456`:
-/// same source, different bytes. A dirty tree on main names no commit and
-/// reads `X.Y.Z+`, which returns `("unknown", true)` so the dirty flag
-/// survives. `None` when the string names neither a commit nor a dirty marker,
-/// which reads as "cannot say" and counts as drift rather than agreement.
-pub fn commit_and_dirty(version: &str) -> Option<(String, bool)> {
-    let dirty = version.ends_with('+');
-    let bare = version.strip_suffix('+').unwrap_or(version);
-    match bare.rsplit_once('-') {
-        Some((_, commit)) if is_commit(commit) => Some((commit.to_string(), dirty)),
-        _ => dirty.then(|| ("unknown".to_string(), true)),
-    }
+    m6_core::build_info::parse_version(version).release
 }
 
 /// The commit a node's binary was built from: the hash after the dash in its
 /// version. `None` on a node whose version carries none, which counts as drift
 /// rather than agreement for the same reason a missing version does.
 pub fn commit(n: &NodeDigest) -> Option<String> {
-    n.version
-        .as_deref()
-        .and_then(commit_and_dirty)
-        .map(|(c, _)| c)
+    m6_core::build_info::parse_version(n.version.as_deref()?).commit
 }
 
 /// The `(commit, dirty)` pair a node's version names. `None` when it names no
-/// commit, which counts as drift rather than agreement.
+/// commit and no dirty marker, which counts as drift rather than agreement. A
+/// dirty tree on main names no commit but reads `X.Y.Z+`, so it yields
+/// `("unknown", true)` and the dirty flag survives.
 pub fn build_id(n: &NodeDigest) -> Option<(String, bool)> {
-    n.version.as_deref().and_then(commit_and_dirty)
+    let parsed = m6_core::build_info::parse_version(n.version.as_deref()?);
+    match (parsed.commit, parsed.dirty) {
+        (Some(commit), dirty) => Some((commit, dirty)),
+        (None, true) => Some(("unknown".to_string(), true)),
+        (None, false) => None,
+    }
 }
 
 pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
@@ -2073,33 +2045,6 @@ pub(crate) mod tests {
         let mut p = perf(plain_host(), vec![]);
         p.build.version = full.into();
         p
-    }
-
-    /// The release and the `(commit, dirty)` pair split the owner's version
-    /// scheme `X.Y.Z[-hash][+]`: the commit is the last dash-separated
-    /// twelve-hex token, and a trailing `+` is the dirty marker.
-    #[test]
-    fn the_release_and_commit_split_the_owners_version_scheme() {
-        assert_eq!(release("1.16.0"), "1.16.0");
-        assert_eq!(release("1.16.0-rc.1"), "1.16.0-rc.1");
-        assert_eq!(release("1.16.0-abc123def456"), "1.16.0");
-        assert_eq!(release("1.16.0-rc.1-abc123def456"), "1.16.0-rc.1");
-        assert_eq!(release("1.16.0-abc123def456+"), "1.16.0");
-        assert_eq!(release("1.16.0+"), "1.16.0");
-        assert_eq!(release("1.16.0-unknown"), "1.16.0");
-        assert_eq!(commit_and_dirty("1.16.0"), None);
-        assert_eq!(
-            commit_and_dirty("1.16.0-abc123def456"),
-            Some(("abc123def456".to_string(), false))
-        );
-        assert_eq!(
-            commit_and_dirty("1.16.0-abc123def456+"),
-            Some(("abc123def456".to_string(), true))
-        );
-        assert_eq!(
-            commit_and_dirty("1.16.0+"),
-            Some(("unknown".to_string(), true))
-        );
     }
 
     /// Two nodes on different releases is a warning, and it names both.

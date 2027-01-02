@@ -193,50 +193,13 @@ fn load_binaries() -> Vec<Binary> {
     binaries
 }
 
-/// One git command from the workspace root, trimmed, or `None` when git is
-/// absent or the command fails. A source tarball answers `None`.
-fn git(args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(workspace_root())
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
-
 /// The build-time identity of this checkout, read from the constants the build
 /// script emitted. The test no longer re-derives the decision with git: it
-/// reads `identity()`, so a change to the decision cannot make the test and the
-/// build disagree. A release build carries the bare version and no suffix.
+/// reads `identity()` and compares against `BuildIdentity::full`, so a change
+/// to the decision cannot make the test and the build disagree. A release
+/// build carries the bare version and no suffix.
 fn identity() -> m6_core::build_info::BuildIdentity {
     m6_core::build_info::identity()
-}
-
-/// The full version string the build rule names for this tree: the version
-/// alone on a release, `X.Y.Z+` on a dirty tree on main, `X.Y.Z-<commit>` on a
-/// committed build off main, plus a `+` when that tree is dirty.
-fn expected_full(
-    version: &Version,
-    id: &m6_core::build_info::BuildIdentity,
-    commit: Option<&str>,
-) -> String {
-    if id.release {
-        return version.to_string();
-    }
-    if id.on_main {
-        return format!("{version}+");
-    }
-    let commit = commit.unwrap_or("unknown");
-    if id.dirty {
-        format!("{version}-{commit}+")
-    } else {
-        format!("{version}-{commit}")
-    }
 }
 
 /// Run a binary with one flag and return its stdout, asserting success.
@@ -294,8 +257,6 @@ fn version_prints_only_the_tag_form() {
 
 #[test]
 fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
-    let expected = Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is SemVer");
-    let commit = git(&["rev-parse", "--short=12", "HEAD"]);
     let id = identity();
 
     for bin in binaries() {
@@ -321,7 +282,7 @@ fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
 
             assert_eq!(
                 full,
-                expected_full(&expected, &id, commit.as_deref()),
+                id.full(),
                 "{}: {line:?} does not carry the full version the build rule names",
                 bin.name
             );

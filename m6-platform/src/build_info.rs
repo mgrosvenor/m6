@@ -1,5 +1,5 @@
 //! The identity a crate was built from: its version, commit, dirty flag and
-//! release flag.
+//! on-main flag.
 //!
 //! Every m6 crate linked into a binary carries the constants its own build
 //! script emitted. [`identity`] answers for m6-platform, [`linked`] answers for
@@ -440,13 +440,7 @@ mod tests {
     #[test]
     fn version_full_names_each_crate_once_in_order() {
         let own = id("1.16.0-rc.1", "abc123def456", false, false);
-        let core = BuildIdentity::new(
-            "m6-core",
-            "1.16.0-rc.1",
-            "abc123def456",
-            false,
-            false,
-        );
+        let core = BuildIdentity::new("m6-core", "1.16.0-rc.1", "abc123def456", false, false);
         let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false, false);
         let lines = full_lines(own, &[own, core, log, core]);
         assert_eq!(
@@ -473,7 +467,12 @@ mod tests {
             ("1.16.0-abc123def456+", "1.16.0", Some("abc123def456"), true),
             ("1.16.0+", "1.16.0", None, true),
             ("1.16.0-unknown", "1.16.0", Some("unknown"), false),
-            ("1.16.0-rc.1-abc123def456", "1.16.0-rc.1", Some("abc123def456"), false),
+            (
+                "1.16.0-rc.1-abc123def456",
+                "1.16.0-rc.1",
+                Some("abc123def456"),
+                false,
+            ),
         ];
         for (input, release, commit, dirty) in cases {
             let parsed = parse_version(input);

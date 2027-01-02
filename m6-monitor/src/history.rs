@@ -155,9 +155,8 @@
 //! tree the binary was built from had uncommitted changes. A reader answers
 //! "which build was this node running" from the columns. The drift check
 //! compares `release` for version drift and the `(commit, dirty)` pair for
-//! build drift, through [`crate::digest::release`] and
-//! [`crate::digest::commit_and_dirty`], which parse the version string under
-//! the owner's scheme `X.Y.Z[-hash][+]`.
+//! build drift, through [`m6_core::build_info::parse_version`], which parses
+//! the version string under the owner's scheme `X.Y.Z[-hash][+]`.
 //!
 //! A file written before schema 3 loses its build rows when it is opened. Their
 //! `hash` was the md5 of an executable that no longer exists, and their
@@ -538,21 +537,21 @@ pub struct BuildRef {
 
 /// The build a node's digest names, in the four facts the history stores.
 ///
-/// The version is parsed once, by [`crate::digest::release`] and
-/// [`crate::digest::commit_and_dirty`], so the row carries four facts and no
-/// version string to parse again.
+/// The version is parsed once, by [`m6_core::build_info::parse_version`], so
+/// the row carries four facts and no version string to parse again. A version
+/// that names no commit reads `unknown`, the same as a node too old to report
+/// one.
 fn build_ref(n: &NodeDigest) -> Option<BuildRef> {
     if n.binary.is_none() && n.version.is_none() {
         return None;
     }
     let version = n.version.as_deref().unwrap_or_default();
-    let (commit, dirty) =
-        crate::digest::commit_and_dirty(version).unwrap_or_else(|| ("unknown".to_string(), false));
+    let parsed = m6_core::build_info::parse_version(version);
     Some(BuildRef {
         binary: n.binary.clone().unwrap_or_default(),
-        release: crate::digest::release(version),
-        commit,
-        dirty,
+        release: parsed.release,
+        commit: parsed.commit.unwrap_or_else(|| "unknown".to_string()),
+        dirty: parsed.dirty,
     })
 }
 

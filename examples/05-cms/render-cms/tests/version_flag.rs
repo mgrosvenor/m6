@@ -3,6 +3,8 @@
 
 use std::process::Command;
 
+use m6_core::build_info::parse_version;
+
 const BIN: &str = env!("CARGO_BIN_EXE_render-cms");
 
 fn run(flag: &str) -> String {
@@ -30,19 +32,14 @@ fn version_full_names_the_binary_first_and_every_linked_m6_crate() {
         let (name, full) = line
             .split_once(" - ")
             .unwrap_or_else(|| panic!("{line:?} is not '<crate> - <full SemVer>'"));
-        // The full string is the crate's version plus the build-rule suffix:
-        // nothing on a release, a lone `+` on a dirty tree on main, and
-        // `-<commit>` with an optional trailing `+` on a build off main. The
-        // commit is the text after the dash, before any trailing `+`.
-        let without_dirty = full.strip_suffix('+').unwrap_or(full);
-        let version = without_dirty
-            .split_once('-')
-            .map_or(without_dirty, |(v, _)| v);
+        // The full string is the crate's version plus the build-rule suffix,
+        // split by the one parser every reader shares.
+        let parsed = parse_version(full);
         if i == 0 {
             assert_eq!(name, "render-cms", "the binary comes first");
-            assert_eq!(version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(parsed.release, env!("CARGO_PKG_VERSION"));
         }
-        if let Some((_, commit)) = without_dirty.split_once('-') {
+        if let Some(commit) = &parsed.commit {
             assert!(!commit.is_empty(), "{line:?} has an empty commit");
         }
         names.push(name);

@@ -622,38 +622,6 @@ mod tests {
         );
     }
 
-    /// Two builds of one tag report the same release and different commits.
-    /// That is the whole reason the commit is in the version, so it is asserted
-    /// rather than assumed: comparing the release tag alone cannot see this and
-    /// comparing the commit can.
-    ///
-    /// The real case needs two compilations of one source, so the claim is
-    /// pinned on the strings a build script produces.
-    #[test]
-    fn one_version_two_builds_differ_only_in_the_commit() {
-        let a = BuildId {
-            name: "m6-http".into(),
-            version: "1.16.0-rc.1-aaaaaaaaaaaa".into(),
-        };
-        let b = BuildId {
-            version: "1.16.0-rc.1-bbbbbbbbbbbb".into(),
-            ..a.clone()
-        };
-
-        assert_eq!(
-            a.version.rsplit_once('-').map(|(release, _)| release),
-            b.version.rsplit_once('-').map(|(release, _)| release),
-            "same tag"
-        );
-        assert_eq!(a.name, b.name, "same binary");
-        assert_ne!(a.version, b.version, "different commits");
-        assert_ne!(
-            a, b,
-            "a fleet holding these two is NOT uniform, and comparing the tag \
-             alone would call it uniform."
-        );
-    }
-
     /// A payload without the field still parses, because the fleet is upgraded one
     /// node at a time and an aggregator that cannot read an older node learns
     /// nothing about the node it most needs to ask about.

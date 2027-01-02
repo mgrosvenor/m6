@@ -449,7 +449,7 @@ fn run_findings(run: &StartupView, facts: &Facts, environment: Option<&str>) -> 
                     ),
                 ),
                 Lookup::Found(expected) => {
-                    check_expected(run, expected, version_ok.is_some(), &mut push);
+                    check_expected(run, expected, version_ok, &mut push);
                 }
             }
         }
@@ -466,8 +466,8 @@ fn check_version(
     run: &StartupView,
     environment: Option<&str>,
     push: &mut impl FnMut(Level, String),
-) -> Option<()> {
-    let release = crate::digest::release(&run.version);
+) -> bool {
+    let release = m6_core::build_info::parse_version(&run.version).release;
     let parsed = match Version::parse(&release) {
         Ok(version) => version,
         Err(e) => {
@@ -478,7 +478,7 @@ fn check_version(
                     run.version
                 ),
             );
-            return None;
+            return false;
         }
     };
     let is_dev = environment.is_some_and(|e| e.eq_ignore_ascii_case("dev"));
@@ -498,7 +498,7 @@ fn check_version(
             format!("a pre-release ({}) is refused on prod", run.version),
         );
     }
-    Some(())
+    true
 }
 
 /// The comparison against the deploy's expected values for this app on this
@@ -509,7 +509,7 @@ fn check_expected(
     version_ok: bool,
     push: &mut impl FnMut(Level, String),
 ) {
-    match Version::parse(&crate::digest::release(&expected.version)) {
+    match Version::parse(&m6_core::build_info::parse_version(&expected.version).release) {
         Ok(_) => {
             if version_ok && run.version != expected.version {
                 push(
