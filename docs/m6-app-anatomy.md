@@ -412,7 +412,7 @@ Table 3 gives the flags.
 | `--log-level LEVEL` | overrides both configuration sources for the level. §4 gives the precedence |
 | `--dump-config` | loads the configuration exactly as the service would, prints what it resolved to with every route and what would answer it, and exits |
 | `--version`, `-V` | prints the tag form of the build's version, `v1.16.0-rc.1`, and exits 0 |
-| `--version-full` | prints one `<crate> - <full SemVer>` line per m6 crate in the binary, the binary's own name first, and exits 0 |
+| `--version-full` | prints one `<crate> - <full version>` line per m6 crate in the binary, the binary's own name first, and exits 0 |
 
 **Table 3: the flags a service answers, and what each one is for.**
 Take from it that the two version flags need no site directory and no configuration, and that `--dump-config` and `--log-level` are handled by `Site::load`.

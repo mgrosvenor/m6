@@ -64,13 +64,13 @@ The m6-http unit keeps no state and declares none.
 Install m6 and the package that depends on it in one `dpkg -i`, so the dependency holds across the whole transaction:
 
 ```sh
-sudo dpkg -i m6_1.21.0_amd64.deb site_1.0_amd64.deb
+sudo dpkg -i m6_1.22.0_amd64.deb site_1.0_amd64.deb
 ```
 
 A node that runs m6 with no site installs m6 on its own:
 
 ```sh
-sudo dpkg -i m6_1.21.0_amd64.deb
+sudo dpkg -i m6_1.22.0_amd64.deb
 ```
 
 The postinst applies the `m6` group, the per-service users and the `/etc/m6` and `/run/m6` directories from the package's `sysusers.d` and `tmpfiles.d` files with `systemd-sysusers` and `systemd-tmpfiles --create`, so an install in a container or chroot with no systemd running gets them too.
@@ -139,7 +139,7 @@ Rolling back a release is reinstalling the previous pair of packages in one `dpk
 Installing an older m6 on its own makes dpkg remove the site package that depends on the newer m6, so the rollback command names both:
 
 ```sh
-sudo dpkg -i m6_1.21.0_amd64.deb site_1.0_amd64.deb
+sudo dpkg -i m6_1.22.0_amd64.deb site_1.0_amd64.deb
 ```
 
 The previous binaries and units come back and the running instances are restarted, so a rollback needs no rebuild and takes seconds.

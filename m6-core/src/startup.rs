@@ -10,7 +10,7 @@
 //!
 //! The parts, in the order they are written:
 //!
-//! 1. `identity`: the app, its full SemVer, its tag form, and one line per m6
+//! 1. `identity`: the app, its full version string, its tag form, and one line per m6
 //!    crate linked into it. The same data as `--version-full`.
 //! 2. `invocation`: the command line, the flags that were declared, and every
 //!    environment variable the application declares that changes its

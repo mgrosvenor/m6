@@ -114,19 +114,24 @@ The release commit sets `X.Y.Z` and is tagged `vX.Y.Z`.
 The release is the promoted candidate, and no second build is cut for it.
 
 The version alone says which kind of build a binary is.
-A `-rc.N` is a develop build for staging, a plain `X.Y.Z` is the release, and `.dirty` in the build metadata marks a tree with uncommitted changes.
+A `-rc.N` is a develop build for staging, a plain `X.Y.Z` is the release.
+The full version string follows the owner's scheme `X.Y.Z[-hash][+]`.
+A release, a clean tree on `origin/main`'s first-parent chain, reads the bare `X.Y.Z`.
+A committed build off main reads `X.Y.Z-<commit>`, the commit being twelve characters.
+A dirty tree appends `+`, so an off-main dirty build reads `X.Y.Z-<commit>+` and a dirty tree on main reads `X.Y.Z+`.
 A dirty build anywhere but the dev environment is a finding, and so is a pre-release build on prod.
 `m6-monitor` reports both as faults.
 
 ### 4.2. Reading a build's version
 
 Every m6 binary reports its version two ways, before it reads any configuration, and exits 0.
-`--version` (or `-V`) prints the tag form, `vX.Y.Z-rc.N` or `vX.Y.Z`, with no crate name and no build metadata, on a dirty tree too.
-`--version-full` prints one line per m6 crate in the binary, the binary's own name first, each as `<crate> - <full SemVer with build metadata>`.
-A reader that needs the dirty marker uses `--version-full` or the `version` field of the start-up record.
+`--version` (or `-V`) prints the tag form, `vX.Y.Z-rc.N` or `vX.Y.Z`, with no crate name and no commit or dirty marker, on a dirty tree too.
+`--version-full` prints one line per m6 crate in the binary, the binary's own name first, each as `<crate> - <full version>`.
+A reader that needs the commit or the dirty marker uses `--version-full` or the `version` field of the start-up record.
 
-The build metadata is the twelve-character commit, with `.dirty` appended on a tree with uncommitted changes.
-A build with no git, such as a source tarball, reads `1.16.0-rc.1+unknown`.
+The full version is the workspace version with the build rule's suffix:
+a release carries none, a committed build off main carries `-<commit>`, and a dirty tree appends `+`.
+A build with no git, such as a source tarball, reads `1.16.0-rc.1-unknown`.
 Each line comes from that crate's own build-time constants, so a mixed build shows two commits.
 
 Example 1 shows `m6-http`:
@@ -135,13 +140,13 @@ Example 1 shows `m6-http`:
 $ m6-http --version
 v1.16.0-rc.1
 $ m6-http --version-full
-m6-http - 1.16.0-rc.1+abc123def456
-m6-core - 1.16.0-rc.1+abc123def456
-m6-log - 1.16.0-rc.1+abc123def456
-m6-platform - 1.16.0-rc.1+abc123def456
+m6-http - 1.16.0-rc.1-<12-hex-commit>
+m6-core - 1.16.0-rc.1-<12-hex-commit>
+m6-log - 1.16.0-rc.1-<12-hex-commit>
+m6-platform - 1.16.0-rc.1-<12-hex-commit>
 ```
 
-**Example 1: the two version forms of a clean m6-http build.**
+**Example 1: the two version forms of a clean m6-http build off main.**
 
 The first line names the binary, from `CARGO_BIN_NAME`.
 Eight binaries share the `m6-http` package, so each names itself first and lists `m6-http` second.
@@ -149,11 +154,11 @@ Example 2 shows `m6-bench`:
 
 ```text
 $ m6-bench --version-full
-m6-bench - 1.16.0-rc.1+abc123def456
-m6-http - 1.16.0-rc.1+abc123def456
-m6-core - 1.16.0-rc.1+abc123def456
-m6-log - 1.16.0-rc.1+abc123def456
-m6-platform - 1.16.0-rc.1+abc123def456
+m6-bench - 1.16.0-rc.1-<12-hex-commit>
+m6-http - 1.16.0-rc.1-<12-hex-commit>
+m6-core - 1.16.0-rc.1-<12-hex-commit>
+m6-log - 1.16.0-rc.1-<12-hex-commit>
+m6-platform - 1.16.0-rc.1-<12-hex-commit>
 ```
 
 **Example 2: a binary whose name differs from its package's name.**

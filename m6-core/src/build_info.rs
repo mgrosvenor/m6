@@ -22,7 +22,9 @@
 //! m6-core. m6-core re-exports them so an app names one crate.
 
 pub use m6_platform::build_identity;
-pub use m6_platform::build_info::{emit, full_lines, linked_from, BuildIdentity};
+pub use m6_platform::build_info::{
+    emit, full_lines, linked_from, parse_version, BuildIdentity, ParsedVersion,
+};
 
 /// This crate's identity, from the constants its build script emitted.
 pub fn identity() -> BuildIdentity {
@@ -68,12 +70,13 @@ pub fn for_binary(
 ///
 /// `--version` prints the tag form of `own`, `v1.16.0-rc.1`, and nothing else.
 /// `--version-full` prints `own` first, then `linked`, one `<crate> - <full
-/// SemVer>` line each. Both flags work with no site directory and no
+/// version>` line each. Both flags work with no site directory and no
 /// configuration, because a deploy asks a freshly installed binary what it is
 /// before either exists.
 ///
-/// A build without git says `+unknown`. A dirty tree says `+.dirty`. Neither
-/// changes the tag form, so `--version` still names the tag a deploy can match.
+/// A build without git says `-unknown`. A dirty tree says a trailing `+`.
+/// Neither changes the tag form, so `--version` still names the tag a deploy
+/// can match.
 pub fn handle_version_flags(own: BuildIdentity, linked: &[BuildIdentity]) {
     let args: Vec<String> = std::env::args().collect();
 

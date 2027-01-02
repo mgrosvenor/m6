@@ -670,12 +670,12 @@ pub fn render(d: &Digest, readings: &[NodeReading], verdicts: &Verdicts) -> Stri
         // section of its own: the question "is this node the one that is behind"
         // is asked at the same moment as "is this node the busy one".
         //
-        // Name, full version AND the commit from its build metadata, because
+        // Name, full version AND the commit from its version string, because
         // the release tag alone cannot tell two builds of one tag apart and
         // reading identical release strings is exactly what "the fleet agrees"
-        // looks like while it does not. The commit is the metadata's own text,
-        // parsed out with the semver crate, so no display code slices a version
-        // string. The version beside it keeps the `.dirty` suffix that says the
+        // looks like while it does not. The commit is the hash after the dash,
+        // read through the digest parser, so no display code slices a version
+        // string. The version beside it keeps the trailing `+` that says the
         // tree it was built from had uncommitted changes.
         //
         // The certificate is on this line too, for the same reason: "how long
@@ -1671,7 +1671,7 @@ mod tests {
             app: "m6-http".into(),
             process_index: None,
             run_id: "1794968180857-37684".into(),
-            version: "1.16.0+abc123".into(),
+            version: "1.16.0-abc123def456".into(),
             tag: Some("v1.16.0".into()),
             started_at: "2026-11-18T02:16:20.858965Z".into(),
             config: [("config".to_string(), "aa11".to_string())]
@@ -1696,7 +1696,7 @@ mod tests {
             app: "m6-http".into(),
             process_index: None,
             run_id: "1794968180900-40000".into(),
-            version: "1.16.0+abc123".into(),
+            version: "1.16.0-abc123def456".into(),
             tag: Some("v1.16.0".into()),
             started_at: "2026-11-18T02:16:20.900000Z".into(),
             config: Default::default(),
@@ -1717,7 +1717,7 @@ mod tests {
         assert!(text.contains("origin"), "the node is named: {text}");
         assert!(text.contains("m6-http"), "the app is named: {text}");
         assert!(
-            text.contains("1.16.0+abc123"),
+            text.contains("1.16.0-abc123def456"),
             "the version is shown: {text}"
         );
         assert!(
