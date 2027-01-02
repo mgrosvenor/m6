@@ -74,6 +74,9 @@ The released versions, newest first:
 - The whole workspace on x86 Linux (the build host) at commit `0b30a196`: fmt, clippy `-D warnings`, docs `-D warnings`, the commit-hash check, every binary built, `cargo test --workspace`: each exit 0. The full CI set passed on the pull request, the sanitisers included.
 - A shallow checkout of a tagged commit prints `1.21.0-bba953e65849`, a full-history one prints `1.21.0`: the reason for `fetch-depth: 0`.
 - No request-path code changed, so no perf measurement was taken.
+- **Timing gate: passed** on build at commit `ff96566bcfa6`, 2027-01-02: dudect largest |t| = 0.00 against a threshold of 4.5, login timing passed.
+- rustdoc passes with `-D warnings` on Rust 1.101, the toolchain CI uses. The build host's default moved from 1.98 to 1.101 for this: the 1.101 lint fixes in this release use doc-link forms that rustdoc 1.98 cannot resolve.
+- The build host's 05-cms end-to-end test did not answer within its 180 s window, because its start script builds the m6 binaries inside that window (5 min 46 s on a cold host). The same example passes in CI's examples job. The start window is to be fixed in the next release.
 
 ## 1.21.0, 2026-12-16
 
