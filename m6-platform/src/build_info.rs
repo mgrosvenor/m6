@@ -408,4 +408,28 @@ mod tests {
             ]
         );
     }
+
+    /// One parser splits the owner's scheme `X.Y.Z[-hash][+]` for every reader,
+    /// so the commit and the dirty flag are read the same way by the monitor,
+    /// the version-flag gate and the examples. The commit is the last
+    /// dash-separated twelve-hex token, or `unknown`; a trailing `+` is the
+    /// dirty marker. A release names neither, and a dirty tree on main names a
+    /// `+` with no commit.
+    #[test]
+    fn the_parser_splits_the_owners_version_scheme() {
+        let cases: &[(&str, &str, Option<&str>, bool)] = &[
+            ("1.16.0", "1.16.0", None, false),
+            ("1.16.0-abc123def456", "1.16.0", Some("abc123def456"), false),
+            ("1.16.0-abc123def456+", "1.16.0", Some("abc123def456"), true),
+            ("1.16.0+", "1.16.0", None, true),
+            ("1.16.0-unknown", "1.16.0", Some("unknown"), false),
+            ("1.16.0-rc.1-abc123def456", "1.16.0-rc.1", Some("abc123def456"), false),
+        ];
+        for (input, release, commit, dirty) in cases {
+            let parsed = parse_version(input);
+            assert_eq!(parsed.release, *release, "{input}");
+            assert_eq!(parsed.commit.as_deref(), *commit, "{input}");
+            assert_eq!(parsed.dirty, *dirty, "{input}");
+        }
+    }
 }
