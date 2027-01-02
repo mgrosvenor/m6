@@ -266,15 +266,14 @@ pub struct NodeDigest {
     /// relabelled.
     pub reported_node: Option<String>,
     pub rtt_ms: Option<f64>,
-    /// The m6 release the node is running, as the full SemVer string from the
-    /// metrics document, for example `1.16.0-rc.1+abc123def456`. The build
-    /// metadata after the `+` is the commit, which is what the release tag
-    /// cannot say: Rust is not byte-reproducible, so one tag built twice gives
-    /// two binaries reporting one release, and the commit tells them apart.
-    /// [`commit`] reads it. `None` when
-    /// the node predates the field, which reads as "cannot say" and never as
-    /// agreement: a fleet where one node is silent about its version is
-    /// exactly the case the drift check must not call uniform.
+    /// The m6 release the node is running, as the full version string from the
+    /// metrics document, for example `1.16.0-rc.1-abc123def456`. The commit
+    /// after the dash is what the release tag cannot say: Rust is not
+    /// byte-reproducible, so one tag built twice gives two binaries reporting
+    /// one release, and the commit tells them apart. [`commit`] reads it.
+    /// `None` when the node predates the field, which reads as "cannot say"
+    /// and never as agreement: a fleet where one node is silent about its
+    /// version is exactly the case the drift check must not call uniform.
     pub version: Option<String>,
     /// Which binary reported the version, from the metrics document. A node
     /// runs several and "the node is on 1.10.0" has never been one fact.
@@ -857,57 +856,53 @@ pub(crate) fn fmt_uptime(secs: u64) -> String {
     }
 }
 
-/// The release part of a SemVer string: the version and its pre-release, with
-/// the `+` build metadata dropped.
+/// Whether a token is a commit the owner's version scheme names: twelve
+/// hexadecimal characters, or `unknown` when the build had no git.
+fn is_commit(token: &str) -> bool {
+    token == "unknown" || (token.len() == 12 && token.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
+/// The release part of a full version string under the owner's scheme
+/// `X.Y.Z[-hash][+]`: the version and its pre-release, with the commit and the
+/// dirty `+` dropped.
 ///
-/// The string is parsed with the `semver` crate and the release is what the
-/// parser writes without its build metadata, so a reader never has to know
-/// where the `+` is. A string that does not parse is returned whole, because
-/// there is no release in it to name.
+/// The commit is the last `-`-separated token when it is twelve hexadecimal
+/// characters or `unknown`, and the trailing `+` is the dirty marker. A string
+/// with neither is returned whole, because there is no suffix to drop.
 ///
-/// Version drift compares this, because SemVer 2.0.0 gives build metadata no
-/// precedence. `1.16.0-rc.1+aaaa` and `1.16.0-rc.1+bbbb` are one release built
-/// twice, which is build drift and not version drift.
+/// Version drift compares this. `1.16.0-rc.1-aaaaaaaaaaaa` and
+/// `1.16.0-rc.1-bbbbbbbbbbbb` are one release built twice, which is build
+/// drift and not version drift.
 pub fn release(version: &str) -> String {
-    match semver::Version::parse(version) {
-        Ok(mut v) => {
-            v.build = semver::BuildMetadata::EMPTY;
-            v.to_string()
-        }
-        Err(_) => version.to_string(),
+    let bare = version.strip_suffix('+').unwrap_or(version);
+    match bare.rsplit_once('-') {
+        Some((release, commit)) if is_commit(commit) => release.to_string(),
+        _ => bare.to_string(),
     }
 }
 
-/// The build metadata of a SemVer string, which is the commit the node's
-/// binary was built from, with its optional `.dirty` suffix.
+/// The commit and the dirty flag a full version string names, under the
+/// owner's scheme `X.Y.Z[-hash][+]`.
 ///
-/// `None` when the string does not parse or carries no metadata, which reads
-/// as "cannot say" and counts as drift rather than agreement.
-pub fn build_metadata(version: &str) -> Option<String> {
-    let parsed = semver::Version::parse(version).ok()?;
-    let metadata = parsed.build.as_str();
-    (!metadata.is_empty()).then(|| metadata.to_string())
-}
-
-/// The commit and the dirty flag the build metadata names.
-///
-/// [`m6_core::build_info`] writes the commit and appends `.dirty` when the tree
-/// had uncommitted changes, so `abc123def456.dirty` is a different build from
-/// `abc123def456`: same source, different bytes. The commit is the metadata
-/// before the `.dirty`, and any other metadata is kept whole as the commit so
-/// nothing is silently dropped.
+/// [`m6_core::build_info`] writes the twelve-character commit after a dash and
+/// appends a `+` when the tree had uncommitted changes, so
+/// `1.16.0-abc123def456+` is a different build from `1.16.0-abc123def456`:
+/// same source, different bytes. A dirty tree on main names no commit and
+/// reads `X.Y.Z+`, which returns `("unknown", true)` so the dirty flag
+/// survives. `None` when the string names neither a commit nor a dirty marker,
+/// which reads as "cannot say" and counts as drift rather than agreement.
 pub fn commit_and_dirty(version: &str) -> Option<(String, bool)> {
-    let metadata = build_metadata(version)?;
-    Some(match metadata.split_once('.') {
-        Some((commit, "dirty")) => (commit.to_string(), true),
-        _ => (metadata, false),
-    })
+    let dirty = version.ends_with('+');
+    let bare = version.strip_suffix('+').unwrap_or(version);
+    match bare.rsplit_once('-') {
+        Some((_, commit)) if is_commit(commit) => Some((commit.to_string(), dirty)),
+        _ => dirty.then(|| ("unknown".to_string(), true)),
+    }
 }
 
-/// The commit a node's binary was built from: the build metadata of its
-/// version, without the `.dirty` suffix. `None` on a node whose version carries
-/// none, which counts as drift rather than agreement for the same reason a
-/// missing version does.
+/// The commit a node's binary was built from: the hash after the dash in its
+/// version. `None` on a node whose version carries none, which counts as drift
+/// rather than agreement for the same reason a missing version does.
 pub fn commit(n: &NodeDigest) -> Option<String> {
     n.version
         .as_deref()
@@ -1075,8 +1070,8 @@ pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
             // Empty rather than absent on a node older than the field, so each
             // part is reported as unknown instead of as an empty string. The
             // three are taken separately on purpose: a node can legitimately
-            // know its release and not its commit, because the build metadata
-            // is absent on a build made without git.
+            // know its release and not its commit, because the commit is
+            // absent on a build made without git.
             let empty_to_none = |s: &String| {
                 if s.is_empty() {
                     None
@@ -1428,9 +1423,9 @@ pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
     // one, and reporting it as uniform is the failure mode this whole change
     // exists to remove.
     //
-    // Build metadata is excluded from this comparison. SemVer 2.0.0 gives it no
-    // precedence, so two nodes on one tag with different commits are one release
-    // and the check below reports the difference.
+    // The commit is excluded from this comparison. Two nodes on one tag with
+    // different commits are one release, and the check below reports the
+    // difference.
     // uptime_s is set exactly when the metrics document was built, so it is
     // the marker for "this node answered" without needing a second flag that
     // could disagree with it.
@@ -1469,8 +1464,8 @@ pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
         // byte-reproducible. That is not a hypothetical and it is not rare. It
         // happened on 2026-09-20 with two byte builds of one tag, it was
         // invisible to every reading an operator had, and it took `md5sum` on
-        // four machines to find. The build metadata in the version string is
-        // what makes this check possible without that file read.
+        // four machines to find. The commit in the version string is what
+        // makes this check possible without that file read.
         //
         // The dirty flag is part of the compared pair. A tree built with
         // uncommitted changes is a different binary from a clean build of the
@@ -1492,8 +1487,8 @@ pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
                 .iter()
                 .map(|n| {
                     // Twelve characters, which is the commit an operator
-                    // reading their own notes is looking at. The full build
-                    // metadata is in the JSON digest for anything that wants to
+                    // reading their own notes is looking at. The full version
+                    // string is in the JSON digest for anything that wants to
                     // compare exactly.
                     let (c, dirty) = build_id(n).unwrap_or_else(|| ("unknown".to_string(), false));
                     let short: String = c.chars().take(12).collect();
@@ -1511,7 +1506,7 @@ pub fn build(readings: &[NodeReading], t: &Thresholds, now: String) -> Digest {
                 text: format!(
                     "build drift across the fleet, all reporting the same version: {detail}. \
                      One release built more than once, so the fleet is running different \
-                     binaries from identical source. The build metadata in the version \
+                     binaries from identical source. The commit in the version \
                      string is what shows this."
                 ),
             });
@@ -1760,7 +1755,7 @@ pub(crate) mod tests {
             node: "origin".into(),
             build: m6_core::monitoring::BuildId {
                 name: "m6-http".into(),
-                version: "1.4.0+0123456789ab".into(),
+                version: "1.4.0-0123456789ab".into(),
             },
             uptime_s: 100,
             pools,
@@ -2071,13 +2066,40 @@ pub(crate) mod tests {
         p
     }
 
-    /// One release tag, with build metadata of the caller's choosing. This is
-    /// the shape the 2026-09-20 drift had: `1.10.0+aaaaaaaaaaaa` and
-    /// `1.10.0+bbbbbbbbbbbb` are one release tag built twice.
+    /// One release tag, with a commit of the caller's choosing. This is the
+    /// shape the 2026-09-20 drift had: `1.10.0-aaaaaaaaaaaa` and
+    /// `1.10.0-bbbbbbbbbbbb` are one release tag built twice.
     fn perf_built(full: &str) -> PerfReport {
         let mut p = perf(plain_host(), vec![]);
         p.build.version = full.into();
         p
+    }
+
+    /// The release and the `(commit, dirty)` pair split the owner's version
+    /// scheme `X.Y.Z[-hash][+]`: the commit is the last dash-separated
+    /// twelve-hex token, and a trailing `+` is the dirty marker.
+    #[test]
+    fn the_release_and_commit_split_the_owners_version_scheme() {
+        assert_eq!(release("1.16.0"), "1.16.0");
+        assert_eq!(release("1.16.0-rc.1"), "1.16.0-rc.1");
+        assert_eq!(release("1.16.0-abc123def456"), "1.16.0");
+        assert_eq!(release("1.16.0-rc.1-abc123def456"), "1.16.0-rc.1");
+        assert_eq!(release("1.16.0-abc123def456+"), "1.16.0");
+        assert_eq!(release("1.16.0+"), "1.16.0");
+        assert_eq!(release("1.16.0-unknown"), "1.16.0");
+        assert_eq!(commit_and_dirty("1.16.0"), None);
+        assert_eq!(
+            commit_and_dirty("1.16.0-abc123def456"),
+            Some(("abc123def456".to_string(), false))
+        );
+        assert_eq!(
+            commit_and_dirty("1.16.0-abc123def456+"),
+            Some(("abc123def456".to_string(), true))
+        );
+        assert_eq!(
+            commit_and_dirty("1.16.0+"),
+            Some(("unknown".to_string(), true))
+        );
     }
 
     /// Two nodes on different releases is a warning, and it names both.
@@ -2106,23 +2128,23 @@ pub(crate) mod tests {
     }
 
     /// **The case this whole change exists for.** Same release tag on every
-    /// node, different build metadata, which is what a fleet looks like when
-    /// one release has been built twice. Rust is not byte-reproducible, so this
-    /// is the ordinary consequence of rebuilding rather than promoting.
+    /// node, different commit, which is what a fleet looks like when one
+    /// release has been built twice. Rust is not byte-reproducible, so this is
+    /// the ordinary consequence of rebuilding rather than promoting.
     ///
-    /// Two hosts can run `1.10.0+aaaaaaaaaaaa` and `1.10.0+bbbbbbbbbbbb` while
+    /// Two hosts can run `1.10.0-aaaaaaaaaaaa` and `1.10.0-bbbbbbbbbbbb` while
     /// every reading an operator has says the fleet agrees on `1.10.0`. The
-    /// commit in the version string's build metadata is what tells them apart.
+    /// commit in the version string is what tells them apart.
     ///
     /// Verified red before being trusted, per the standing rule: on the code
-    /// that compared whole version strings and had no metadata split, the two
+    /// that compared whole version strings and had no commit split, the two
     /// strings differed and this reported version drift instead of build drift.
     #[test]
     fn one_version_across_two_builds_is_reported_as_build_drift() {
         let d = build(
             &[
-                reading("origin", "ok", Some(perf_built("1.10.0+aaaaaaaaaaaa"))),
-                reading("edge-a", "ok", Some(perf_built("1.10.0+bbbbbbbbbbbb"))),
+                reading("origin", "ok", Some(perf_built("1.10.0-aaaaaaaaaaaa"))),
+                reading("edge-a", "ok", Some(perf_built("1.10.0-bbbbbbbbbbbb"))),
             ],
             &Thresholds::default(),
             now(),
@@ -2161,12 +2183,8 @@ pub(crate) mod tests {
     fn a_dirty_build_beside_a_clean_one_is_build_drift_not_version_drift() {
         let d = build(
             &[
-                reading("origin", "ok", Some(perf_built("1.10.0+aaaaaaaaaaaa"))),
-                reading(
-                    "edge-a",
-                    "ok",
-                    Some(perf_built("1.10.0+aaaaaaaaaaaa.dirty")),
-                ),
+                reading("origin", "ok", Some(perf_built("1.10.0-aaaaaaaaaaaa"))),
+                reading("edge-a", "ok", Some(perf_built("1.10.0-aaaaaaaaaaaa+"))),
             ],
             &Thresholds::default(),
             now(),
@@ -2197,16 +2215,15 @@ pub(crate) mod tests {
         );
     }
 
-    /// A node that reports no build metadata counts as drift, not as agreement.
+    /// A node that reports no commit counts as drift, not as agreement.
     /// Two nodes agreeing while a third is silent is an unknown fleet, not a
     /// uniform one, and the version check already takes this position.
     #[test]
     fn a_node_that_cannot_say_its_build_is_drift_not_agreement() {
         let d = build(
             &[
-                reading("origin", "ok", Some(perf_built("1.10.0+aaaaaaaaaaaa"))),
-                // No build metadata: a node older than the field, or a build
-                // made without git.
+                reading("origin", "ok", Some(perf_built("1.10.0-aaaaaaaaaaaa"))),
+                // No commit: a node older than the field, or a release build.
                 reading("edge-a", "ok", Some(perf_built("1.10.0"))),
             ],
             &Thresholds::default(),
@@ -2227,8 +2244,8 @@ pub(crate) mod tests {
     fn version_drift_does_not_also_report_build_drift() {
         let d = build(
             &[
-                reading("origin", "ok", Some(perf_built("1.10.0+aaaaaaaaaaaa"))),
-                reading("edge-a", "ok", Some(perf_built("1.9.0+bbbbbbbbbbbb"))),
+                reading("origin", "ok", Some(perf_built("1.10.0-aaaaaaaaaaaa"))),
+                reading("edge-a", "ok", Some(perf_built("1.9.0-bbbbbbbbbbbb"))),
             ],
             &Thresholds::default(),
             now(),

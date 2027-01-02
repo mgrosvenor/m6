@@ -237,7 +237,7 @@ Table 4 gives the shape, which is JSON.
 | `deploy_in_progress` | boolean, default false | whether a deploy is running now. A restart is expected only when this is true and the previous run wrote a shutdown line |
 | `nodes` | object, keyed by node | one `NodeExpectation` per node the start-up record names |
 | `nodes.<node>.apps` | object, keyed by app | one `AppExpectation` per process on that node |
-| `apps.<app>.version` | string, required | the full SemVer the deploy shipped, build metadata included |
+| `apps.<app>.version` | string, required | the full version string the deploy shipped, commit and dirty marker included |
 | `apps.<app>.config` | object, role to sha256 | the sha256 of every config file the deploy rendered |
 | `apps.<app>.decided` | object, optional | the decided facts the deploy recorded, such as `socket_path`, `bind`, `process_index` or `lock_memory` |
 
@@ -255,7 +255,7 @@ Unknown fields are refused, so a deploy-side typo fails the read.
     "origin": {
       "apps": {
         "m6-http": {
-          "version": "1.16.0+abc123def456",
+          "version": "1.16.0-abc123def456",
           "config": {"config": "<sha256>", "site": "<sha256>"},
           "decided": {"socket_path": "/run/m6/m6-http.sock"}
         }
@@ -398,8 +398,8 @@ Table 7 gives each part of the digest and the input it came from.
 | `status` | `/health`, through `NodeReading::status` |
 | `reported_node` | the `node` field of the `/health` body |
 | `rtt_ms` | the `/health` round trip, connect and TLS included |
-| `version`, `binary` | the metrics document's `build`, the version with the commit as its build metadata |
-| `release`, `commit`, `dirty` | the same version, parsed by the `semver` crate into the release, the build metadata's commit and the `.dirty` flag |
+| `version`, `binary` | the metrics document's `build`, the full version string with the commit after the dash |
+| `release`, `commit`, `dirty` | the same version, split into the release, the twelve-character commit and the trailing `+` dirty marker |
 | `uptime_s`, `host_uptime_s` | the metrics document |
 | `requests_total`, `hit_rate`, the hit and miss percentiles, `backend_errors`, `pools` | the metrics document's `metrics` and `pools` |
 | `load_one`, `cpus`, `memory_used`, `disk_used`, `thermal_max_c` | the metrics document's `host` |
@@ -413,9 +413,9 @@ Table 7 gives each part of the digest and the input it came from.
 
 **Table 7: where each part of the digest comes from.**
 
-Version drift compares the release part of `version`, before the `+`, because SemVer 2.0.0 gives build metadata no precedence.
-Build drift compares the metadata, which is the commit the node's binary was built from.
-Two nodes on one release built from different commits show build drift and no version drift, and a node whose version carries no metadata counts as build drift.
+Version drift compares the release part of `version`, before the commit's dash, because the release alone names which code the nodes run.
+Build drift compares the commit, which is the twelve-character hash the node's binary was built from.
+Two nodes on one release built from different commits show build drift and no version drift, and a node whose version carries no commit counts as build drift.
 
 `Thresholds` carries the limits the build judges against: load per CPU 2.0, memory 0.9, disk 0.8, cache fill 0.8 warning and 0.9 fault, thermal 80 C, certificate expiry 21 days, the tunnel handshake age, and the age of the last 200.
 
@@ -427,7 +427,7 @@ A run that replaced an earlier one also prints `previous: <run id>, shut down <r
 One run with two config files, a clean shutdown and an expected restart before it prints this, with the sha256 values abbreviated to `<sha256>`:
 
 ```text
-  origin   m6-http      ok     1.16.0-rc.1+3a639b7e5f55   started 2026-11-18T02:16:20.858965Z
+  origin   m6-http      ok     1.16.0-rc.1-3a639b7e5f55   started 2026-11-18T02:16:20.858965Z
            run 1794968180857-37684, config config=<sha256> site=<sha256>, 4/4 line(s)
            5 line(s) ingested
            last shutdown "signal" after 32ms
@@ -456,11 +456,11 @@ Table 8 gives every check, the reference it is judged against, and its severity.
 
 | check | reference | severity |
 |---|---|---|
-| the build's metadata contains `.dirty` | the environment, refused anywhere but `dev` | Fault |
+| the version carries a trailing `+` dirty marker | the environment, refused anywhere but `dev` | Fault |
 | the version carries a pre-release | the environment, refused on `prod` | Fault |
-| the version is not SemVer | the version itself, before any rule | Fault |
-| the version differs from the deploy's recorded release, build metadata included | the deploy's record, parsed with `semver` | Fault |
-| the deploy's recorded version is not SemVer | the deploy's record | Fault |
+| the version is not a version | the version itself, before any rule | Fault |
+| the version differs from the deploy's recorded release | the deploy's record | Fault |
+| the deploy's recorded version is not a version | the deploy's record | Fault |
 | a config file's sha256 differs | the deploy's record | Fault |
 | a config role the deploy recorded has no `config_file` line | the deploy's record | Fault |
 | a decided fact differs from the deploy's record, or the record carries no such fact | the deploy's record | Fault |

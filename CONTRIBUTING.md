@@ -140,10 +140,10 @@ Example 1 shows `m6-http`:
 $ m6-http --version
 v1.16.0-rc.1
 $ m6-http --version-full
-m6-http - 1.16.0-rc.1-abc123def456
-m6-core - 1.16.0-rc.1-abc123def456
-m6-log - 1.16.0-rc.1-abc123def456
-m6-platform - 1.16.0-rc.1-abc123def456
+m6-http - 1.16.0-rc.1-<12-hex-commit>
+m6-core - 1.16.0-rc.1-<12-hex-commit>
+m6-log - 1.16.0-rc.1-<12-hex-commit>
+m6-platform - 1.16.0-rc.1-<12-hex-commit>
 ```
 
 **Example 1: the two version forms of a clean m6-http build off main.**
@@ -154,11 +154,11 @@ Example 2 shows `m6-bench`:
 
 ```text
 $ m6-bench --version-full
-m6-bench - 1.16.0-rc.1-abc123def456
-m6-http - 1.16.0-rc.1-abc123def456
-m6-core - 1.16.0-rc.1-abc123def456
-m6-log - 1.16.0-rc.1-abc123def456
-m6-platform - 1.16.0-rc.1-abc123def456
+m6-bench - 1.16.0-rc.1-<12-hex-commit>
+m6-http - 1.16.0-rc.1-<12-hex-commit>
+m6-core - 1.16.0-rc.1-<12-hex-commit>
+m6-log - 1.16.0-rc.1-<12-hex-commit>
+m6-platform - 1.16.0-rc.1-<12-hex-commit>
 ```
 
 **Example 2: a binary whose name differs from its package's name.**
