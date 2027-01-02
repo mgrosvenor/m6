@@ -22,7 +22,9 @@
 //! m6-core. m6-core re-exports them so an app names one crate.
 
 pub use m6_platform::build_identity;
-pub use m6_platform::build_info::{emit, full_lines, linked_from, BuildIdentity};
+pub use m6_platform::build_info::{
+    emit, full_lines, linked_from, parse_version, BuildIdentity, ParsedVersion,
+};
 
 /// This crate's identity, from the constants its build script emitted.
 pub fn identity() -> BuildIdentity {

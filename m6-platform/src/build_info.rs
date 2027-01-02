@@ -29,12 +29,8 @@ pub struct BuildIdentity {
     pub dirty: bool,
     /// Whether HEAD is on the first-parent chain of `origin/main`. A dirty
     /// tree on main prints `X.Y.Z+`, so this is a fact of its own and not
-    /// folded into `release`.
+    /// folded into [`release`](Self::release).
     pub on_main: bool,
-    /// Whether this is a release build: a clean tree whose HEAD is on the
-    /// first-parent chain of `origin/main`. A release carries the bare
-    /// `X.Y.Z` with no suffix.
-    pub release: bool,
 }
 
 impl BuildIdentity {
@@ -45,7 +41,6 @@ impl BuildIdentity {
         commit: &'static str,
         dirty: bool,
         on_main: bool,
-        release: bool,
     ) -> Self {
         Self {
             name,
@@ -53,8 +48,14 @@ impl BuildIdentity {
             commit,
             dirty,
             on_main,
-            release,
         }
+    }
+
+    /// Whether this is a release build: a clean tree whose HEAD is on the
+    /// first-parent chain of `origin/main`. A release carries the bare
+    /// `X.Y.Z` with no suffix.
+    pub fn release(&self) -> bool {
+        !self.dirty && self.on_main
     }
 
     /// The tag form: `v1.16.0` or `v1.16.0-rc.1`.
@@ -76,7 +77,7 @@ impl BuildIdentity {
     /// release line's own, and naming it would misread the build as off main.
     /// A source tarball has no git and reads `X.Y.Z-unknown`.
     pub fn full(&self) -> String {
-        if self.release {
+        if self.release() {
             return self.version.to_string();
         }
         let mut full = String::with_capacity(self.version.len() + self.commit.len() + 2);
@@ -123,7 +124,6 @@ macro_rules! build_identity {
             env!("M6_BUILD_COMMIT"),
             env!("M6_BUILD_DIRTY") == "1",
             env!("M6_BUILD_ON_MAIN") == "1",
-            env!("M6_BUILD_RELEASE") == "1",
         )
     };
 }
@@ -176,6 +176,55 @@ pub fn full_lines(own: BuildIdentity, linked: &[BuildIdentity]) -> Vec<String> {
     lines
 }
 
+/// One full version string parsed under the owner's scheme `X.Y.Z[-hash][+]`.
+///
+/// [`parse_version`] answers this, so every reader of a version string splits
+/// it the same way: the monitor's drift and start-up checks, the version-flag
+/// gate and the examples. See [`BuildIdentity::full`] for how the build rule
+/// writes the string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedVersion {
+    /// The version with the commit and the dirty marker dropped, so
+    /// `1.16.0-rc.1` for `1.16.0-rc.1-aaaaaaaaaaaa` and for the same string
+    /// with a trailing `+`.
+    pub release: String,
+    /// The twelve-character commit the string names, or `unknown` when it
+    /// names one. `None` when it names none: a release's bare `X.Y.Z`, or a
+    /// dirty tree on main's `X.Y.Z+`.
+    pub commit: Option<String>,
+    /// Whether the string ends in `+`, the dirty marker.
+    pub dirty: bool,
+}
+
+/// Parse a full version string under the owner's scheme `X.Y.Z[-hash][+]`.
+///
+/// The commit is the last dash-separated token when it is twelve hexadecimal
+/// characters or `unknown`, and a trailing `+` is the dirty marker. A string
+/// with neither is a release, and the dirty flag is read even when the string
+/// names no commit, so a dirty tree on main's `X.Y.Z+` is told from a clean
+/// release's `X.Y.Z`.
+pub fn parse_version(version: &str) -> ParsedVersion {
+    let dirty = version.ends_with('+');
+    let bare = version.strip_suffix('+').unwrap_or(version);
+    let (release, commit) = match bare.rsplit_once('-') {
+        Some((release, commit)) if is_commit(commit) => {
+            (release.to_string(), Some(commit.to_string()))
+        }
+        _ => (bare.to_string(), None),
+    };
+    ParsedVersion {
+        release,
+        commit,
+        dirty,
+    }
+}
+
+/// Whether a token is a commit the owner's version scheme names: twelve
+/// hexadecimal characters, or `unknown` when the build had no git.
+fn is_commit(token: &str) -> bool {
+    token == "unknown" || (token.len() == 12 && token.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,14 +235,7 @@ mod tests {
         dirty: bool,
         on_main: bool,
     ) -> BuildIdentity {
-        BuildIdentity::new(
-            "m6-http",
-            version,
-            commit,
-            dirty,
-            on_main,
-            !dirty && on_main,
-        )
+        BuildIdentity::new("m6-http", version, commit, dirty, on_main)
     }
 
     /// A release, a clean tree on main, is the bare version with no suffix.
@@ -293,7 +335,7 @@ mod tests {
     /// with no dash and no commit.
     #[test]
     fn a_release_build_is_the_bare_version_with_no_suffix() {
-        let release = BuildIdentity::new("m6-http", "1.21.0", "abc123def456", false, true, true);
+        let release = BuildIdentity::new("m6-http", "1.21.0", "abc123def456", false, true);
         assert_eq!(release.full(), "1.21.0");
         assert_eq!(release.tag(), "v1.21.0");
     }
@@ -312,7 +354,10 @@ mod tests {
         git_in(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
         assert!(on_main(at), "HEAD on origin/main is a release");
-        assert!(is_release(at), "a clean tree on origin/main is a release");
+        assert!(
+            !git_identity(at).1 && on_main(at),
+            "a clean tree on origin/main is a release"
+        );
     }
 
     /// A feature commit that a merge brought into main is an ancestor of
@@ -362,7 +407,10 @@ mod tests {
         git_in(path, &["commit", "-q", "-m", "one"]);
 
         assert!(!on_main(at), "no origin/main means not on main");
-        assert!(!is_release(at), "no origin/main means not a release");
+        assert!(
+            !(!git_identity(at).1 && on_main(at)),
+            "no origin/main means not a release"
+        );
     }
 
     /// A dirty tree is not a release, even when its HEAD is on `origin/main`.
@@ -377,11 +425,14 @@ mod tests {
         git_in(path, &["commit", "-q", "-m", "one"]);
         git_in(path, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
 
-        assert!(is_release(at), "a clean tree on origin/main is a release");
+        assert!(
+            !git_identity(at).1 && on_main(at),
+            "a clean tree on origin/main is a release"
+        );
 
         std::fs::write(path.join("lib.rs"), "fn two() {}\n").expect("write");
         assert!(
-            !is_release(at),
+            !(!git_identity(at).1 && on_main(at)),
             "a modified tracked file is dirty, so the tree is not a release"
         );
     }
@@ -395,9 +446,8 @@ mod tests {
             "abc123def456",
             false,
             false,
-            false,
         );
-        let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false, false, false);
+        let log = BuildIdentity::new("m6-log", "1.16.0-rc.1", "abc123def456", false, false);
         let lines = full_lines(own, &[own, core, log, core]);
         assert_eq!(
             lines,

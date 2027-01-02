@@ -6,13 +6,13 @@
 //
 // Cargo runs a build script once per crate, and `cargo:rustc-env` names a
 // variable for that crate's compilation only. That is why every crate emits its
-// own six constants. A binary that links two m6 crates built from different
+// own five constants. A binary that links two m6 crates built from different
 // commits carries both answers, and `--version-full` shows the difference.
 
 use std::process::{Command, Stdio};
 
-/// Emit this crate's name, version, commit, dirty flag, on-main flag and
-/// release flag for its build.
+/// Emit this crate's name, version, commit, dirty flag and on-main flag for
+/// its build.
 ///
 /// `cargo:rustc-env` writes a variable into the environment rustc sees when it
 /// compiles this crate. `build_identity!` reads them back with `env!`, so a
@@ -28,14 +28,12 @@ pub fn emit() {
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (commit, dirty) = git_identity(&manifest_dir);
     let on_main = on_main(&manifest_dir);
-    let release = !dirty && on_main;
 
     println!("cargo:rustc-env=M6_BUILD_NAME={name}");
     println!("cargo:rustc-env=M6_BUILD_VERSION={version}");
     println!("cargo:rustc-env=M6_BUILD_COMMIT={commit}");
     println!("cargo:rustc-env=M6_BUILD_DIRTY={}", u8::from(dirty));
     println!("cargo:rustc-env=M6_BUILD_ON_MAIN={}", u8::from(on_main));
-    println!("cargo:rustc-env=M6_BUILD_RELEASE={}", u8::from(release));
 
     // The commit and the index are what `rev-parse` and `status` read, so a new
     // commit or a staged change rebuilds the crate that carries the identity.
@@ -104,18 +102,6 @@ fn on_main(dir: &str) -> bool {
     };
     git(dir, &["rev-list", "--first-parent", "refs/remotes/origin/main"])
         .is_some_and(|mainline| mainline.lines().any(|line| line == head))
-}
-
-/// Whether `dir` holds a release: a clean tree whose HEAD is on the
-/// first-parent chain of `origin/main`.
-///
-/// The build script does not call this: it reads `git_identity` and `on_main`
-/// once each and combines them, so the tree is not walked twice. The
-/// git-level decision stays available to the module's tests, which exercise it
-/// directly.
-#[cfg(test)]
-fn is_release(dir: &str) -> bool {
-    !git_identity(dir).1 && on_main(dir)
 }
 
 /// One git command, trimmed, or `None` when git is missing or the command fails.
