@@ -155,13 +155,12 @@
 //! tree the binary was built from had uncommitted changes. A reader answers
 //! "which build was this node running" from the columns. The drift check
 //! compares `release` for version drift and the `(commit, dirty)` pair for
-//! build drift, through [`crate::digest::release`] and
-//! [`crate::digest::commit_and_dirty`], which parse the version with the
-//! `semver` crate.
+//! build drift, through [`m6_core::build_info::parse_version`], which parses
+//! the version string under the owner's scheme `X.Y.Z[-hash][+]`.
 //!
 //! A file written before schema 3 loses its build rows when it is opened. Their
 //! `hash` was the md5 of an executable that no longer exists, and their
-//! `version` carried no build metadata, so neither value is comparable with a
+//! `version` carried no commit, so neither value is comparable with a
 //! build these columns can name. The table is recreated empty. A `health` row
 //! that named a discarded build keeps every figure and loses `build_id`. One
 //! `type=event` line at the migration says both facts.
@@ -292,7 +291,7 @@ CREATE INDEX IF NOT EXISTS health_ok_node_at ON health (node_id, at_ms)
 ///
 /// The table before this held `(binary, version, hash)`. `hash` was the md5 of
 /// the node's executable, a mechanism this release deletes, and `version` was a
-/// bare release such as `1.15.0` with no build metadata. Neither column carries
+/// bare release such as `1.15.0` with no commit. Neither column carries
 /// a fact that names a build in the new shape, so no old row can be carried
 /// across: a row saying `(m6-http, 1.15.0, <md5>)` and a row saying
 /// `(m6-http, 1.16.0-rc.1, abc123def456, 0)` would look like two comparable
@@ -524,10 +523,10 @@ pub struct CrawlSnapshot {
 /// The build one node was running, as the four columns that name it.
 ///
 /// The release and the commit are apart so a reader answers "which build was
-/// this node running" from the row. `release` is the SemVer release without its
-/// build metadata, `commit` is that metadata's commit, and `dirty` is true when
-/// the tree had uncommitted changes. A build with no metadata it can parse has
-/// the release the node reported, the commit `unknown`, and `dirty` false.
+/// this node running" from the row. `release` is the version without its
+/// commit, `commit` is that commit, and `dirty` is true when the tree had
+/// uncommitted changes. A build with no commit it can parse has the release
+/// the node reported, the commit `unknown`, and `dirty` false.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildRef {
     pub binary: String,
@@ -538,21 +537,21 @@ pub struct BuildRef {
 
 /// The build a node's digest names, in the four facts the history stores.
 ///
-/// The version is parsed once, by [`crate::digest::release`] and
-/// [`crate::digest::commit_and_dirty`], so the row carries four facts and no
-/// version string to parse again.
+/// The version is parsed once, by [`m6_core::build_info::parse_version`], so
+/// the row carries four facts and no version string to parse again. A version
+/// that names no commit reads `unknown`, the same as a node too old to report
+/// one.
 fn build_ref(n: &NodeDigest) -> Option<BuildRef> {
     if n.binary.is_none() && n.version.is_none() {
         return None;
     }
     let version = n.version.as_deref().unwrap_or_default();
-    let (commit, dirty) =
-        crate::digest::commit_and_dirty(version).unwrap_or_else(|| ("unknown".to_string(), false));
+    let parsed = m6_core::build_info::parse_version(version);
     Some(BuildRef {
         binary: n.binary.clone().unwrap_or_default(),
-        release: crate::digest::release(version),
-        commit,
-        dirty,
+        release: parsed.release,
+        commit: parsed.commit.unwrap_or_else(|| "unknown".to_string()),
+        dirty: parsed.dirty,
     })
 }
 
@@ -1878,7 +1877,7 @@ pub fn health_page(
                 expired: cache_expired,
                 fill: cache_bytes
                     .zip(cache_limit)
-                    .and_then(|(b, l)| (l > 0).then(|| b as f64 / l as f64)),
+                    .and_then(|(b, l)| (l > 0).then_some(b as f64 / l as f64)),
             });
             let tunnel_probe: Option<String> = r.get(37)?;
             let tunnel = match tunnel_probe {
@@ -2936,7 +2935,7 @@ mod tests {
         s.write(&make(T0, &[reading("a")])).unwrap();
         let mut r = reading("a");
         if let Some(p) = r.perf.as_mut() {
-            p.build.version = "1.4.0+ffffffffffff".into();
+            p.build.version = "1.4.0-ffffffffffff".into();
         }
         s.write(&make(T0 + 30_000, &[r])).unwrap();
         assert_eq!(count(&s, "build"), 2);
@@ -2981,7 +2980,7 @@ mod tests {
         s.write(&make(T0, &[reading("a")])).unwrap();
         let mut r = reading("a");
         if let Some(p) = r.perf.as_mut() {
-            p.build.version = "1.4.0+0123456789ab.dirty".into();
+            p.build.version = "1.4.0-0123456789ab+".into();
         }
         s.write(&make(T0 + 30_000, &[r])).unwrap();
         assert_eq!(count(&s, "build"), 2);

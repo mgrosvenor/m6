@@ -54,7 +54,7 @@ Optional flags:
 ```
 
 `--version` prints the tag, so a deploy can compare it with the tag it installed.
-`--version-full` gives each crate's full SemVer string with its own commit and dirty flag, which is what shows a mixed build.
+`--version-full` gives each crate's full version string with its own commit and dirty marker, which is what shows a mixed build.
 
 m6-http logs one structured JSON line per event to stdout, or journald's native socket under systemd.
 
@@ -538,7 +538,7 @@ With `[server] reuse_port`, each process writes its own metrics line to the jour
 
 Each line is one JSON object with `type`, `target` and `fields`.
 `fields.perf` holds the whole metrics document from `perf_document` in `m6-http/src/health.rs`, and `fields.traffic` holds the traffic document from `build_report` in the same file.
-The metrics document holds the request, cache and latency figures, the pool and TLS state, the build as `build.version` (the full SemVer string with its commit), and the host's figures.
+The metrics document holds the request, cache and latency figures, the pool and TLS state, the build as `build.version` (the full version string with its commit), and the host's figures.
 It adds a top-level `cache` object with the memory and eviction figures, and a `registration` object with the role and counter.
 The `cache` object carries `bytes`, `limit`, `entries`, `disk_bytes`, `evictions`, `disk_full` and `expired`, so m6-monitor reads fill, entries and any eviction from one place.
 The `registration` object reports the source's `counter` and `registered` list, or a cache node's `counter`, `origin` and `origin_down`.

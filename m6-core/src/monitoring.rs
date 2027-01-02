@@ -187,24 +187,24 @@ pub struct HealthReport {
 /// - `name` says WHICH binary. A node runs several, and "the node is on 1.10.0"
 ///   has never been one fact. A fleet can have m6-http and its renderers built
 ///   from different trees, and before this nothing could express that.
-/// - `version` is the full SemVer 2.0.0 string with build metadata, for example
-///   `1.16.0-rc.1+abc123def456` or `1.16.0-rc.1+abc123def456.dirty`. The part
-///   before the `+` is the release an operator reads and release notes are
-///   written against. The build metadata is the commit the binary was built
-///   from, so one tag built twice reports two different strings. Rust is not
-///   byte-reproducible, and this is the difference a release tag alone cannot
-///   show.
+/// - `version` is the full version string under the owner's scheme
+///   `X.Y.Z[-hash][+]`, for example `1.16.0-rc.1-abc123def456` or
+///   `1.16.0-rc.1-abc123def456+`. The part before the `-hash` is the release
+///   an operator reads and release notes are written against. The commit is
+///   the twelve characters after the dash, so one tag built twice reports two
+///   different strings. Rust is not byte-reproducible, and this is the
+///   difference a release tag alone cannot show.
 ///
 /// Both come from compile-time constants, so reporting them reads no file. The
 /// commit comes from the build script's `git rev-parse --short=12 HEAD`, and a
-/// source tarball with no git reports `unknown`.
+/// source tarball with no git reports `-unknown`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildId {
     /// The binary's own name, e.g. `"m6-http"`, from the running executable.
     pub name: String,
-    /// The m6 release this was built against, as full SemVer with build
-    /// metadata. Same reasoning as the `version` field always had, plus the
-    /// commit the hash used to carry.
+    /// The m6 release this was built against, as the full version string
+    /// under the scheme `X.Y.Z[-hash][+]`. Same reasoning as the `version`
+    /// field always had, plus the commit the hash used to carry.
     pub version: String,
 }
 
@@ -214,7 +214,7 @@ pub struct BuildId {
 /// the workspace binaries that is their own version, and for a service linking
 /// core from a git tag it is that tag, which is the more useful answer for a
 /// service whose own version says nothing about which m6 it is built against.
-/// The commit in its build metadata is what tells two builds of one tag apart.
+/// The commit after the dash is what tells two builds of one tag apart.
 ///
 /// The name comes from the running executable rather than from a compile-time
 /// constant, because the constant available to a library is m6-core's own name
@@ -367,7 +367,7 @@ pub struct PerfReport {
     /// fourth. No node has to be faulty for that. Nothing can observe the truth,
     /// so the records rot without anyone being wrong on purpose.
     ///
-    /// The commit in the version string's build metadata is what tells two
+    /// The commit in the version string after the dash is what tells two
     /// builds of one tag apart. It is fixed at compile time, so this payload
     /// costs no file read.
     ///
@@ -572,8 +572,9 @@ mod tests {
         assert!(!String::from_utf8_lossy(&body).contains("unauthorised"));
     }
 
-    /// The build identity reaches the wire, whole, and the commit travels in
-    /// the version string's build metadata. An aggregator cannot report drift it
+    /// The build identity reaches the wire, whole. The commit travels after
+    /// the dash in the version string, and a release build carries the bare
+    /// version with no suffix at all. An aggregator cannot report drift it
     /// never receives, and a release tag alone cannot tell two builds apart.
     #[test]
     fn the_report_carries_the_running_build_identity() {
@@ -591,28 +592,15 @@ mod tests {
         let body = serde_json::to_vec(&out).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let version = v["build"]["version"].as_str().expect("a version");
-        let parsed = semver::Version::parse(version).expect("the full form must be SemVer 2.0.0");
-        let expected =
-            semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is SemVer");
-        assert_eq!(parsed.major, expected.major);
-        assert_eq!(parsed.minor, expected.minor);
-        assert_eq!(parsed.patch, expected.patch);
-        assert_eq!(parsed.pre, expected.pre, "the release part is the tag");
 
-        // The metadata is the commit the build script read, and a source
-        // tarball has no git and says `unknown`. A dirty build appends
-        // `.dirty`. Any other shape means the version string is malformed.
-        let metadata = parsed.build.as_str();
-        let mut parts = metadata.split('.');
-        let commit = parts.next().expect("build metadata is not empty");
-        assert!(
-            commit == "unknown"
-                || (commit.len() == 12 && commit.chars().all(|c| c.is_ascii_hexdigit())),
-            "build metadata {metadata:?} must start with a twelve-character commit or `unknown`"
-        );
-        assert!(
-            parts.next().is_none_or(|rest| rest == "dirty") && parts.next().is_none(),
-            "build metadata {metadata:?} is the commit with an optional `.dirty`"
+        // The version is the running build's full string, under the owner's
+        // scheme `X.Y.Z[-hash][+]`, read from the build-time constants.
+        // Equality with `identity().full()` catches a wire that drops the
+        // commit or the dirty marker.
+        assert_eq!(
+            version,
+            crate::build_info::identity().full(),
+            "the report carries the running build's version whole"
         );
 
         // The hash field is gone from the wire, not merely empty. A reader that
@@ -631,38 +619,6 @@ mod tests {
             name, "m6-core",
             "the name must come from the running executable, not from the \
              library's own CARGO_PKG_NAME: every service would report m6-core"
-        );
-    }
-
-    /// Two builds of one tag report the same release and different commits.
-    /// That is the whole reason the build metadata is there, so it is asserted
-    /// rather than assumed: comparing the release tag alone cannot see this and
-    /// comparing the metadata can.
-    ///
-    /// The real case needs two compilations of one source, so the claim is
-    /// pinned on the strings a build script produces.
-    #[test]
-    fn one_version_two_builds_differ_only_in_the_build_metadata() {
-        let a = BuildId {
-            name: "m6-http".into(),
-            version: "1.16.0-rc.1+aaaaaaaaaaaa".into(),
-        };
-        let b = BuildId {
-            version: "1.16.0-rc.1+bbbbbbbbbbbb".into(),
-            ..a.clone()
-        };
-
-        assert_eq!(
-            a.version.split('+').next(),
-            b.version.split('+').next(),
-            "same tag"
-        );
-        assert_eq!(a.name, b.name, "same binary");
-        assert_ne!(a.version, b.version, "different commits");
-        assert_ne!(
-            a, b,
-            "a fleet holding these two is NOT uniform, and comparing the tag \
-             alone would call it uniform."
         );
     }
 

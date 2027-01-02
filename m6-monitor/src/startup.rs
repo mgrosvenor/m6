@@ -88,8 +88,9 @@ pub struct NodeExpectation {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppExpectation {
-    /// The release the deploy shipped, as the full SemVer string with its
-    /// build metadata. A tag form has no commit, so it cannot say which build.
+    /// The release the deploy shipped, as the full version string under the
+    /// owner's scheme `X.Y.Z[-hash][+]`. A bare tag has no commit, so it
+    /// cannot say which build.
     pub version: String,
     /// Config file role to the sha256 of the rendered file.
     #[serde(default)]
@@ -188,7 +189,7 @@ pub struct RunDigest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process_index: Option<u64>,
     pub run_id: String,
-    /// The full SemVer string, build metadata included.
+    /// The full version string, commit and dirty marker included.
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
@@ -430,7 +431,7 @@ fn run_findings(run: &StartupView, facts: &Facts, environment: Option<&str>) -> 
                 ),
             );
         }
-        let version = check_version(run, environment, &mut push);
+        let version_ok = check_version(run, environment, &mut push);
         if matches!(facts.expected_state, ExpectedState::Loaded) {
             match expectation_for(&facts.expectations, run) {
                 Lookup::NodeMissing => push(
@@ -448,7 +449,7 @@ fn run_findings(run: &StartupView, facts: &Facts, environment: Option<&str>) -> 
                     ),
                 ),
                 Lookup::Found(expected) => {
-                    check_expected(run, expected, version.as_ref(), &mut push);
+                    check_expected(run, expected, version_ok, &mut push);
                 }
             }
         }
@@ -459,35 +460,30 @@ fn run_findings(run: &StartupView, facts: &Facts, environment: Option<&str>) -> 
 }
 
 /// Parse the record's version and apply the two rules that depend on the
-/// environment. Returns the parsed version for the comparison that follows.
+/// environment. Returns whether the version is well-formed, so the comparison
+/// against the deploy's record only runs on a version it can judge.
 fn check_version(
     run: &StartupView,
     environment: Option<&str>,
     push: &mut impl FnMut(Level, String),
-) -> Option<Version> {
-    let version = match Version::parse(&run.version) {
-        Ok(version) => Some(version),
+) -> bool {
+    let release = m6_core::build_info::parse_version(&run.version).release;
+    let parsed = match Version::parse(&release) {
+        Ok(version) => version,
         Err(e) => {
             push(
                 Level::Fault,
                 format!(
-                    "the record's version {:?} is not valid SemVer, so no rule about it can be applied: {e}",
+                    "the record's version {:?} is not a version, so no rule about it can be applied: {e}",
                     run.version
                 ),
             );
-            None
+            return false;
         }
     };
-    let version = version?;
     let is_dev = environment.is_some_and(|e| e.eq_ignore_ascii_case("dev"));
     let is_prod = environment.is_some_and(|e| e.eq_ignore_ascii_case("prod"));
-    if !is_dev
-        && version
-            .build
-            .as_str()
-            .split('.')
-            .any(|part| part.eq_ignore_ascii_case("dirty"))
-    {
+    if !is_dev && run.version.ends_with('+') {
         push(
             Level::Fault,
             format!(
@@ -496,13 +492,13 @@ fn check_version(
             ),
         );
     }
-    if is_prod && !version.pre.is_empty() {
+    if is_prod && !parsed.pre.is_empty() {
         push(
             Level::Fault,
             format!("a pre-release ({}) is refused on prod", run.version),
         );
     }
-    Some(version)
+    true
 }
 
 /// The comparison against the deploy's expected values for this app on this
@@ -510,27 +506,25 @@ fn check_version(
 fn check_expected(
     run: &StartupView,
     expected: &AppExpectation,
-    version: Option<&Version>,
+    version_ok: bool,
     push: &mut impl FnMut(Level, String),
 ) {
-    match Version::parse(&expected.version) {
-        Ok(want) => {
-            if let Some(got) = version {
-                if got != &want {
-                    push(
-                        Level::Fault,
-                        format!(
-                            "version {} differs from the release the deploy recorded for node {:?}, {}",
-                            run.version, run.node, expected.version
-                        ),
-                    );
-                }
+    match Version::parse(&m6_core::build_info::parse_version(&expected.version).release) {
+        Ok(_) => {
+            if version_ok && run.version != expected.version {
+                push(
+                    Level::Fault,
+                    format!(
+                        "version {} differs from the release the deploy recorded for node {:?}, {}",
+                        run.version, run.node, expected.version
+                    ),
+                );
             }
         }
         Err(e) => push(
             Level::Fault,
             format!(
-                "the deploy's recorded version {:?} is not valid SemVer, so the version cannot be compared: {e}",
+                "the deploy's recorded version {:?} is not a version, so the version cannot be compared: {e}",
                 expected.version
             ),
         ),
@@ -1039,10 +1033,10 @@ mod tests {
     #[test]
     fn a_clean_run_produces_no_findings() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456", "aa11");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456", "aa11"),
         );
         let found = findings_of(&facts);
         assert!(
@@ -1055,10 +1049,10 @@ mod tests {
     #[test]
     fn a_dirty_build_outside_dev_is_a_fault() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123.dirty", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456+", "aa11");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123.dirty", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456+", "aa11"),
         );
         let found = findings_of(&facts);
         assert!(
@@ -1074,10 +1068,10 @@ mod tests {
     #[test]
     fn a_dirty_build_is_allowed_on_dev() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123.dirty", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456+", "aa11");
         let mut facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123.dirty", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456+", "aa11"),
         );
         facts.environment = Some("dev".to_string());
         facts.expectations.environment = Some("dev".to_string());
@@ -1092,10 +1086,10 @@ mod tests {
     #[test]
     fn a_pre_release_on_prod_is_a_fault() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0-rc.1+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-rc.1-abc123def456", "aa11");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0-rc.1+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-rc.1-abc123def456", "aa11"),
         );
         let found = findings_of(&facts);
         assert!(
@@ -1110,10 +1104,10 @@ mod tests {
     #[test]
     fn a_version_that_differs_from_the_deploy_is_a_fault() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456", "aa11");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+def456", "aa11"),
+            expectations("m6-http", "1.16.0-def456def456", "aa11"),
         );
         let found = findings_of(&facts);
         let f = found
@@ -1125,17 +1119,17 @@ mod tests {
             .unwrap_or_else(|| panic!("a version mismatch is a fault:\n{}", texts(&found)));
         assert_eq!(f.level, Level::Fault);
         assert_eq!(f.node, "origin");
-        assert!(f.text.contains("1.16.0+abc123") && f.text.contains("1.16.0+def456"));
+        assert!(f.text.contains("1.16.0-abc123def456") && f.text.contains("1.16.0-def456def456"));
         assert!(f.text.contains("run "), "the finding names the run id");
     }
 
     #[test]
     fn a_stale_config_sha_is_a_fault() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456", "aa11");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "bb22"),
+            expectations("m6-http", "1.16.0-abc123def456", "bb22"),
         );
         let found = findings_of(&facts);
         let f = found
@@ -1149,8 +1143,8 @@ mod tests {
     #[test]
     fn a_decided_fact_that_differs_from_the_deploy_is_a_fault() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123", "aa11");
-        let mut expected = expectations("m6-http", "1.16.0+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456", "aa11");
+        let mut expected = expectations("m6-http", "1.16.0-abc123def456", "aa11");
         expected
             .nodes
             .get_mut("origin")
@@ -1181,7 +1175,7 @@ mod tests {
             &mut latest,
             &id,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
@@ -1189,7 +1183,7 @@ mod tests {
         );
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456", "aa11"),
         );
         let found = findings_of(&facts);
         let f = found
@@ -1211,12 +1205,12 @@ mod tests {
             1,
             "identity",
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
         )));
-        shutdown(&mut latest, &id, "m6-http", "1.16.0+abc123", "signal");
+        shutdown(&mut latest, &id, "m6-http", "1.16.0-abc123def456", "signal");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456", "aa11"),
         );
         let found = findings_of(&facts);
         let f = found
@@ -1235,19 +1229,25 @@ mod tests {
             &mut latest,
             &first,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
             4,
         );
-        shutdown(&mut latest, &first, "m6-http", "1.16.0+abc123", "signal");
+        shutdown(
+            &mut latest,
+            &first,
+            "m6-http",
+            "1.16.0-abc123def456",
+            "signal",
+        );
         let second = run_id(&latest, 60_000);
         record(
             &mut latest,
             &second,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
@@ -1255,7 +1255,7 @@ mod tests {
         );
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456", "aa11"),
         );
         let found = findings_of(&facts);
         let f = found
@@ -1284,7 +1284,7 @@ mod tests {
             &mut latest,
             &first,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
@@ -1296,7 +1296,7 @@ mod tests {
             &mut latest,
             &second,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
@@ -1304,7 +1304,7 @@ mod tests {
         );
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456", "aa11"),
         );
         let found = findings_of(&facts);
         let f = found
@@ -1328,25 +1328,31 @@ mod tests {
             &mut latest,
             &first,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
             4,
         );
-        shutdown(&mut latest, &first, "m6-http", "1.16.0+abc123", "signal");
+        shutdown(
+            &mut latest,
+            &first,
+            "m6-http",
+            "1.16.0-abc123def456",
+            "signal",
+        );
         let second = run_id(&latest, 60_000);
         record(
             &mut latest,
             &second,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
             4,
         );
-        let mut expected = expectations("m6-http", "1.16.0+abc123", "aa11");
+        let mut expected = expectations("m6-http", "1.16.0-abc123def456", "aa11");
         expected.deploy_in_progress = true;
         let facts = facts(&mut latest, expected);
         let found = findings_of(&facts);
@@ -1369,27 +1375,33 @@ mod tests {
                 &mut latest,
                 &first,
                 "m6-http",
-                "1.16.0+abc123",
+                "1.16.0-abc123def456",
                 &[("config", "aa11")],
                 Some(host("6.11.0-1", 8_000_000_000)),
                 serde_json::json!({}),
                 4,
             );
             if shut_down {
-                shutdown(&mut latest, &first, "m6-http", "1.16.0+abc123", "signal");
+                shutdown(
+                    &mut latest,
+                    &first,
+                    "m6-http",
+                    "1.16.0-abc123def456",
+                    "signal",
+                );
             }
             let second = run_id(&latest, 60_000);
             record(
                 &mut latest,
                 &second,
                 "m6-http",
-                "1.16.0+abc123",
+                "1.16.0-abc123def456",
                 &[("config", "aa11")],
                 Some(host("6.11.0-1", 8_000_000_000)),
                 serde_json::json!({}),
                 4,
             );
-            let mut expected = expectations("m6-http", "1.16.0+abc123", "aa11");
+            let mut expected = expectations("m6-http", "1.16.0-abc123def456", "aa11");
             expected.deploy_in_progress = deploying;
             let facts = facts(&mut latest, expected);
             let mut digest = empty_digest();
@@ -1439,7 +1451,7 @@ mod tests {
             &mut latest,
             &id,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
@@ -1450,12 +1462,12 @@ mod tests {
             1,
             "identity",
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
         )));
-        shutdown(&mut latest, &id, "m6-http", "1.16.0+abc123", "signal");
+        shutdown(&mut latest, &id, "m6-http", "1.16.0-abc123def456", "signal");
         let facts = facts(
             &mut latest,
-            expectations("m6-http", "1.16.0+abc123", "aa11"),
+            expectations("m6-http", "1.16.0-abc123def456", "aa11"),
         );
         let mut digest = empty_digest();
         judge(&mut digest, &facts);
@@ -1476,7 +1488,7 @@ mod tests {
             &mut latest,
             &id,
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
             &[("config", "aa11")],
             Some(host("6.11.0-1", 8_000_000_000)),
             serde_json::json!({}),
@@ -1484,14 +1496,14 @@ mod tests {
         );
         let other = run_id(&latest, 2_000);
         record_other_node(&mut latest, &other, "edge-a", "6.8.0-2", 8_000_000_000);
-        let mut expected = expectations("m6-http", "1.16.0+abc123", "aa11");
+        let mut expected = expectations("m6-http", "1.16.0-abc123def456", "aa11");
         expected.nodes.insert(
             "edge-a".to_string(),
             NodeExpectation {
                 apps: BTreeMap::from([(
                     "m6-http".to_string(),
                     AppExpectation {
-                        version: "1.16.0+abc123".to_string(),
+                        version: "1.16.0-abc123def456".to_string(),
                         config: BTreeMap::from([("config".to_string(), "aa11".to_string())]),
                         decided: BTreeMap::new(),
                     },
@@ -1523,7 +1535,7 @@ mod tests {
     /// hostname and kernel.
     fn record_other_node(latest: &mut Latest, run_id: &str, node: &str, kernel: &str, memory: u64) {
         let app = "m6-http";
-        let version = "1.16.0+abc123";
+        let version = "1.16.0-abc123def456";
         let mut host = host(kernel, memory);
         host["hostname"] = serde_json::json!({"known": node});
         let identity = startup_line(run_id, 1, "identity", app, version);
@@ -1544,7 +1556,7 @@ mod tests {
     #[test]
     fn a_missing_expectation_file_is_a_warning_not_a_fault() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456", "aa11");
         let mut facts = facts(&mut latest, Expectations::default());
         facts.expected_state = ExpectedState::Missing;
         facts.expected_path = Some("/run/m6/expected.json".to_string());
@@ -1560,17 +1572,17 @@ mod tests {
     #[test]
     fn the_digest_carries_each_runs_version_start_and_config_sha() {
         let mut latest = Latest::new();
-        clean(&mut latest, "m6-http", "1.16.0+abc123", "aa11");
+        clean(&mut latest, "m6-http", "1.16.0-abc123def456", "aa11");
         let mut digest = empty_digest();
         judge(
             &mut digest,
             &facts(
                 &mut latest,
-                expectations("m6-http", "1.16.0+abc123", "aa11"),
+                expectations("m6-http", "1.16.0-abc123def456", "aa11"),
             ),
         );
         let run = digest.startup.runs.first().expect("one run");
-        assert_eq!(run.version, "1.16.0+abc123");
+        assert_eq!(run.version, "1.16.0-abc123def456");
         assert_eq!(run.started_at, "2026-11-18T02:16:20.858965Z");
         assert_eq!(run.config.get("config").map(String::as_str), Some("aa11"));
         assert_eq!(run.state, "complete");
@@ -1601,7 +1613,7 @@ mod tests {
 
         std::fs::write(
             &path,
-            r#"{"environment": "prod", "nodes": {"origin": {"apps": {"m6-http": {"version": "1.16.0+abc"}}}}}"#,
+            r#"{"environment": "prod", "nodes": {"origin": {"apps": {"m6-http": {"version": "1.16.0-abc123def456"}}}}}"#,
         )
         .unwrap();
         let (expected, state) = load(Some(&path));
@@ -1609,7 +1621,7 @@ mod tests {
         assert_eq!(expected.environment.as_deref(), Some("prod"));
         assert_eq!(
             expected.nodes["origin"].apps["m6-http"].version,
-            "1.16.0+abc"
+            "1.16.0-abc123def456"
         );
 
         let (_, state) = load(None);
@@ -1626,7 +1638,7 @@ mod tests {
             4,
             "config_file",
             "m6-http",
-            "1.16.0+abc123",
+            "1.16.0-abc123def456",
         )));
         assert_eq!(latest.startup.cut, 1);
         assert!(latest.startup.views(m6_core::platform::now()).is_empty());

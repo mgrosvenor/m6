@@ -1443,7 +1443,7 @@ Then confirm which build each m6 binary is, on the server:
 ```
 
 `--version` prints the tag the binary was built from, such as `v1.16.0-rc.1`.
-`--version-full` prints one line per m6 crate the binary links, each with its commit, and `.dirty` for a tree with uncommitted changes.
+`--version-full` prints one line per m6 crate the binary links, each with its commit, and `+` for a tree with uncommitted changes.
 [`CONTRIBUTING.md`](../CONTRIBUTING.md) §4.2 gives both forms.
 
 ### 7.7. Logs

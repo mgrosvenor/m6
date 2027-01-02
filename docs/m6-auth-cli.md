@@ -56,7 +56,7 @@ Arguments are positional and are read from the left, so the name comes before th
 `user add --role admin` creates a user called `--role`.
 
 `--version` or `-V` anywhere in the arguments prints the tag form, `v1.16.0-rc.1`, and exits 0, before the config file is read.
-`--version-full` prints one `<crate> - <full SemVer>` line per m6 crate in the binary, starting with `m6-auth-cli`, and exits 0 at the same point.
+`--version-full` prints one `<crate> - <full version>` line per m6 crate in the binary, starting with `m6-auth-cli`, and exits 0 at the same point.
 A call with fewer than three arguments after the program name prints the usage block to stderr and exits 2.
 An unknown entity or command also exits 2, after the config file is read and the database is opened.
 

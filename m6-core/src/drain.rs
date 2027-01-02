@@ -6,7 +6,7 @@
 //! yet read unanswered, which is the defect issue #338 measured: 57 failures in
 //! 150 loaded runs of the m6-html shutdown test.
 //!
-//! [`Drain`](crate::drain::Drain) is the count and the deadline in one place,
+//! [`Drain`] is the count and the deadline in one place,
 //! so the four services whose loops share [`crate::h1::ServerConn`] make the
 //! same decision with the same code. A loop calls
 //! [`Drain::begin`](crate::drain::Drain::begin) at the accept and

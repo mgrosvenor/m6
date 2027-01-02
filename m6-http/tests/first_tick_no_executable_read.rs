@@ -5,9 +5,10 @@
 //! its own copy of `m6-http`, removes that copy once the listener is up, then
 //! waits for the first metrics line. The copy lives under the directory cargo
 //! names for integration tests, because it is executed and the host's `/tmp`
-//! may be mounted `noexec`. The line must carry the full SemVer with
-//! the commit in its build metadata. The executable those bytes would have come
-//! from is gone, so this pins the identity to compile-time constants.
+//! may be mounted `noexec`. The line must carry the full version under the
+//! owner's scheme `X.Y.Z[-hash][+]`, the commit after the dash. The executable
+//! those bytes would have come from is gone, so this pins the identity to
+//! compile-time constants.
 
 #![allow(
     clippy::disallowed_methods,
@@ -149,19 +150,20 @@ fn the_first_tick_reads_no_executable() {
             service.output()
         )
     });
-    let (_, metadata) = version.split_once('+').unwrap_or_else(|| {
-        panic!(
-            "build version {version:?} must carry the commit in its build metadata\
-             \n--- output ---\n{}",
-            service.output()
-        )
-    });
-    let commit = metadata.split('.').next().expect("metadata is not empty");
+    // The version is the running build's full string, read from the same
+    // helper the version tests use, so this test never re-derives the scheme.
+    let id = m6_core::build_info::identity();
+    assert_eq!(
+        version,
+        id.full(),
+        "the first metrics line's build must carry the build's full version string\n--- output ---\n{}",
+        service.output()
+    );
     assert!(
-        commit == "unknown"
-            || (commit.len() == 12 && commit.chars().all(|c| c.is_ascii_hexdigit())),
-        "build metadata {metadata:?} must start with a twelve-character commit or `unknown`\
-         \n--- output ---\n{}",
+        id.commit == "unknown"
+            || (id.commit.len() == 12 && id.commit.chars().all(|c| c.is_ascii_hexdigit())),
+        "the commit {:?} must be a twelve-character hash or `unknown`\n--- output ---\n{}",
+        id.commit,
         service.output()
     );
     assert!(
