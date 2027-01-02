@@ -13,6 +13,7 @@ The heading is the version, and a number would break the pattern `tag.sh` and CI
 
 The released versions, newest first:
 
+- [1.22.0, 2027-01-02](#1220-2027-01-02)
 - [1.21.0, 2026-12-16](#1210-2026-12-16)
 - [1.21.0-rc.1, 2026-12-14](#1210-rc1-2026-12-14)
 - [1.20.1, 2026-12-07](#1201-2026-12-07)
@@ -46,6 +47,33 @@ The released versions, newest first:
 - [1.1.0, 2026-09-15](#110-2026-09-15)
 - [1.0.0, 2026-09-14](#100-2026-09-14)
 - [0.2.0 and earlier, 2026-03-15 and before](#020-and-earlier-2026-03-15-and-before)
+
+## 1.22.0, 2027-01-02
+
+**A release build prints its bare version, and any other build says where it came from.**
+
+### Migration
+
+- **`--version-full` and the build identity use a new shape: `X.Y.Z[-<12-hex commit>][+]`.**
+  A release build, a clean tree on `origin/main`'s first-parent line, prints the bare `X.Y.Z`. A committed build off that line adds `-<commit>`, and a dirty tree adds a trailing `+`.
+  The old shape was `X.Y.Z+<commit>[.dirty]`. Anything that parses the version string, such as a deploy check or a monitor, must read the new shape. m6-monitor and the examples already do.
+
+### Changed
+
+- **One version parser in m6-platform** (`parse_version`) returns the release, the commit and the dirty mark. m6-monitor's digest, history and startup checks, the version-flag tests and the four examples use it.
+- **`BuildIdentity::release()` is a method, `!dirty && on_main`.** The `M6_BUILD_RELEASE` build variable is gone.
+- **The release `.deb` job checks out full history** (`fetch-depth: 0`), so `refs/remotes/origin/main` exists, and it fails unless the packaged m6-http prints the bare version for a final tag, or `X.Y.Z-rc.N-<commit>` for an RC tag.
+
+### Fixed
+
+- **`the_native_journal_write` polls for its probe under a deadline.** It read the journal once, straight after the write, and lost the race with journald under the sanitisers.
+- **`CONTRIBUTING.md` examples name a placeholder commit**, so the commit-hash check passes.
+
+### Verified
+
+- The whole workspace on x86 Linux (the build host) at commit `0b30a196`: fmt, clippy `-D warnings`, docs `-D warnings`, the commit-hash check, every binary built, `cargo test --workspace`: each exit 0. The full CI set passed on the pull request, the sanitisers included.
+- A shallow checkout of a tagged commit prints `1.21.0-bba953e65849`, a full-history one prints `1.21.0`: the reason for `fetch-depth: 0`.
+- No request-path code changed, so no perf measurement was taken.
 
 ## 1.21.0, 2026-12-16
 
