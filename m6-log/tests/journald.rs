@@ -11,7 +11,7 @@
 
 #![allow(
     clippy::disallowed_methods,
-    reason = "test code: the wait polls its own datagram socket under one deadline"
+    reason = "test code: the waits poll the datagram socket and journalctl under deadlines"
 )]
 
 use std::os::unix::net::UnixDatagram;
@@ -343,32 +343,44 @@ fn a_real_journald_carries_the_fields() {
     m6_log::stop().expect("a clean stop");
     std::env::remove_var(TEST_SOCKET);
 
-    let out = std::process::Command::new("journalctl")
-        // The probe is short, so this flag changes nothing here. It matches the
-        // monitor's read, so a probe that grows past the null threshold arrives whole.
-        .args([
-            "--all",
-            "--output=json",
-            "--since",
-            "-2 min",
-            "M6_TYPE=event",
-        ])
-        .output()
-        .expect("journalctl runs");
-    let text = String::from_utf8_lossy(&out.stdout);
-    let found = text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .find(|entry| {
-            entry["MESSAGE"]
-                .as_str()
-                .is_some_and(|message| message.contains(&marker))
-        });
-    let Some(entry) = found else {
-        panic!(
-            "journalctl did not carry the probe with M6_TYPE=event; its stderr was {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    // journald processes a datagram asynchronously, so an entry written just
+    // before this read is not always in the first `journalctl` output. The
+    // probe is read with a deadline: poll until the entry appears or 5 s
+    // pass. A fixed sleep flakes when it is too short and wastes the suite
+    // when it is too long; polling under a deadline is neither.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let entry = loop {
+        let out = std::process::Command::new("journalctl")
+            // The probe is short, so this flag changes nothing here. It matches the
+            // monitor's read, so a probe that grows past the null threshold arrives whole.
+            .args([
+                "--all",
+                "--output=json",
+                "--since",
+                "-2 min",
+                "M6_TYPE=event",
+            ])
+            .output()
+            .expect("journalctl runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let found = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|entry| {
+                entry["MESSAGE"]
+                    .as_str()
+                    .is_some_and(|message| message.contains(&marker))
+            });
+        match found {
+            Some(entry) => break entry,
+            None if Instant::now() >= deadline => {
+                panic!(
+                    "journalctl did not carry the probe with M6_TYPE=event within 5 s; its stderr was {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(50)),
+        }
     };
     assert_eq!(entry["M6_TYPE"], "event", "{entry}");
     assert_eq!(entry["PRIORITY"], "6", "{entry}");
